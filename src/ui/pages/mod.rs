@@ -1,0 +1,5 @@
+//! Built-in `terse://*` pages and the error card, drawn natively instead of in a web view.
+
+pub mod error;
+pub mod newtab;
+pub mod settings;

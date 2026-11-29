@@ -1,0 +1,161 @@
+//! User settings and the search engines they can pick from.
+
+use serde::{Deserialize, Serialize};
+
+use super::omnibox::{host_of, looks_like_url, normalize_url, origin_of};
+use super::storage::{load_json, save_json};
+
+/// Most shortcuts a user can pin to the New Tab page.
+pub const MAX_SHORTCUTS: usize = 10;
+
+impl SiteShortcut {
+    /// Default icon location, used until the site's own favicon is known.
+    pub fn icon_url(&self) -> String {
+        format!("{}/favicon.ico", self.url.trim_end_matches('/'))
+    }
+}
+
+/// A site the user pinned to the New Tab page.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SiteShortcut {
+    pub url: String,
+    pub title: String,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum SearchEngine {
+    Google,
+    DuckDuckGo,
+    Bing,
+    Brave,
+    Startpage,
+}
+
+impl SearchEngine {
+    pub const ALL: [SearchEngine; 5] = [
+        SearchEngine::Google,
+        SearchEngine::DuckDuckGo,
+        SearchEngine::Bing,
+        SearchEngine::Brave,
+        SearchEngine::Startpage,
+    ];
+
+    pub fn name(self) -> &'static str {
+        match self {
+            SearchEngine::Google => "Google",
+            SearchEngine::DuckDuckGo => "DuckDuckGo",
+            SearchEngine::Bing => "Bing",
+            SearchEngine::Brave => "Brave Search",
+            SearchEngine::Startpage => "Startpage",
+        }
+    }
+
+    /// Site shown under the engine's name in Settings.
+    pub fn domain(self) -> &'static str {
+        match self {
+            SearchEngine::Google => "google.com",
+            SearchEngine::DuckDuckGo => "duckduckgo.com",
+            SearchEngine::Bing => "bing.com",
+            SearchEngine::Brave => "search.brave.com",
+            SearchEngine::Startpage => "startpage.com",
+        }
+    }
+
+    /// Favicon shown as the engine's logo in Settings.
+    pub fn icon_url(self) -> &'static str {
+        match self {
+            SearchEngine::Google => "https://www.google.com/favicon.ico",
+            SearchEngine::DuckDuckGo => "https://duckduckgo.com/favicon.ico",
+            SearchEngine::Bing => "https://www.bing.com/favicon.ico",
+            SearchEngine::Brave => "https://search.brave.com/favicon.ico",
+            SearchEngine::Startpage => "https://www.startpage.com/favicon.ico",
+        }
+    }
+
+    fn template(self) -> &'static str {
+        match self {
+            SearchEngine::Google => "https://www.google.com/search?q={q}",
+            SearchEngine::DuckDuckGo => "https://duckduckgo.com/?q={q}",
+            SearchEngine::Bing => "https://www.bing.com/search?q={q}",
+            SearchEngine::Brave => "https://search.brave.com/search?q={q}",
+            SearchEngine::Startpage => "https://www.startpage.com/do/search?q={q}",
+        }
+    }
+
+    pub fn search_url(self, query: &str) -> String {
+        self.template()
+            .replace("{q}", &urlencoding::encode(query.trim()))
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct AppSettings {
+    pub search_engine: SearchEngine,
+    pub adblock_enabled: bool,
+    pub restore_session: bool,
+    /// Show the most visited sites on the New Tab page.
+    pub show_recent_sites: bool,
+    /// Sites pinned to the New Tab page by the user.
+    pub shortcuts: Vec<SiteShortcut>,
+}
+
+impl Default for AppSettings {
+    fn default() -> Self {
+        Self {
+            search_engine: SearchEngine::Google,
+            adblock_enabled: true,
+            restore_session: true,
+            show_recent_sites: false,
+            shortcuts: Vec::new(),
+        }
+    }
+}
+
+impl AppSettings {
+    pub fn load() -> Self {
+        load_json("settings.json")
+    }
+
+    pub fn save(&self) {
+        save_json("settings.json", self);
+    }
+
+    /// Pin the site typed by the user. Returns false if it isn't an address, is already
+    /// pinned, or the list is full.
+    pub fn add_shortcut(&mut self, raw: &str) -> bool {
+        if !looks_like_url(raw) || self.shortcuts.len() >= MAX_SHORTCUTS {
+            return false;
+        }
+        let url = origin_of(&normalize_url(raw));
+        let Some(host) = host_of(&url) else { return false };
+        if self.shortcuts.iter().any(|s| host_of(&s.url).as_deref() == Some(host.as_str())) {
+            return false;
+        }
+        self.shortcuts.push(SiteShortcut { url, title: host });
+        true
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn adds_shortcuts_once() {
+        let mut s = AppSettings::default();
+        assert!(s.add_shortcut("github.com/rust-lang"));
+        assert!(!s.add_shortcut("https://www.github.com"));
+        assert!(!s.add_shortcut("not a site"));
+        assert_eq!(s.shortcuts[0].url, "https://github.com");
+        assert_eq!(s.shortcuts[0].title, "github.com");
+    }
+
+    #[test]
+    fn builds_search_urls() {
+        assert_eq!(
+            SearchEngine::DuckDuckGo.search_url("rust egui"),
+            "https://duckduckgo.com/?q=rust%20egui"
+        );
+    }
+}

@@ -1,0 +1,729 @@
+//! Main window: the borderless Win32 window, message loop and input routing.
+//! Painting is done by `ui` on Direct2D; the address bar is `edit_box`.
+
+use std::cell::RefCell;
+use std::time::Instant;
+
+use tokio::runtime::Handle;
+use windows::Win32::Foundation::{COLORREF, HINSTANCE, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
+use windows::Win32::Graphics::Dwm::DwmExtendFrameIntoClientArea;
+use windows::Win32::Graphics::Gdi::{
+    BeginPaint, CreateSolidBrush, DeleteObject, EndPaint, GetMonitorInfoW,
+    InvalidateRect, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromWindow, PAINTSTRUCT,
+    ScreenToClient, SetBkColor, SetTextColor, HBRUSH, HDC, HFONT,
+};
+use windows::Win32::UI::Controls::{EM_SETSEL, MARGINS, WM_MOUSELEAVE};
+use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows::Win32::System::Ole::OleInitialize;
+use windows::Win32::UI::HiDpi::{
+    DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, GetDpiForSystem, GetDpiForWindow,
+    GetSystemMetricsForDpi, SetProcessDpiAwarenessContext,
+};
+use windows::Win32::UI::Input::KeyboardAndMouse::{
+    GetFocus, ReleaseCapture, SetCapture, SetFocus, TME_LEAVE, TRACKMOUSEEVENT, TrackMouseEvent,
+};
+use windows::Win32::UI::WindowsAndMessaging::*;
+use windows_core::{HSTRING, PCWSTR, w};
+
+use crate::app::{AppAction, TerseApp, WinCmd};
+use crate::platform::gfx::{Gfx, pt};
+use crate::model::shortcuts;
+use crate::ui::chrome::tabstrip;
+use crate::ui::{Ui, theme};
+use super::edit_box::{create_edit, make_font, mods};
+use super::wake::{
+    WM_APP_EDIT_BLUR, WM_APP_EDIT_ENTER, WM_APP_EDIT_ESC, WM_APP_KEY, WM_APP_WAKE,
+};
+
+const TIMER_ANIM: usize = 1;
+const TIMER_WAKE: usize = 2;
+/// Resize-border thickness and corner size in DIPs.
+const BORDER: f32 = 5.0;
+const CORNER: f32 = 14.0;
+
+struct Shell {
+    hwnd: HWND,
+    ui: Ui,
+    app: TerseApp,
+    edit: HWND,
+    edit_font: HFONT,
+    edit_brush: HBRUSH,
+    tracking: bool,
+    /// `TIMER_ANIM` is currently running (avoids re-arming it on every frame).
+    anim_timer: bool,
+    /// When the pending `TIMER_WAKE` fires; an earlier-or-equal pending timer is kept as is.
+    wake_deadline: Option<Instant>,
+    last_edit_rect: RECT,
+    /// Window placement before entering full screen: (rect, was maximized).
+    pre_fullscreen: Option<(RECT, bool)>,
+}
+
+thread_local! {
+    static SHELL: RefCell<Option<Shell>> = const { RefCell::new(None) };
+}
+
+/// Run `f` on the shell unless it is already borrowed (a nested message during our own work).
+fn with_shell<R>(f: impl FnOnce(&mut Shell) -> R) -> Option<R> {
+    SHELL.with(|s| {
+        let mut g = s.try_borrow_mut().ok()?;
+        g.as_mut().map(f)
+    })
+}
+
+// ----------------------------------------------------------------- helpers
+
+fn lo(v: isize) -> i32 {
+    (v & 0xFFFF) as u16 as i16 as i32
+}
+fn hi(v: isize) -> i32 {
+    ((v >> 16) & 0xFFFF) as u16 as i16 as i32
+}
+
+fn invalidate(hwnd: HWND) {
+    unsafe {
+        let _ = InvalidateRect(Some(hwnd), None, false);
+    }
+}
+
+/// Resource ID matching `assets/icons/terse.rc`.
+const IDI_APP_ICON: usize = 1;
+
+unsafe fn load_app_icon(hinst: HINSTANCE, dpi: u32, big: bool) -> HICON {
+    let (mx, my) = if big {
+        (SM_CXICON, SM_CYICON)
+    } else {
+        (SM_CXSMICON, SM_CYSMICON)
+    };
+    let cx = unsafe { GetSystemMetricsForDpi(mx, dpi) };
+    let cy = unsafe { GetSystemMetricsForDpi(my, dpi) };
+    unsafe {
+        LoadImageW(
+            Some(hinst),
+            PCWSTR(IDI_APP_ICON as *const u16),
+            IMAGE_ICON,
+            cx,
+            cy,
+            LR_DEFAULTCOLOR | LR_SHARED,
+        )
+    }
+    .map(|h| HICON(h.0))
+    .unwrap_or_default()
+}
+
+// ------------------------------------------------------------------- entry
+
+pub fn run(rt: Handle) -> i32 {
+    unsafe {
+        let _ = SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+        // WebView2 needs a single-threaded COM apartment on the UI thread.
+        let _ = OleInitialize(None);
+
+        let hmod = GetModuleHandleW(None).unwrap_or_default();
+        let hinst = HINSTANCE(hmod.0);
+        let sys_dpi = GetDpiForSystem();
+        let hicon = load_app_icon(hinst, sys_dpi, true);
+        let hicon_sm = load_app_icon(hinst, sys_dpi, false);
+
+        let class = w!("TerseWindow");
+        let wc = WNDCLASSEXW {
+            cbSize: size_of::<WNDCLASSEXW>() as u32,
+            style: CS_DBLCLKS,
+            lpfnWndProc: Some(wndproc),
+            hInstance: hinst,
+            hIcon: hicon,
+            hIconSm: hicon_sm,
+            hCursor: LoadCursorW(None, IDC_ARROW).unwrap_or_default(),
+            lpszClassName: class,
+            ..Default::default()
+        };
+        RegisterClassExW(&wc);
+
+        let sys_scale = sys_dpi as f32 / 96.0;
+        let Ok(hwnd) = CreateWindowExW(
+            WINDOW_EX_STYLE(0),
+            class,
+            w!("Terse"),
+            // No WS_CAPTION: the tab strip is the title bar and Windows must never draw one.
+            WS_THICKFRAME
+                | WS_SYSMENU
+                | WS_MINIMIZEBOX
+                | WS_MAXIMIZEBOX
+                | WS_CLIPCHILDREN
+                | WS_CLIPSIBLINGS,
+            CW_USEDEFAULT,
+            CW_USEDEFAULT,
+            (1280.0 * sys_scale) as i32,
+            (820.0 * sys_scale) as i32,
+            None,
+            None,
+            Some(hinst),
+            None,
+        ) else {
+            return 1;
+        };
+
+        let dpi = GetDpiForWindow(hwnd);
+        if dpi != sys_dpi {
+            let big = load_app_icon(hinst, dpi, true);
+            let small = load_app_icon(hinst, dpi, false);
+            if !big.is_invalid() {
+                let _ = SendMessageW(hwnd, WM_SETICON, Some(WPARAM(ICON_BIG as usize)), Some(LPARAM(big.0 as isize)));
+            }
+            if !small.is_invalid() {
+                let _ = SendMessageW(hwnd, WM_SETICON, Some(WPARAM(ICON_SMALL as usize)), Some(LPARAM(small.0 as isize)));
+            }
+        }
+        let _ = DwmExtendFrameIntoClientArea(
+            hwnd,
+            &MARGINS {
+                cxLeftWidth: 0,
+                cxRightWidth: 0,
+                cyTopHeight: 1,
+                cyBottomHeight: 0,
+            },
+        );
+
+        let Ok(gfx) = Gfx::new(hwnd, dpi) else {
+            return 2;
+        };
+        let (edit, edit_font) = create_edit(hwnd, hinst, dpi);
+        let app = TerseApp::new(hwnd.0 as isize, rt);
+        let shell = Shell {
+            hwnd,
+            ui: Ui::new(gfx),
+            app,
+            edit,
+            edit_font,
+            edit_brush: CreateSolidBrush(COLORREF(theme::FIELD_HOVER.colorref())),
+            tracking: false,
+            anim_timer: false,
+            wake_deadline: None,
+            last_edit_rect: RECT::default(),
+            pre_fullscreen: None,
+        };
+        SHELL.with(|s| *s.borrow_mut() = Some(shell));
+
+        let _ = ShowWindow(hwnd, SW_SHOWDEFAULT);
+        invalidate(hwnd);
+
+        let mut msg = MSG::default();
+        while GetMessageW(&mut msg, None, 0, 0).as_bool() {
+            let _ = TranslateMessage(&msg);
+            DispatchMessageW(&msg);
+        }
+
+        // Drop the app (closes the web views) after the window is gone.
+        let shell = SHELL.with(|s| s.borrow_mut().take());
+        if let Some(sh) = shell {
+            let _ = DeleteObject(sh.edit_font.into());
+            let _ = DeleteObject(sh.edit_brush.into());
+        }
+        msg.wParam.0 as i32
+    }
+}
+
+// ------------------------------------------------------------ shell logic
+
+impl Shell {
+    fn scale(&self) -> f32 {
+        self.ui.g.scale
+    }
+
+    fn paint(&mut self) {
+        unsafe {
+            self.ui.maximized = IsZoomed(self.hwnd).as_bool();
+        }
+        self.ui.begin_frame();
+        if !self.ui.g.begin() {
+            return;
+        }
+        self.app.frame(&mut self.ui);
+        self.ui.g.end();
+        let i = self.ui.input;
+        // Clicks may change app state after the frame was drawn, so repaint once more. Wheel
+        // and hover are already reflected in the frame that consumed them.
+        let had_input = i.pressed || i.released || i.mid_released;
+        self.ui.end_frame();
+
+        let busy = self.sync_edit() | self.apply_cmds() | had_input;
+        unsafe {
+            if self.ui.animating != self.anim_timer {
+                if self.ui.animating {
+                    SetTimer(Some(self.hwnd), TIMER_ANIM, 33, None);
+                } else {
+                    let _ = KillTimer(Some(self.hwnd), TIMER_ANIM);
+                }
+                self.anim_timer = self.ui.animating;
+            }
+            if let Some(d) = self.ui.wake_after {
+                let now = Instant::now();
+                let deadline = now + d;
+                // Re-arm only if nothing is pending or this wake is sooner than the pending one.
+                if self.wake_deadline.is_none_or(|cur| cur <= now || deadline < cur) {
+                    SetTimer(Some(self.hwnd), TIMER_WAKE, d.as_millis().clamp(1, u32::MAX as u128) as u32, None);
+                    self.wake_deadline = Some(deadline);
+                }
+            }
+        }
+        if busy {
+            invalidate(self.hwnd);
+        }
+    }
+
+    /// Show / move the address-bar edit control. Returns true if something changed.
+    fn sync_edit(&mut self) -> bool {
+        let mut changed = false;
+        unsafe {
+            if let Some(seed) = self.app.omni.begin.take() {
+                let _ = SetWindowTextW(self.edit, &HSTRING::from(seed));
+                self.app.omni.editing = true;
+                self.place_edit();
+                let _ = ShowWindow(self.edit, SW_SHOW);
+                let _ = SetFocus(Some(self.edit));
+                SendMessageW(self.edit, EM_SETSEL, Some(WPARAM(0)), Some(LPARAM(-1)));
+                changed = true;
+            } else if self.app.omni.editing {
+                self.place_edit();
+            }
+        }
+        changed
+    }
+
+    fn place_edit(&mut self) {
+        let s = self.scale();
+        let r = self.app.omni.text_rect;
+        let rc = RECT {
+            left: (r.l * s).round() as i32,
+            top: (r.t * s).round() as i32,
+            right: (r.r * s).round() as i32,
+            bottom: (r.b * s).round() as i32,
+        };
+        if rc.left == self.last_edit_rect.left
+            && rc.top == self.last_edit_rect.top
+            && rc.right == self.last_edit_rect.right
+            && rc.bottom == self.last_edit_rect.bottom
+        {
+            return;
+        }
+        self.last_edit_rect = rc;
+        unsafe {
+            let _ = SetWindowPos(
+                self.edit,
+                None,
+                rc.left,
+                rc.top,
+                (rc.right - rc.left).max(1),
+                (rc.bottom - rc.top).max(1),
+                SWP_NOZORDER | SWP_NOACTIVATE,
+            );
+        }
+    }
+
+    fn end_edit(&mut self) {
+        if self.app.omni.editing {
+            self.app.omni.editing = false;
+            unsafe {
+                let _ = ShowWindow(self.edit, SW_HIDE);
+            }
+        }
+    }
+
+    fn edit_text(&self) -> String {
+        unsafe {
+            let len = GetWindowTextLengthW(self.edit).max(0) as usize;
+            let mut buf = vec![0u16; len + 1];
+            let n = GetWindowTextW(self.edit, &mut buf).max(0) as usize;
+            String::from_utf16_lossy(&buf[..n])
+        }
+    }
+
+    /// Run window operations the controller queued. Returns true if any ran.
+    fn apply_cmds(&mut self) -> bool {
+        let cmds = std::mem::take(&mut self.app.win_cmds);
+        let any = !cmds.is_empty();
+        // Only commands that change the window size need the render target resized.
+        let resizes = cmds.iter().any(|c| {
+            matches!(
+                c,
+                WinCmd::Minimize | WinCmd::ToggleMaximize | WinCmd::Fullscreen(_)
+            )
+        });
+        for cmd in cmds {
+            unsafe {
+                match cmd {
+                    WinCmd::Minimize => {
+                        let _ = ShowWindow(self.hwnd, SW_MINIMIZE);
+                    }
+                    WinCmd::ToggleMaximize => {
+                        let cmd = if IsZoomed(self.hwnd).as_bool() {
+                            SW_RESTORE
+                        } else {
+                            SW_MAXIMIZE
+                        };
+                        let _ = ShowWindow(self.hwnd, cmd);
+                    }
+                    WinCmd::Close => {
+                        let _ = PostMessageW(Some(self.hwnd), WM_CLOSE, WPARAM(0), LPARAM(0));
+                    }
+                    WinCmd::Title(t) => {
+                        let _ = SetWindowTextW(self.hwnd, &HSTRING::from(t));
+                    }
+                    WinCmd::Fullscreen(on) => self.set_fullscreen(on),
+                }
+            }
+        }
+        if resizes {
+            // The window operations above send WM_SIZE synchronously while the shell is
+            // already borrowed, so `with_shell` drops it. Without this the render target keeps
+            // its old pixel size and Windows stretches it (blurry, oversized UI).
+            unsafe { self.app.set_minimized(IsIconic(self.hwnd).as_bool()) };
+            self.ui.g.resize();
+        }
+        any
+    }
+
+    fn set_fullscreen(&mut self, on: bool) {
+        unsafe {
+            if on {
+                let mut rc = RECT::default();
+                let _ = GetWindowRect(self.hwnd, &mut rc);
+                let was_max = IsZoomed(self.hwnd).as_bool();
+                if was_max {
+                    let _ = ShowWindow(self.hwnd, SW_RESTORE);
+                    let _ = GetWindowRect(self.hwnd, &mut rc);
+                }
+                self.pre_fullscreen = Some((rc, was_max));
+                let mon = MonitorFromWindow(self.hwnd, MONITOR_DEFAULTTONEAREST);
+                let mut mi = MONITORINFO {
+                    cbSize: size_of::<MONITORINFO>() as u32,
+                    ..Default::default()
+                };
+                if GetMonitorInfoW(mon, &mut mi).as_bool() {
+                    let m = mi.rcMonitor;
+                    let _ = SetWindowPos(
+                        self.hwnd,
+                        Some(HWND_TOP),
+                        m.left,
+                        m.top,
+                        m.right - m.left,
+                        m.bottom - m.top,
+                        SWP_FRAMECHANGED | SWP_NOACTIVATE,
+                    );
+                }
+            } else if let Some((rc, was_max)) = self.pre_fullscreen.take() {
+                let _ = SetWindowPos(
+                    self.hwnd,
+                    None,
+                    rc.left,
+                    rc.top,
+                    rc.right - rc.left,
+                    rc.bottom - rc.top,
+                    SWP_NOZORDER | SWP_FRAMECHANGED | SWP_NOACTIVATE,
+                );
+                if was_max {
+                    let _ = ShowWindow(self.hwnd, SW_MAXIMIZE);
+                }
+            }
+        }
+    }
+
+    fn set_mouse(&mut self, lp: LPARAM) {
+        let s = self.scale();
+        self.ui.input.mouse = pt(lo(lp.0) as f32 / s, hi(lp.0) as f32 / s);
+        self.ui.input.mouse_in = true;
+    }
+
+    fn run_shortcut(&mut self, vk: u32, ctrl: bool, shift: bool, alt: bool) -> bool {
+        match shortcuts::from_shell_key(vk, ctrl, shift, alt) {
+            Some(s) => {
+                self.app.handle_shortcut(s);
+                self.apply_cmds();
+                invalidate(self.hwnd);
+                true
+            }
+            None => false,
+        }
+    }
+
+    fn hit_test(&self, lp: LPARAM) -> LRESULT {
+        unsafe {
+            let mut p = POINT {
+                x: lo(lp.0),
+                y: hi(lp.0),
+            };
+            let _ = ScreenToClient(self.hwnd, &mut p);
+            let mut rc = RECT::default();
+            let _ = GetClientRect(self.hwnd, &mut rc);
+            let s = self.scale();
+            let (x, y) = (p.x as f32 / s, p.y as f32 / s);
+            let (w, h) = (rc.right as f32 / s, rc.bottom as f32 / s);
+
+            let fullscreen = self.app.fullscreen;
+            if !fullscreen && !IsZoomed(self.hwnd).as_bool() {
+                let (l, r) = (x < BORDER, x >= w - BORDER);
+                let (t, b) = (y < BORDER, y >= h - BORDER);
+                let corner_l = x < CORNER;
+                let corner_r = x >= w - CORNER;
+                let corner_t = y < CORNER;
+                let corner_b = y >= h - CORNER;
+                let code = match () {
+                    _ if t && corner_l || l && corner_t => HTTOPLEFT,
+                    _ if t && corner_r || r && corner_t => HTTOPRIGHT,
+                    _ if b && corner_l || l && corner_b => HTBOTTOMLEFT,
+                    _ if b && corner_r || r && corner_b => HTBOTTOMRIGHT,
+                    _ if t => HTTOP,
+                    _ if b => HTBOTTOM,
+                    _ if l => HTLEFT,
+                    _ if r => HTRIGHT,
+                    _ => 0,
+                };
+                if code != 0 {
+                    return LRESULT(code as isize);
+                }
+            }
+            if !fullscreen
+                && y < tabstrip::HEIGHT
+                && !self.ui.caption_blockers.iter().any(|r| r.contains(pt(x, y)))
+            {
+                return LRESULT(HTCAPTION as isize);
+            }
+            LRESULT(HTCLIENT as isize)
+        }
+    }
+
+    fn on_dpi_changed(&mut self, dpi: u32, suggested: *const RECT) {
+        unsafe {
+            if !suggested.is_null() {
+                let r = *suggested;
+                let _ = SetWindowPos(
+                    self.hwnd,
+                    None,
+                    r.left,
+                    r.top,
+                    r.right - r.left,
+                    r.bottom - r.top,
+                    SWP_NOZORDER | SWP_NOACTIVATE,
+                );
+            }
+            self.ui.g.set_dpi(dpi);
+            let new_font = make_font(dpi);
+            SendMessageW(self.edit, WM_SETFONT, Some(WPARAM(new_font.0 as usize)), Some(LPARAM(1)));
+            let _ = DeleteObject(self.edit_font.into());
+            self.edit_font = new_font;
+            self.last_edit_rect = RECT::default();
+        }
+        invalidate(self.hwnd);
+    }
+}
+
+// ----------------------------------------------------------------- wndproc
+
+unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
+    unsafe {
+        match msg {
+            WM_NCCALCSIZE => {
+                // The whole window is client area (we draw our own title bar). When maximized
+                // Windows overhangs the monitor by the frame width, so pull that back in.
+                // Answered for both `wparam` values so no code path ever reserves a caption.
+                if wp.0 != 0 && IsZoomed(hwnd).as_bool() {
+                    let params = &mut *(lp.0 as *mut NCCALCSIZE_PARAMS);
+                    let dpi = GetDpiForWindow(hwnd);
+                    let pad = GetSystemMetricsForDpi(SM_CXPADDEDBORDER, dpi);
+                    let fx = GetSystemMetricsForDpi(SM_CXSIZEFRAME, dpi) + pad;
+                    let fy = GetSystemMetricsForDpi(SM_CYSIZEFRAME, dpi) + pad;
+                    let r = &mut params.rgrc[0];
+                    r.left += fx;
+                    r.right -= fx;
+                    r.top += fy;
+                    r.bottom -= fy;
+                }
+                LRESULT(0)
+            }
+            WM_NCHITTEST => with_shell(|s| s.hit_test(lp))
+                .unwrap_or_else(|| DefWindowProcW(hwnd, msg, wp, lp)),
+            WM_GETMINMAXINFO => {
+                let info = &mut *(lp.0 as *mut MINMAXINFO);
+                let s = GetDpiForWindow(hwnd) as f32 / 96.0;
+                info.ptMinTrackSize.x = (640.0 * s) as i32;
+                info.ptMinTrackSize.y = (420.0 * s) as i32;
+                LRESULT(0)
+            }
+            WM_ERASEBKGND => LRESULT(1),
+            WM_PAINT => {
+                let mut ps = PAINTSTRUCT::default();
+                BeginPaint(hwnd, &mut ps);
+                with_shell(|s| s.paint());
+                let _ = EndPaint(hwnd, &ps);
+                LRESULT(0)
+            }
+            WM_SIZE => {
+                with_shell(|s| {
+                    if wp.0 as u32 == SIZE_MINIMIZED {
+                        s.app.set_minimized(true);
+                    } else {
+                        s.app.set_minimized(false);
+                        s.ui.g.resize();
+                        // Repaint (and re-place the web view) before returning so resizing
+                        // never shows a stale or half-drawn frame.
+                        s.paint();
+                    }
+                });
+                LRESULT(0)
+            }
+            WM_DPICHANGED => {
+                let dpi = (wp.0 & 0xFFFF) as u32;
+                with_shell(|s| s.on_dpi_changed(dpi, lp.0 as *const RECT));
+                LRESULT(0)
+            }
+            WM_MOUSEMOVE => {
+                with_shell(|s| {
+                    s.set_mouse(lp);
+                    if !s.tracking {
+                        let mut t = TRACKMOUSEEVENT {
+                            cbSize: size_of::<TRACKMOUSEEVENT>() as u32,
+                            dwFlags: TME_LEAVE,
+                            hwndTrack: hwnd,
+                            dwHoverTime: 0,
+                        };
+                        let _ = TrackMouseEvent(&mut t);
+                        s.tracking = true;
+                    }
+                    invalidate(hwnd);
+                });
+                LRESULT(0)
+            }
+            // Capture stolen (alt-tab, modal loop): don't leave a press or drag stuck.
+            WM_CAPTURECHANGED | WM_CANCELMODE => {
+                with_shell(|s| {
+                    if s.ui.input.down {
+                        s.ui.input.down = false;
+                        s.ui.input.released = true;
+                        invalidate(hwnd);
+                    }
+                });
+                DefWindowProcW(hwnd, msg, wp, lp)
+            }
+            WM_MOUSELEAVE => {
+                with_shell(|s| {
+                    s.tracking = false;
+                    s.ui.input.mouse_in = false;
+                    invalidate(hwnd);
+                });
+                LRESULT(0)
+            }
+            WM_LBUTTONDOWN | WM_LBUTTONDBLCLK => {
+                // Clicking the chrome takes keyboard focus away from the page / address bar.
+                let _ = SetFocus(Some(hwnd));
+                SetCapture(hwnd);
+                with_shell(|s| {
+                    s.set_mouse(lp);
+                    s.ui.input.down = true;
+                    s.ui.input.pressed = true;
+                    invalidate(hwnd);
+                });
+                LRESULT(0)
+            }
+            WM_LBUTTONUP => {
+                let _ = ReleaseCapture();
+                with_shell(|s| {
+                    s.set_mouse(lp);
+                    s.ui.input.down = false;
+                    s.ui.input.released = true;
+                    invalidate(hwnd);
+                });
+                LRESULT(0)
+            }
+            WM_MBUTTONUP => {
+                with_shell(|s| {
+                    s.set_mouse(lp);
+                    s.ui.input.mid_released = true;
+                    invalidate(hwnd);
+                });
+                LRESULT(0)
+            }
+            WM_MOUSEWHEEL => {
+                let delta = ((wp.0 >> 16) & 0xFFFF) as u16 as i16 as f32;
+                with_shell(|s| {
+                    s.ui.input.wheel += -delta / 120.0 * 48.0;
+                    invalidate(hwnd);
+                });
+                LRESULT(0)
+            }
+            WM_KEYDOWN | WM_SYSKEYDOWN => {
+                let (ctrl, shift, alt) = mods();
+                let handled = with_shell(|s| s.run_shortcut(wp.0 as u32, ctrl, shift, alt)).unwrap_or(false);
+                if handled {
+                    LRESULT(0)
+                } else {
+                    DefWindowProcW(hwnd, msg, wp, lp)
+                }
+            }
+            WM_APP_KEY => {
+                let m = lp.0;
+                with_shell(|s| s.run_shortcut(wp.0 as u32, m & 1 != 0, m & 2 != 0, m & 4 != 0));
+                LRESULT(0)
+            }
+            WM_CTLCOLOREDIT => with_shell(|s| {
+                let hdc = HDC(wp.0 as *mut _);
+                SetTextColor(hdc, COLORREF(theme::TEXT.colorref()));
+                SetBkColor(hdc, COLORREF(theme::FIELD_HOVER.colorref()));
+                LRESULT(s.edit_brush.0 as isize)
+            })
+            .unwrap_or_else(|| DefWindowProcW(hwnd, msg, wp, lp)),
+            WM_APP_EDIT_ENTER => {
+                with_shell(|s| {
+                    let text = s.edit_text();
+                    s.end_edit();
+                    s.app.handle_action(AppAction::Submit(text));
+                    s.apply_cmds();
+                    invalidate(hwnd);
+                });
+                LRESULT(0)
+            }
+            WM_APP_EDIT_ESC => {
+                with_shell(|s| {
+                    s.end_edit();
+                    s.app.handle_action(AppAction::FocusPage);
+                    invalidate(hwnd);
+                });
+                LRESULT(0)
+            }
+            WM_APP_EDIT_BLUR => {
+                with_shell(|s| {
+                    // Ignore stale blur notices if the edit has already regained focus.
+                    if GetFocus() != s.edit {
+                        s.app.cancel_shortcut_entry();
+                        s.end_edit();
+                        invalidate(hwnd);
+                    }
+                });
+                LRESULT(0)
+            }
+            WM_APP_WAKE => {
+                super::wake::ack_wake();
+                with_shell(|s| s.app.apply_background_work());
+                invalidate(hwnd);
+                LRESULT(0)
+            }
+            WM_TIMER => {
+                if wp.0 == TIMER_WAKE {
+                    let _ = KillTimer(Some(hwnd), TIMER_WAKE);
+                    with_shell(|s| s.wake_deadline = None);
+                }
+                invalidate(hwnd);
+                LRESULT(0)
+            }
+            WM_CLOSE => {
+                let _ = DestroyWindow(hwnd);
+                LRESULT(0)
+            }
+            WM_DESTROY => {
+                with_shell(|s| s.app.save_session());
+                PostQuitMessage(0);
+                LRESULT(0)
+            }
+            _ => DefWindowProcW(hwnd, msg, wp, lp),
+        }
+    }
+}
+

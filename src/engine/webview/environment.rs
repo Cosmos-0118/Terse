@@ -1,0 +1,244 @@
+//! WebView2 environment bootstrap and the controller factory, including the spare-controller pool.
+
+use std::rc::Rc;
+
+use crate::engine::adblock::AdblockShield;
+use super::{WebEvent, EventTx};
+use std::cell::RefCell;
+use std::ffi::c_void;
+
+use webview2_com::Microsoft::Web::WebView2::Win32::{
+    CreateCoreWebView2EnvironmentWithOptions, ICoreWebView2Controller, ICoreWebView2Controller2,
+    ICoreWebView2Environment,
+    ICoreWebView2EnvironmentOptions,
+};
+use webview2_com::{
+    CoreWebView2EnvironmentOptions, CreateCoreWebView2ControllerCompletedHandler,
+    CreateCoreWebView2EnvironmentCompletedHandler,
+};
+use windows::Win32::Foundation::HWND;
+use windows_core::{HSTRING, Interface, PCWSTR};
+
+use super::WebViewHost;
+use super::controller::*;
+
+/// Everything a controller-completion callback needs, cloned out of the host.
+#[derive(Clone)]
+pub(super) struct ControllerCtx {
+    pub(super) parent: isize,
+    pub(super) shared: Rc<RefCell<Shared>>,
+    pub(super) shield: Rc<AdblockShield>,
+    pub(super) tx: EventTx,
+}
+
+impl WebViewHost {
+    pub(super) fn create_environment(&mut self) {
+        let user_data_dir = crate::model::storage::data_dir().join("WebView2Profile");
+        let _ = std::fs::create_dir_all(&user_data_dir);
+        let user_data = HSTRING::from(user_data_dir.as_os_str());
+        let options: ICoreWebView2EnvironmentOptions =
+            CoreWebView2EnvironmentOptions::default().into();
+
+        let shared = Rc::clone(&self.shared);
+        let ctx = self.ctx();
+        let handler = CreateCoreWebView2EnvironmentCompletedHandler::create(Box::new(
+            move |res, env| {
+                let env = match (res, env) {
+                    (Ok(()), Some(env)) => env,
+                    (res, _) => {
+                        let mut sh = shared.borrow_mut();
+                        sh.env = EnvState::Idle;
+                        sh.queued.clear();
+                        sh.slots.clear();
+                        let reason = res.err().map(|e| e.to_string()).unwrap_or_default();
+                        let _ = ctx.tx.send(WebEvent::InitFailed(format!(
+                            "Couldn't start Microsoft Edge WebView2. Make sure the WebView2 Runtime is installed. {reason}"
+                        )));
+                        return Ok(());
+                    }
+                };
+                let queued = {
+                    let mut sh = shared.borrow_mut();
+                    sh.env = EnvState::Ready(env.clone());
+                    std::mem::take(&mut sh.queued)
+                };
+                for tab in queued {
+                    // Skip tabs closed while the environment was starting.
+                    if shared.borrow().slots.contains_key(&tab) {
+                        ctx.create_controller(&env, tab);
+                    }
+                }
+                ctx.ensure_spare(&env);
+                Ok(())
+            },
+        ));
+
+        unsafe {
+            if let Err(e) = CreateCoreWebView2EnvironmentWithOptions(
+                PCWSTR::null(),
+                PCWSTR(user_data.as_ptr()),
+                &options,
+                &handler,
+            ) {
+                let mut sh = self.shared.borrow_mut();
+                sh.env = EnvState::Idle;
+                sh.queued.clear();
+                sh.slots.clear();
+                let _ = self.tx.send(WebEvent::InitFailed(format!(
+                    "Couldn't start Microsoft Edge WebView2. Make sure the WebView2 Runtime is installed. {e}"
+                )));
+            }
+        }
+    }
+}
+
+impl ControllerCtx {
+    /// Use the pre-created spare controller if there is one, otherwise create a new one.
+    pub(super) fn claim_or_create(&self, env: &ICoreWebView2Environment, tab: u64) {
+        let spare = {
+            let mut sh = self.shared.borrow_mut();
+            match std::mem::replace(&mut sh.spare, Spare::None) {
+                Spare::Ready(c) => Some(c),
+                other => {
+                    sh.spare = other;
+                    None
+                }
+            }
+        };
+        match spare {
+            Some(controller) => {
+                self.attach(env, tab, controller);
+                self.ensure_spare(env);
+            }
+            None => self.create_controller(env, tab),
+        }
+    }
+
+    /// Create the next hidden spare controller if none exists or is being created.
+    pub(super) fn ensure_spare(&self, env: &ICoreWebView2Environment) {
+        {
+            let mut sh = self.shared.borrow_mut();
+            if !matches!(sh.spare, Spare::None) {
+                return;
+            }
+            sh.spare = Spare::Creating;
+        }
+        let shared = Rc::clone(&self.shared);
+        let handler = CreateCoreWebView2ControllerCompletedHandler::create(Box::new(
+            move |res, controller| {
+                let mut sh = shared.borrow_mut();
+                match (res, controller) {
+                    (Ok(()), Some(c)) => {
+                        unsafe {
+                            let _ = c.SetIsVisible(false);
+                        }
+                        sh.spare = Spare::Ready(c);
+                    }
+                    _ => sh.spare = Spare::None,
+                }
+                Ok(())
+            },
+        ));
+        unsafe {
+            if env
+                .CreateCoreWebView2Controller(HWND(self.parent as *mut c_void), &handler)
+                .is_err()
+            {
+                self.shared.borrow_mut().spare = Spare::None;
+            }
+        }
+    }
+
+    pub(super) fn create_controller(&self, env: &ICoreWebView2Environment, tab: u64) {
+        let ctx = self.clone();
+        let env_for_cb = env.clone();
+        let handler = CreateCoreWebView2ControllerCompletedHandler::create(Box::new(
+            move |res, controller| {
+                let controller = match (res, controller) {
+                    (Ok(()), Some(c)) => c,
+                    (res, _) => {
+                        ctx.shared.borrow_mut().slots.remove(&tab);
+                        let reason = res.err().map(|e| e.to_string()).unwrap_or_default();
+                        let _ = ctx
+                            .tx
+                            .send(WebEvent::InitFailed(format!("Couldn't open tab: {reason}")));
+                        return Ok(());
+                    }
+                };
+                ctx.attach(&env_for_cb, tab, controller);
+                Ok(())
+            },
+        ));
+        unsafe {
+            let _ =
+                env.CreateCoreWebView2Controller(HWND(self.parent as *mut c_void), &handler);
+        }
+    }
+
+    pub(super) fn attach(
+        &self,
+        env: &ICoreWebView2Environment,
+        tab: u64,
+        controller: ICoreWebView2Controller,
+    ) {
+        let Some(source) = self
+            .shared
+            .borrow()
+            .slots
+            .get(&tab)
+            .map(|s| Rc::clone(&s.source))
+        else {
+            // Tab was closed while its webview was being created.
+            unsafe {
+                let _ = controller.Close();
+            }
+            return;
+        };
+
+        let Ok(webview) = (unsafe { controller.CoreWebView2() }) else {
+            unsafe {
+                let _ = controller.Close();
+            }
+            self.shared.borrow_mut().slots.remove(&tab);
+            let _ = self
+                .tx
+                .send(WebEvent::InitFailed("WebView2 returned no view".into()));
+            return;
+        };
+
+        unsafe {
+            if let Ok(settings) = webview.Settings() {
+                let _ = settings.SetIsStatusBarEnabled(true);
+                let _ = settings.SetAreDefaultContextMenusEnabled(true);
+                let _ = settings.SetIsZoomControlEnabled(true);
+            }
+            if let Ok(c2) = controller.cast::<ICoreWebView2Controller2>() {
+                let _ = c2.SetDefaultBackgroundColor(PAGE_BACKGROUND);
+            }
+            self.register_handlers(env, tab, &controller, &webview, source);
+        }
+
+        let live = Live {
+            controller,
+            webview,
+        };
+        {
+            let mut sh = self.shared.borrow_mut();
+            let Some(slot) = sh.slots.get_mut(&tab) else {
+                unsafe {
+                    let _ = live.controller.Close();
+                }
+                return;
+            };
+            if let Some(rect) = slot.bounds {
+                apply_bounds(&live, rect);
+            }
+            apply_visibility(&live, slot.visible);
+            if let Some(url) = slot.pending_url.take() {
+                navigate_live(&live, &url);
+            }
+            slot.live = Some(live);
+        }
+        let _ = self.tx.send(WebEvent::Ready(tab));
+    }
+}

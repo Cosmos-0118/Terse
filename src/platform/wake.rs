@@ -1,0 +1,43 @@
+//! Cross-thread "wake the UI" signal: posts a private message to the main window.
+
+use std::sync::atomic::{AtomicBool, Ordering};
+
+use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
+use windows::Win32::UI::WindowsAndMessaging::{PostMessageW, WM_APP};
+
+pub const WM_APP_WAKE: u32 = WM_APP + 1;
+/// Address-bar edit control events (posted so they never re-enter the window procedure).
+pub const WM_APP_EDIT_ENTER: u32 = WM_APP + 2;
+pub const WM_APP_EDIT_ESC: u32 = WM_APP + 3;
+pub const WM_APP_EDIT_BLUR: u32 = WM_APP + 4;
+/// `wparam` = virtual key, `lparam` = modifier bits (1 ctrl, 2 shift, 4 alt).
+pub const WM_APP_KEY: u32 = WM_APP + 5;
+
+/// Set while a `WM_APP_WAKE` is queued but not yet handled, so a burst of events
+/// (e.g. dozens of blocked ads) posts one message instead of one each.
+static WAKE_PENDING: AtomicBool = AtomicBool::new(false);
+
+/// Call at the start of handling `WM_APP_WAKE`, before draining event queues.
+pub fn ack_wake() {
+    WAKE_PENDING.store(false, Ordering::Release);
+}
+
+/// A window handle that can be shared with background threads.
+#[derive(Clone, Copy)]
+pub struct Waker(pub isize);
+
+impl Waker {
+    pub fn wake(&self) {
+        if WAKE_PENDING.swap(true, Ordering::AcqRel) {
+            return;
+        }
+        unsafe {
+            let _ = PostMessageW(
+                Some(HWND(self.0 as *mut _)),
+                WM_APP_WAKE,
+                WPARAM(0),
+                LPARAM(0),
+            );
+        }
+    }
+}

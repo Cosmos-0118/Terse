@@ -1,0 +1,630 @@
+//! Settings page (terse://settings), drawn natively in the tab's content area.
+//!
+//! Laid out like modern browser / SaaS settings: a fixed sidebar of categories on the left
+//! (collapsing to an icon rail when the window is narrow) and the selected category in a
+//! centred, scrollable column on the right.
+
+use crate::platform::gfx::{Align, Color, Gfx, Pt, Rect, pt};
+use crate::model::omnibox::host_of;
+use crate::model::settings::{AppSettings, MAX_SHORTCUTS, SearchEngine};
+use crate::app::actions::AppAction;
+use crate::engine::favicon::FaviconCache;
+use crate::ui::widgets::{button, toggle, wash};
+use crate::ui::{Ui, icons, id_of, theme};
+
+#[derive(Debug, Clone, Default)]
+pub enum FilterStatus {
+    #[default]
+    Idle,
+    Updating,
+    Updated,
+    Failed(String),
+}
+
+pub struct SettingsData<'a> {
+    pub settings: &'a AppSettings,
+    pub rule_count: u64,
+    pub blocked_total: u64,
+    pub filter_status: &'a FilterStatus,
+    pub top_site_count: usize,
+    /// Waiting for the user to type a site to pin in the address bar.
+    pub adding_shortcut: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+enum Section {
+    #[default]
+    Search,
+    Privacy,
+    Startup,
+    NewTab,
+    Shortcuts,
+    About,
+}
+
+impl Section {
+    const ALL: [Section; 6] = [
+        Section::Search,
+        Section::Privacy,
+        Section::Startup,
+        Section::NewTab,
+        Section::Shortcuts,
+        Section::About,
+    ];
+
+    fn title(self) -> &'static str {
+        match self {
+            Section::Search => "Search engine",
+            Section::Privacy => "Privacy and security",
+            Section::Startup => "On startup",
+            Section::NewTab => "New tab page",
+            Section::Shortcuts => "Keyboard shortcuts",
+            Section::About => "About Terse",
+        }
+    }
+
+    fn blurb(self) -> &'static str {
+        match self {
+            Section::Search => "Used for searches typed in the address bar and on the New Tab page.",
+            Section::Privacy => "Block ads and trackers, and keep filter lists up to date.",
+            Section::Startup => "Choose what Terse shows when it starts.",
+            Section::NewTab => "Choose the sites shown below the search box on the New Tab page.",
+            Section::Shortcuts => "Shortcuts that work everywhere in Terse.",
+            Section::About => "Version and build information.",
+        }
+    }
+
+    /// First item of a new sidebar group (a divider is drawn above it).
+    fn starts_group(self) -> bool {
+        matches!(self, Section::Shortcuts | Section::About)
+    }
+
+    fn icon(self, g: &mut Gfx, c: Pt, col: Color) {
+        let s = 18.0;
+        match self {
+            Section::Search => icons::search(g, c, s, col),
+            Section::Privacy => icons::shield(g, c, s, col, false),
+            Section::Startup => icons::power(g, c, s, col),
+            Section::NewTab => icons::grid(g, c, s, col),
+            Section::Shortcuts => icons::keyboard(g, c, s, col),
+            Section::About => icons::info(g, c, s, col),
+        }
+    }
+}
+
+#[derive(Default)]
+pub struct SettingsState {
+    section: Section,
+    scroll: f32,
+    content_h: f32,
+}
+
+/// (action, alternatives); each alternative is a key combination drawn as keycaps.
+const SHORTCUTS: &[(&str, &[&[&str]])] = &[
+    ("New tab", &[&["Ctrl", "T"]]),
+    ("Close tab", &[&["Ctrl", "W"]]),
+    ("Reopen closed tab", &[&["Ctrl", "Shift", "T"]]),
+    ("Focus address bar", &[&["Ctrl", "L"], &["F6"]]),
+    ("Next tab", &[&["Ctrl", "Tab"]]),
+    ("Previous tab", &[&["Ctrl", "Shift", "Tab"]]),
+    ("Go to tab 1–9", &[&["Ctrl", "1–9"]]),
+    ("Reload", &[&["Ctrl", "R"], &["F5"]]),
+    ("Back", &[&["Alt", "←"]]),
+    ("Forward", &[&["Alt", "→"]]),
+    ("Find in page", &[&["Ctrl", "F"]]),
+    ("Zoom in / out", &[&["Ctrl", "+"], &["Ctrl", "−"]]),
+    ("Full screen", &[&["F11"]]),
+    ("Developer tools", &[&["F12"]]),
+];
+
+const SIDEBAR_W: f32 = 260.0;
+const RAIL_W: f32 = 68.0;
+/// Below this content width the sidebar collapses to an icon rail.
+const COMPACT_BELOW: f32 = 800.0;
+const NAV_H: f32 = 40.0;
+const CONTENT_MAX: f32 = 720.0;
+const TOP_PAD: f32 = 36.0;
+const ROW_H: f32 = 64.0;
+const PAD_X: f32 = 20.0;
+const RADIUS: f32 = 12.0;
+
+const CARD_BORDER: Color = Color::rgba(255, 255, 255, 0.06);
+const SELECTED: Color = Color::rgba(138, 180, 248, 0.14);
+const KEYCAP: Color = Color::rgb(56, 57, 62);
+const KEYCAP_EDGE: Color = Color::rgb(24, 25, 28);
+
+/// Left edge, width and running y of the content column.
+struct Col {
+    x: f32,
+    w: f32,
+    y: f32,
+}
+
+impl Col {
+    fn right(&self) -> f32 {
+        self.x + self.w
+    }
+}
+
+pub fn render(
+    ui: &mut Ui,
+    full: Rect,
+    state: &mut SettingsState,
+    data: SettingsData<'_>,
+    favicons: &mut FaviconCache,
+    actions: &mut Vec<AppAction>,
+) {
+    ui.g.fill_rect(full, 0.0, theme::PAGE);
+    ui.g.push_clip(full);
+
+    let compact = full.w() < COMPACT_BELOW;
+    let side_w = if compact { RAIL_W } else { SIDEBAR_W };
+    let pane = Rect::ltrb(full.l + side_w, full.t, full.r, full.b);
+    sidebar(ui, Rect::ltrb(full.l, full.t, pane.l, full.b), state, compact);
+
+    // The pane only reacts to the pointer while it is over the pane, so rows scrolled up
+    // under the toolbar can't be clicked through it.
+    let real_input = ui.input;
+    if !pane.contains(ui.input.mouse) {
+        ui.input.mouse_in = false;
+    }
+    let max_scroll = (state.content_h - pane.h()).max(0.0);
+    state.scroll = (state.scroll + ui.input.wheel).clamp(0.0, max_scroll);
+
+    let col_w = (pane.w() - 64.0).clamp(280.0, CONTENT_MAX);
+    let mut c = Col {
+        x: pane.l + ((pane.w() - col_w) / 2.0).max(16.0),
+        w: col_w,
+        y: pane.t + TOP_PAD - state.scroll,
+    };
+    let top = c.y;
+
+    ui.g.push_clip(pane);
+    let sec = state.section;
+    ui.g.text_ex(Rect::xywh(c.x, c.y, c.w, 34.0), sec.title(), 24.0, theme::TEXT, Align::Left, true, true);
+    c.y += 34.0 + 2.0;
+    ui.g.text_ex(Rect::xywh(c.x, c.y, c.w, 20.0), sec.blurb(), 13.5, theme::TEXT_DIM, Align::Left, false, true);
+    c.y += 20.0 + 24.0;
+
+    match sec {
+        Section::Search => search_section(ui, &mut c, &data, favicons, actions),
+        Section::Privacy => privacy_section(ui, &mut c, &data, actions),
+        Section::Startup => startup_section(ui, &mut c, &data, actions),
+        Section::NewTab => newtab_section(ui, &mut c, &data, favicons, actions),
+        Section::Shortcuts => shortcuts_section(ui, &mut c),
+        Section::About => about_section(ui, &mut c),
+    }
+    state.content_h = c.y - top + 2.0 * TOP_PAD;
+
+    // Overlay scrollbar thumb.
+    if max_scroll > 0.0 {
+        let th = (pane.h() * pane.h() / state.content_h).max(32.0);
+        let ty = pane.t + (pane.h() - th) * (state.scroll / max_scroll);
+        ui.g.fill_rect(Rect::xywh(pane.r - 8.0, ty, 4.0, th), 2.0, Color::rgba(255, 255, 255, 0.16));
+    }
+    ui.g.pop_clip();
+    ui.input = real_input;
+    ui.g.pop_clip();
+}
+
+// ------------------------------------------------------------------ sidebar
+
+fn sidebar(ui: &mut Ui, side: Rect, state: &mut SettingsState, compact: bool) {
+    let logo_x = if compact { side.l + (side.w() - 36.0) / 2.0 } else { side.l + 24.0 };
+    let logo = Rect::xywh(logo_x, side.t + 20.0, 36.0, 36.0);
+    ui.g.fill_rect(logo, 10.0, theme::ACCENT_STRONG.mul_alpha(0.2));
+    icons::gear(&mut ui.g, logo.center(), 20.0, theme::ACCENT);
+    if !compact {
+        ui.g.text_ex(
+            Rect::ltrb(logo.r + 12.0, logo.t, side.r - 16.0, logo.b),
+            "Settings",
+            20.0,
+            theme::TEXT,
+            Align::Left,
+            true,
+            true,
+        );
+    }
+
+    let mut y = logo.b + 24.0;
+    for sec in Section::ALL {
+        if sec.starts_group() {
+            let ly = (y + 8.0).round() + 0.5;
+            ui.g.line(pt(side.l + 16.0, ly), pt(side.r - 16.0, ly), theme::DIVIDER, 1.0);
+            y += 17.0;
+        }
+        let r = if compact {
+            Rect::xywh(side.l + (side.w() - 44.0) / 2.0, y, 44.0, NAV_H)
+        } else {
+            Rect::xywh(side.l + 12.0, y, side.w() - 24.0, NAV_H)
+        };
+        let id = id_of(("settings-nav", sec as u8));
+        let resp = ui.interact(id, r);
+        let (h, p) = ui.hover_press(id, &resp);
+        let on = state.section == sec;
+        if on {
+            ui.g.fill_rect(r, 10.0, SELECTED);
+        } else if h > 0.0 {
+            ui.g.fill_rect(r, 10.0, wash(h, p));
+        }
+        let col = if on { theme::ACCENT } else { theme::ICON.lerp(theme::TEXT, h) };
+        let icon_at = if compact { r.center() } else { pt(r.l + 22.0, r.center().y) };
+        sec.icon(&mut ui.g, icon_at, col);
+        if !compact {
+            let text_col = if on { theme::ACCENT } else { theme::TEXT };
+            let label = Rect::ltrb(r.l + 44.0, r.t, r.r - 8.0, r.b);
+            ui.g.text_ex(label, sec.title(), 13.5, text_col, Align::Left, on, true);
+        }
+        if resp.clicked && !on {
+            state.section = sec;
+            state.scroll = 0.0;
+        }
+        y += NAV_H + 4.0;
+    }
+
+    let x = side.r.round() - 0.5;
+    ui.g.line(pt(x, side.t), pt(x, side.b), theme::DIVIDER, 1.0);
+}
+
+// ----------------------------------------------------------------- sections
+
+fn search_section(
+    ui: &mut Ui,
+    c: &mut Col,
+    data: &SettingsData<'_>,
+    favicons: &mut FaviconCache,
+    actions: &mut Vec<AppAction>,
+) {
+    let h = 56.0;
+    let engines = SearchEngine::ALL;
+    card(ui, c, engines.len() as f32 * h);
+    for (i, e) in engines.into_iter().enumerate() {
+        let row = Rect::xywh(c.x, c.y + i as f32 * h, c.w, h);
+        if i > 0 {
+            divider(ui, c, row.t);
+        }
+        let on = e == data.settings.search_engine;
+        if choice_row(ui, id_of(("engine", i)), row, on) && !on {
+            actions.push(AppAction::SetSearchEngine(e));
+        }
+        let logo_c = pt(c.x + PAD_X + 14.0, row.center().y);
+        match favicons.get(e.icon_url()) {
+            Some(icon) => {
+                ui.g.fill_circle(logo_c, 14.0, theme::FIELD);
+                ui.g.image(
+                    e.icon_url(),
+                    icon.w,
+                    icon.h,
+                    &icon.rgba,
+                    Rect::center_size(logo_c, 20.0, 20.0),
+                );
+            }
+            None => icons::letter_badge(&mut ui.g, logo_c, 28.0, e.name()),
+        }
+        let l = c.x + PAD_X + 42.0;
+        row_text(ui, l, c.right() - PAD_X - 40.0, row.t, h, e.name(), e.domain(), theme::TEXT_DIM);
+    }
+    c.y += engines.len() as f32 * h;
+}
+
+fn privacy_section(ui: &mut Ui, c: &mut Col, data: &SettingsData<'_>, actions: &mut Vec<AppAction>) {
+    let s = data.settings;
+
+    // Stat tiles.
+    let gap = 12.0;
+    let tw = (c.w - gap) / 2.0;
+    let th = 92.0;
+    let tiles = [
+        (
+            "Blocked this session",
+            thousands(data.blocked_total),
+            if s.adblock_enabled { "Ads and trackers" } else { "Blocking is turned off" },
+        ),
+        ("Filter rules", thousands(data.rule_count), "EasyList, EasyPrivacy, uBlock"),
+    ];
+    for (i, (label, value, note)) in tiles.iter().enumerate() {
+        let r = Rect::xywh(c.x + i as f32 * (tw + gap), c.y, tw, th);
+        panel(ui, r);
+        let tx = r.l + PAD_X;
+        let tr = r.r - PAD_X;
+        ui.g.text_ex(Rect::ltrb(tx, r.t + 14.0, tr, r.t + 32.0), label, 12.5, theme::TEXT_DIM, Align::Left, false, true);
+        ui.g.text_ex(Rect::ltrb(tx, r.t + 32.0, tr, r.t + 64.0), value, 26.0, theme::TEXT, Align::Left, true, true);
+        ui.g.text_ex(Rect::ltrb(tx, r.t + 64.0, tr, r.t + 80.0), note, 12.0, theme::TEXT_FAINT, Align::Left, false, true);
+    }
+    c.y += th;
+
+    group_label(ui, c, "Ad blocking");
+    let card_y = c.y;
+    card(ui, c, ROW_H * 2.0);
+    let text_r = c.right() - PAD_X - 110.0;
+    row_text(
+        ui,
+        c.x + PAD_X,
+        text_r,
+        card_y,
+        ROW_H,
+        "Block ads and trackers",
+        "Applies to every site you visit",
+        theme::TEXT_DIM,
+    );
+    if toggle(
+        ui,
+        id_of("adblock-toggle"),
+        pt(c.right() - PAD_X - 36.0, card_y + (ROW_H - 20.0) / 2.0),
+        s.adblock_enabled,
+    ) {
+        actions.push(AppAction::ToggleAdblock);
+    }
+
+    let row2 = card_y + ROW_H;
+    divider(ui, c, row2);
+    let (status, color) = match data.filter_status {
+        FilterStatus::Idle => ("Downloaded once and kept on disk".to_string(), theme::TEXT_DIM),
+        FilterStatus::Updating => ("Downloading…".to_string(), theme::TEXT_DIM),
+        FilterStatus::Updated => ("Filter lists are up to date".to_string(), theme::SUCCESS),
+        FilterStatus::Failed(e) => (format!("Update failed: {e}"), theme::DANGER),
+    };
+    row_text(ui, c.x + PAD_X, text_r, row2, ROW_H, "Filter lists", &status, color);
+    let busy = matches!(data.filter_status, FilterStatus::Updating);
+    let btn = Rect::xywh(c.right() - PAD_X - 92.0, row2 + (ROW_H - 32.0) / 2.0, 92.0, 32.0);
+    if button(ui, id_of("update-lists"), btn, if busy { "Updating…" } else { "Update" }, !busy) {
+        actions.push(AppAction::UpdateFilterLists);
+    }
+    c.y += ROW_H * 2.0;
+}
+
+fn startup_section(ui: &mut Ui, c: &mut Col, data: &SettingsData<'_>, actions: &mut Vec<AppAction>) {
+    let options = [
+        (false, "Open the New Tab page", "Start with a single, fresh tab"),
+        (true, "Continue where you left off", "Reopen the tabs you had open last time"),
+    ];
+    card(ui, c, options.len() as f32 * ROW_H);
+    for (i, (restore, title, desc)) in options.into_iter().enumerate() {
+        let row = Rect::xywh(c.x, c.y + i as f32 * ROW_H, c.w, ROW_H);
+        if i > 0 {
+            divider(ui, c, row.t);
+        }
+        let on = data.settings.restore_session == restore;
+        if choice_row(ui, id_of(("startup", i)), row, on) && !on {
+            actions.push(AppAction::SetRestoreSession(restore));
+        }
+        row_text(ui, c.x + PAD_X, c.right() - PAD_X - 40.0, row.t, ROW_H, title, desc, theme::TEXT_DIM);
+    }
+    c.y += options.len() as f32 * ROW_H;
+}
+
+fn newtab_section(
+    ui: &mut Ui,
+    c: &mut Col,
+    data: &SettingsData<'_>,
+    favicons: &mut FaviconCache,
+    actions: &mut Vec<AppAction>,
+) {
+    let s = data.settings;
+    let n = data.top_site_count;
+
+    // Recently visited sites.
+    let card_y = c.y;
+    card(ui, c, ROW_H * 2.0);
+    let text_r = c.right() - PAD_X - 110.0;
+    row_text(
+        ui,
+        c.x + PAD_X,
+        text_r,
+        card_y,
+        ROW_H,
+        "Show recently visited sites",
+        "Your most visited sites appear below the search box",
+        theme::TEXT_DIM,
+    );
+    if toggle(
+        ui,
+        id_of("recent-toggle"),
+        pt(c.right() - PAD_X - 36.0, card_y + (ROW_H - 20.0) / 2.0),
+        s.show_recent_sites,
+    ) {
+        actions.push(AppAction::SetShowRecentSites(!s.show_recent_sites));
+    }
+    let row2 = card_y + ROW_H;
+    divider(ui, c, row2);
+    let desc = match n {
+        0 => "No sites remembered yet".to_string(),
+        1 => "1 site remembered from your browsing".to_string(),
+        n => format!("{n} sites remembered from your browsing"),
+    };
+    row_text(ui, c.x + PAD_X, text_r, row2, ROW_H, "Browsing history for this page", &desc, theme::TEXT_DIM);
+    let btn = Rect::xywh(c.right() - PAD_X - 92.0, row2 + (ROW_H - 32.0) / 2.0, 92.0, 32.0);
+    if button(ui, id_of("clear-sites"), btn, "Clear", n > 0) {
+        actions.push(AppAction::ClearTopSites);
+    }
+    c.y += ROW_H * 2.0;
+
+    // Pinned shortcuts.
+    group_label(ui, c, "Shortcuts");
+    let count = s.shortcuts.len();
+    card(ui, c, (count + 1) as f32 * ROW_H);
+    for (i, site) in s.shortcuts.iter().enumerate() {
+        let y = c.y + i as f32 * ROW_H;
+        if i > 0 {
+            divider(ui, c, y);
+        }
+        let host = host_of(&site.url).unwrap_or_else(|| site.title.clone());
+        let logo_c = pt(c.x + PAD_X + 14.0, y + ROW_H / 2.0);
+        let icon_url = site.icon_url();
+        match favicons.get(&icon_url) {
+            Some(icon) => {
+                ui.g.fill_circle(logo_c, 14.0, theme::FIELD);
+                ui.g.image(&icon_url, icon.w, icon.h, &icon.rgba, Rect::center_size(logo_c, 20.0, 20.0));
+            }
+            None => icons::letter_badge(&mut ui.g, logo_c, 28.0, &host),
+        }
+        row_text(ui, c.x + PAD_X + 42.0, text_r - 20.0, y, ROW_H, &host, &site.url, theme::TEXT_DIM);
+        let btn = Rect::xywh(c.right() - PAD_X - 92.0, y + (ROW_H - 32.0) / 2.0, 92.0, 32.0);
+        if button(ui, id_of(("remove-shortcut", i)), btn, "Remove", true) {
+            actions.push(AppAction::RemoveShortcut(site.url.clone()));
+        }
+    }
+    let y = c.y + count as f32 * ROW_H;
+    if count > 0 {
+        divider(ui, c, y);
+    }
+    let full = count >= MAX_SHORTCUTS;
+    let desc = if full {
+        "You can pin up to 10 sites"
+    } else if data.adding_shortcut {
+        "Type the site's address in the address bar and press Enter"
+    } else {
+        "Pin a site to the New Tab page"
+    };
+    row_text(ui, c.x + PAD_X, text_r, y, ROW_H, "Add a shortcut", desc, theme::TEXT_DIM);
+    let btn = Rect::xywh(c.right() - PAD_X - 92.0, y + (ROW_H - 32.0) / 2.0, 92.0, 32.0);
+    if button(ui, id_of("add-shortcut"), btn, "Add", !full) {
+        actions.push(AppAction::AddShortcutPrompt);
+    }
+    c.y += (count + 1) as f32 * ROW_H;
+}
+
+fn shortcuts_section(ui: &mut Ui, c: &mut Col) {
+    let h = 48.0;
+    card(ui, c, SHORTCUTS.len() as f32 * h);
+    for (i, (what, alts)) in SHORTCUTS.iter().enumerate() {
+        let y = c.y + i as f32 * h;
+        if i > 0 {
+            divider(ui, c, y);
+        }
+        let mid = y + h / 2.0;
+        let left = keycaps(ui, c.right() - PAD_X, mid, alts);
+        let label = Rect::ltrb(c.x + PAD_X, y, left - 12.0, y + h);
+        ui.g.text_ex(label, what, 14.0, theme::TEXT, Align::Left, false, true);
+    }
+    c.y += SHORTCUTS.len() as f32 * h;
+}
+
+fn about_section(ui: &mut Ui, c: &mut Col) {
+    let head = 88.0;
+    let info: [(&str, &str); 3] = [
+        ("Rendering engine", "Microsoft Edge WebView2"),
+        ("Ad blocking", "adblock-rust"),
+        ("Interface", "Native Win32 · Direct2D"),
+    ];
+    let row = 48.0;
+    card(ui, c, head + info.len() as f32 * row);
+
+    let logo = Rect::xywh(c.x + PAD_X, c.y + (head - 48.0) / 2.0, 48.0, 48.0);
+    icons::app_icon(&mut ui.g, logo);
+    let tx = logo.r + 16.0;
+    let tr = c.right() - PAD_X;
+    let mid = c.y + head / 2.0;
+    ui.g.text_ex(Rect::ltrb(tx, mid - 24.0, tr, mid), "Terse", 18.0, theme::TEXT, Align::Left, true, true);
+    let version = format!("Version {}", env!("CARGO_PKG_VERSION"));
+    ui.g.text_ex(Rect::ltrb(tx, mid, tr, mid + 20.0), &version, 13.0, theme::TEXT_DIM, Align::Left, false, true);
+
+    for (i, (k, v)) in info.iter().enumerate() {
+        let y = c.y + head + i as f32 * row;
+        divider(ui, c, y);
+        let half = c.x + c.w * 0.45;
+        ui.g.text_ex(Rect::ltrb(c.x + PAD_X, y, half, y + row), k, 14.0, theme::TEXT, Align::Left, false, true);
+        ui.g.text_ex(Rect::ltrb(half, y, tr, y + row), v, 13.0, theme::TEXT_DIM, Align::Right, false, true);
+    }
+    c.y += head + info.len() as f32 * row;
+}
+
+// ------------------------------------------------------------------ widgets
+
+/// Small heading above a card inside a section.
+fn group_label(ui: &mut Ui, c: &mut Col, title: &str) {
+    c.y += 28.0;
+    ui.g.text_ex(Rect::xywh(c.x + 4.0, c.y, c.w, 20.0), title, 13.0, theme::TEXT_DIM, Align::Left, true, false);
+    c.y += 20.0 + 10.0;
+}
+
+fn panel(ui: &mut Ui, r: Rect) {
+    ui.g.fill_rect(r, RADIUS, theme::CARD);
+    ui.g.stroke_rect(r, RADIUS, CARD_BORDER, 1.0);
+}
+
+fn card(ui: &mut Ui, c: &Col, h: f32) {
+    panel(ui, Rect::xywh(c.x, c.y, c.w, h));
+}
+
+fn divider(ui: &mut Ui, c: &Col, y: f32) {
+    let y = y.round() + 0.5;
+    ui.g.line(pt(c.x + PAD_X, y), pt(c.right() - PAD_X, y), theme::DIVIDER, 1.0);
+}
+
+/// Title (+ optional description) vertically centred in a row of height `h` at `y`.
+#[allow(clippy::too_many_arguments)]
+fn row_text(ui: &mut Ui, l: f32, r: f32, y: f32, h: f32, title: &str, desc: &str, desc_color: Color) {
+    if desc.is_empty() {
+        ui.g.text_ex(Rect::ltrb(l, y, r, y + h), title, 14.0, theme::TEXT, Align::Left, false, true);
+        return;
+    }
+    let mid = y + h / 2.0;
+    ui.g.text_ex(Rect::ltrb(l, mid - 20.0, r, mid), title, 14.0, theme::TEXT, Align::Left, false, true);
+    ui.g.text_ex(Rect::ltrb(l, mid, r, mid + 18.0), desc, 12.5, desc_color, Align::Left, false, true);
+}
+
+/// A selectable card row with a radio indicator on the right; returns true when clicked.
+fn choice_row(ui: &mut Ui, id: u64, row: Rect, on: bool) -> bool {
+    let resp = ui.interact(id, row);
+    let (h, p) = ui.hover_press(id, &resp);
+    if h > 0.0 {
+        ui.g.fill_rect(row.shrink(4.0), 8.0, wash(h, p));
+    }
+    let t = ui.anim(id ^ 0x3, on as u8 as f32, 0.12);
+    let dot = pt(row.r - PAD_X - 9.0, row.center().y);
+    ui.g.stroke_circle(dot, 9.0, theme::TEXT_DIM.lerp(theme::ACCENT, t), 2.0);
+    if t > 0.0 {
+        ui.g.fill_circle(dot, 4.5 * t, theme::ACCENT);
+    }
+    resp.clicked
+}
+
+/// Draws key combinations right-aligned at `right`, centred on `mid`; returns the left edge.
+fn keycaps(ui: &mut Ui, right: f32, mid: f32, alts: &[&[&str]]) -> f32 {
+    let mut x = right;
+    for (ai, keys) in alts.iter().enumerate().rev() {
+        for key in keys.iter().rev() {
+            let w = (ui.g.measure(key, 12.0, true) + 16.0).max(26.0);
+            let r = Rect::xywh(x - w, mid - 13.0, w, 24.0);
+            ui.g.fill_rect(r.translate(0.0, 2.0), 6.0, KEYCAP_EDGE);
+            ui.g.fill_rect(r, 6.0, KEYCAP);
+            ui.g.stroke_rect(r, 6.0, theme::BORDER, 1.0);
+            ui.g.text_ex(r, key, 12.0, theme::TEXT, Align::Center, true, false);
+            x = r.l - 4.0;
+        }
+        if ai > 0 {
+            let w = 24.0;
+            let r = Rect::xywh(x - w, mid - 12.0, w, 24.0);
+            ui.g.text_ex(r, "or", 12.0, theme::TEXT_FAINT, Align::Center, false, false);
+            x = r.l - 4.0;
+        }
+    }
+    x
+}
+
+/// 1234567 -> "1,234,567".
+fn thousands(n: u64) -> String {
+    let s = n.to_string();
+    let mut out = String::with_capacity(s.len() + s.len() / 3);
+    for (i, ch) in s.chars().enumerate() {
+        if i > 0 && (s.len() - i).is_multiple_of(3) {
+            out.push(',');
+        }
+        out.push(ch);
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::thousands;
+
+    #[test]
+    fn groups_digits() {
+        assert_eq!(thousands(0), "0");
+        assert_eq!(thousands(999), "999");
+        assert_eq!(thousands(1000), "1,000");
+        assert_eq!(thousands(1234567), "1,234,567");
+    }
+}
