@@ -99,6 +99,9 @@ pub(super) struct TabNav {
     /// Last trusted click that landed on an invisible viewport-sized layer (a click-jacking
     /// "glass pane"), as reported by the page guard script.
     pub(super) glass_click: Cell<Option<Instant>>,
+    /// The user is interacting with a viewport-sized overlay `<iframe>` (an ad layer, as reported
+    /// by the page guard script): clicks inside it never reach the top document.
+    pub(super) overlay_frame: Cell<bool>,
     /// The vetted URL a hosted popup was opened with: only its first hop skips the redirect
     /// guard, every later hop and navigation in that window is checked.
     pub(super) popup_first: RefCell<Option<String>>,

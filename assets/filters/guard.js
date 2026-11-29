@@ -36,8 +36,10 @@
             } catch (err) { return false; }
         };
         var lastGlass = null;
+        var lastTrusted = 0;
         addEventListener('pointerdown', function (e) {
             if (!e.isTrusted) { return; }
+            lastTrusted = Date.now();
             var el = e.target, href = '', glass = false;
             // Checked before the link test: an invisible full-screen <a href=ad> is a pane too.
             if (isGlass(el)) {
@@ -58,11 +60,100 @@
         }, true);
         addEventListener('keydown', function (e) {
             if (!e.isTrusted) { return; }
+            lastTrusted = Date.now();
             report(e.key === 'Enter' ? linkOf(document.activeElement) : '', false);
         }, true);
+        // Clicks inside an iframe never reach this document. A viewport-sized iframe in a
+        // positioned layer (an ad overlay) that takes focus is reported so the host can refuse
+        // the window it opens.
+        var overlayFrame = null, overlayOpen = false;
+        var isOverlayFrame = function (f) {
+            try {
+                if (!f || f.tagName !== 'IFRAME') { return false; }
+                var r = f.getBoundingClientRect();
+                if (r.width < innerWidth * 0.6 || r.height < innerHeight * 0.6) { return false; }
+                for (var n = f; n && n !== document.body && n !== document.documentElement; n = n.parentElement) {
+                    var p = getComputedStyle(n).position;
+                    if (p === 'fixed' || p === 'absolute' || p === 'sticky') { return true; }
+                }
+            } catch (err) { /* ignore */ }
+            return false;
+        };
+        var checkOverlay = function () {
+            var f = document.activeElement;
+            var now = isOverlayFrame(f);
+            overlayFrame = now ? f : overlayFrame;
+            if (now !== overlayOpen) {
+                overlayOpen = now;
+                try { wv.postMessage(JSON.stringify({ t: 'ov', v: now })); } catch (err) { /* ignore */ }
+            }
+        };
+        var later = function () { setTimeout(checkOverlay, 0); };
+        addEventListener('blur', later, true);
+        addEventListener('focus', later, true);
+
+        // Unprompted overlays are removed before they can swallow the first click. An ad layer
+        // appears on its own after the page has loaded; a real dialog (login, consent, video
+        // lightbox) appears after the user did something, or comes from a well-known provider.
+        var TRUSTED = /(^|\.)(google\.com|gstatic\.com|recaptcha\.net|hcaptcha\.com|cloudflare\.com|stripe\.com|paypal\.com|youtube\.com|youtube-nocookie\.com|vimeo\.com|disqus\.com|sourcepoint\.com|onetrust\.com|cookiebot\.com|didomi\.io|quantcast\.com|usercentrics\.eu|trustarc\.com|typeform\.com|calendly\.com|intercom\.io|zendesk\.com|facebook\.com|twitter\.com|x\.com|apple\.com|microsoft\.com|live\.com|auth0\.com|okta\.com)$/i;
+        var baseOf = function (h) { return String(h).split('.').slice(-2).join('.'); };
+        var framedByUser = function (f) {
+            try {
+                var h = new URL(f.src, location.href).hostname;
+                return !!f.getAttribute('src') && /^https?:/i.test(f.src) &&
+                    (baseOf(h) === baseOf(location.hostname) || TRUSTED.test(h));
+            } catch (err) { return false; }
+        };
+        var zapNode = function (el) {
+            try {
+                el.style.setProperty('display', 'none', 'important');
+                el.style.setProperty('pointer-events', 'none', 'important');
+                if (el.tagName === 'IFRAME') { el.setAttribute('src', 'about:blank'); }
+                wv.postMessage(JSON.stringify({ t: 'ad' }));
+            } catch (err) { /* ignore */ }
+        };
+        var watch = function (el) {
+            if (el.__terse || el.nodeType !== 1) { return; }
+            el.__terse = 1;
+            var quiet = Date.now() - lastTrusted > 2500;
+            [30, 400, 1500].forEach(function (ms) {
+                setTimeout(function () {
+                    if (!quiet || !el.isConnected || el.__zapped) { return; }
+                    var bad = el.tagName === 'IFRAME' ? (isOverlayFrame(el) && !framedByUser(el)) : isGlass(el);
+                    if (bad) { el.__zapped = 1; zapNode(el); }
+                }, ms);
+            });
+        };
+        var scan = function (n) {
+            if (n.nodeType !== 1) { return; }
+            if (n.tagName === 'IFRAME') { watch(n); return; }
+            watch(n);
+            var kids = n.children || [];
+            for (var i = 0; i < kids.length && i < 20; i++) { watch(kids[i]); }
+            var fr = n.querySelectorAll ? n.querySelectorAll('iframe') : [];
+            for (var j = 0; j < fr.length && j < 10; j++) { watch(fr[j]); }
+        };
+        try {
+            new MutationObserver(function (list) {
+                // Elements the parser inserted while loading are the page itself.
+                if (document.readyState === 'loading') { return; }
+                for (var i = 0; i < list.length; i++) {
+                    var add = list[i].addedNodes;
+                    for (var j = 0; j < add.length; j++) { scan(add[j]); }
+                }
+            }).observe(document, { childList: true, subtree: true });
+        } catch (err) { /* ignore */ }
         // The host caught a popup/redirect right after a glass-pane click: kill that layer.
         wv.addEventListener('message', function (ev) {
             var m = ev.data;
+            if (m && m.t === 'zap' && m.f) {
+                try {
+                    if (overlayFrame) { overlayFrame.style.setProperty('display', 'none', 'important'); }
+                } catch (err) { /* ignore */ }
+                overlayFrame = null;
+                overlayOpen = false;
+                return;
+            }
             if (m && m.t === 'zap' && lastGlass) {
                 try {
                     lastGlass.style.setProperty('display', 'none', 'important');

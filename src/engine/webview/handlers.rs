@@ -200,8 +200,7 @@ fn guard_navigation(
     // hop of it) leaves the site without a real link behind the click: a click-hijack.
     if !cancel
         && !linked
-        && glass_click(nav)
-        && nav.last_click.borrow().is_none()
+        && ((glass_click(nav) && nav.last_click.borrow().is_none()) || nav.overlay_frame.get())
         && shield.cross_site(uri, &origin)
     {
         cancel = true;
@@ -264,6 +263,37 @@ fn zap_glass(wv: Option<&ICoreWebView2>) {
         let json = HSTRING::from(r#"{"t":"zap"}"#);
         let _ = unsafe { wv.PostWebMessageAsJson(PCWSTR(json.as_ptr())) };
     }
+}
+
+/// Tells the page guard to remove the overlay iframe the user was last interacting with.
+fn zap_overlay(wv: Option<&ICoreWebView2>) {
+    if let Some(wv) = wv {
+        let json = HSTRING::from(r#"{"t":"zap","f":1}"#);
+        let _ = unsafe { wv.PostWebMessageAsJson(PCWSTR(json.as_ptr())) };
+    }
+}
+
+/// A page-guard `{"t":"ad"}` message: the page script removed an unprompted ad overlay.
+fn parse_ad(message: &str) -> bool {
+    #[derive(serde::Deserialize)]
+    struct Ad {
+        t: String,
+    }
+    message.len() < 64 && serde_json::from_str::<Ad>(message).is_ok_and(|a| a.t == "ad")
+}
+
+/// A page-guard `{"t":"ov","v":bool}` message: whether a viewport-sized overlay iframe has focus.
+fn parse_overlay(message: &str) -> Option<bool> {
+    #[derive(serde::Deserialize)]
+    struct Overlay {
+        t: String,
+        v: bool,
+    }
+    if message.len() > 256 {
+        return None;
+    }
+    let ov: Overlay = serde_json::from_str(message).ok()?;
+    (ov.t == "ov").then_some(ov.v)
 }
 
 /// The clicked link of a page-guard `{"t":"click","h":href,"o":glass}` message (empty when
@@ -432,6 +462,7 @@ impl ControllerCtx {
                 let shield = Rc::clone(&self.shield);
                 let cosmetic = Rc::clone(&cosmetic);
                 let nav = Rc::clone(&nav);
+                let tx = self.tx.clone();
                 let _ = webview.add_WebMessageReceived(
                     &WebMessageReceivedEventHandler::create(Box::new(move |sender, args| {
                         let (Some(wv), Some(args)) = (sender, args) else {
@@ -447,6 +478,14 @@ impl ControllerCtx {
                             nav.last_gesture.set(Some(now));
                             nav.glass_click.set(glass.then_some(now));
                             *nav.last_click.borrow_mut() = (!href.is_empty()).then_some((now, href));
+                            return Ok(());
+                        }
+                        if parse_ad(&msg) {
+                            let _ = tx.send(WebEvent::AdBlocked(tab));
+                            return Ok(());
+                        }
+                        if let Some(open) = parse_overlay(&msg) {
+                            nav.overlay_frame.set(open);
                             return Ok(());
                         }
                         let json =
@@ -490,6 +529,9 @@ impl ControllerCtx {
                                     if glass_click(&nav) {
                                         zap_glass(sender.as_ref());
                                     }
+                                    if nav.overlay_frame.replace(false) {
+                                        zap_overlay(sender.as_ref());
+                                    }
                                     let _ = tx.send(WebEvent::AdBlocked(tab));
                                     let _ = tx.send(WebEvent::Blocked {
                                         tab,
@@ -511,6 +553,7 @@ impl ControllerCtx {
                                 }
                                 if !redirected.as_bool() {
                                     guards::reset_page_state(&nav);
+                                    nav.overlay_frame.set(false);
                                 }
                                 // `$csp=sandbox` on the document itself: no popups from it.
                                 if let Some(mut policy) = shield.sandbox_policy(&uri, &uri, false)
@@ -687,7 +730,13 @@ impl ControllerCtx {
                             return Ok(());
                         }
                         let page = source.borrow().clone();
-                        if web && shield.is_enabled() && !shield.site_disabled(&page) {
+                        // An empty `about:blank` window opened from an overlay iframe is how the ad
+                        // script gets a window it then points at the advert.
+                        let blank = lower.is_empty() || lower == "about:blank";
+                        if (web || (blank && nav.overlay_frame.get()))
+                            && shield.is_enabled()
+                            && !shield.site_disabled(&page)
+                        {
                             let mut user = BOOL(0);
                             let _ = args.IsUserInitiated(&mut user);
                             let user = user.as_bool();
@@ -710,6 +759,27 @@ impl ControllerCtx {
                                 });
                             // A click on an invisible full-viewport layer that opens another site.
                             let glass = user && glass_click(&nav) && shield.cross_site(&uri, &page);
+                            // `window.open` from inside a viewport-sized overlay iframe (the click
+                            // never reached the top document, so no link/glass click was seen).
+                            let overlay = user
+                                && nav.overlay_frame.get()
+                                && (blank || shield.cross_site(&uri, &page));
+                            // A user gesture, yet no trusted click or key in the top document: it
+                            // happened inside an embedded frame (an ad layer). Its window (opened by
+                            // that frame, or relayed to the page by `postMessage`) must be for the
+                            // frame's own site, like a sign-in or share widget, to be allowed.
+                            let top_gesture = nav
+                                .last_gesture
+                                .get()
+                                .is_some_and(|at| at.elapsed() < std::time::Duration::from_secs(5));
+                            let overlay = overlay
+                                || (user
+                                    && web
+                                    && !top_gesture
+                                    && shield.cross_site(&uri, &page)
+                                    && frame.as_deref().is_none_or(|f| {
+                                        same_url(f, &page) || shield.cross_site(&uri, f)
+                                    }));
                             // Plain domain rules (`||popads.net^`) count here too, unless the user
                             // clicked a link to that very site.
                             let listed = shield.check_popup(&uri, &openers)
@@ -717,9 +787,13 @@ impl ControllerCtx {
                                     && openers
                                         .iter()
                                         .any(|o| shield.check_popup_domain(&uri, o)));
-                            if !user || sandboxed || hijack || glass || listed {
+                            if !user || sandboxed || hijack || glass || overlay || listed {
                                 if glass {
                                     zap_glass(sender.as_ref());
+                                }
+                                if overlay {
+                                    nav.overlay_frame.set(false);
+                                    zap_overlay(sender.as_ref());
                                 }
                                 let _ = args.SetHandled(true);
                                 *nav.last_popup_block.borrow_mut() =

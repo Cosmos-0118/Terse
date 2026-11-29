@@ -613,7 +613,6 @@ impl TerseApp {
                 newtab::render(
                     ui,
                     content,
-                    self.settings.search_engine,
                     tiles,
                     &mut self.favicons,
                     &mut actions,

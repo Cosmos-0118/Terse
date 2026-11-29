@@ -68,7 +68,7 @@ impl Section {
             Section::Search => "Used for searches typed in the address bar and on the New Tab page.",
             Section::Privacy => "Block ads and trackers, and keep filter lists up to date.",
             Section::Startup => "Choose what Terse shows when it starts.",
-            Section::NewTab => "Choose the sites shown below the search box on the New Tab page.",
+            Section::NewTab => "Choose the sites shown on the New Tab page.",
             Section::Shortcuts => "Shortcuts that work everywhere in Terse.",
             Section::About => "Version and build information.",
         }
