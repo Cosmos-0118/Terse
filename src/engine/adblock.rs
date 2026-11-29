@@ -195,7 +195,12 @@ fn split_popup_rule(line: &str) -> Option<(Option<String>, Option<String>)> {
         return None;
     }
     let (pattern, opts) = t.rsplit_once('$')?;
-    let tokens: Vec<&str> = opts.split(',').map(str::trim).collect();
+    // `$popunder` is the same thing as `$popup` for a guard that sees the window open.
+    let tokens: Vec<&str> = opts
+        .split(',')
+        .map(str::trim)
+        .map(|o| if o == "popunder" { "popup" } else { o })
+        .collect();
     let has_popup = tokens.contains(&"popup");
     let has_not_popup = tokens.contains(&"~popup");
     if !has_popup && !has_not_popup {
@@ -233,7 +238,7 @@ fn split_popup_rule(line: &str) -> Option<(Option<String>, Option<String>)> {
 
 /// Rewrites a list for the two engines: `(main list, popup rules)`.
 fn split_popup_list(text: &str) -> (std::borrow::Cow<'_, str>, String) {
-    if !text.contains("popup") {
+    if !text.contains("popup") && !text.contains("popunder") {
         return (std::borrow::Cow::Borrowed(text), String::new());
     }
     let mut main = String::with_capacity(text.len());
@@ -547,6 +552,25 @@ impl AdblockShield {
                 && Request::new(target, opener, "document", "GET")
                     .is_ok_and(|req| popup.check_network_request(&req).should_block())
         })
+    }
+
+    /// A script-opened window whose site is blocked by a plain domain rule (`||popads.net^`),
+    /// not only by a `$popup` rule. Callers must exempt a click on a link to that very site.
+    pub fn check_popup_domain(&self, target: &str, opener: &str) -> bool {
+        if web_host(target).is_none() || web_host(opener).is_none() || !self.active_for(opener) {
+            return false;
+        }
+        let Ok(req) = Request::new(target, opener, "document", "GET") else {
+            return false;
+        };
+        if !req.is_third_party {
+            return false;
+        }
+        let Some(root) = site_root(target) else {
+            return false;
+        };
+        Request::new(&root, opener, "document", "GET")
+            .is_ok_and(|r| self.engine.borrow().check_network_request(&r).should_block())
     }
 
     /// Evaluates a WebView2 network request before it reaches the network.
@@ -864,6 +888,10 @@ mod tests {
         let split = |l| split_popup_rule(l);
         assert_eq!(split("||a.example^"), None);
         assert_eq!(split("##.popup"), None);
+        assert_eq!(
+            split("||a.example^$popunder"),
+            Some((None, Some("||a.example^$document".into())))
+        );
         assert_eq!(
             split("||a.example^$popup,third-party"),
             Some((None, Some("||a.example^$document,third-party".into())))

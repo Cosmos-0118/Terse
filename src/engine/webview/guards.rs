@@ -310,7 +310,9 @@ pub(super) fn register_extra_guards(
                 // The user asked for it: a recent click/key, or a navigation they started.
                 let asked = within(nav.last_gesture.get(), Duration::from_secs(5))
                     || (within(nav.chain_started.get(), Duration::from_secs(10))
-                        && (nav.chain_host.get() || nav.chain_user.get()));
+                        && (nav.chain_host.get()
+                            || nav.chain_user.get()
+                            || nav.popup_child.get()));
                 let listed = shield.check(&url, &page, "other", "GET") == Verdict::Block;
                 let drive_by = !asked && risky_download(&url) && shield.cross_site(&url, &page);
                 if listed || drive_by {
@@ -348,9 +350,11 @@ impl ControllerCtx {
         };
         let nav = Rc::new(TabNav::default());
         nav.popup_child.set(true);
-        // The runtime loads the (already vetted) target itself; a later `location.replace` is
-        // a separate navigation and is guarded.
-        nav.host_nav.set(web);
+        // The runtime loads the (already vetted) target itself, so that first hop is let
+        // through; its redirect hops and any later navigation are guarded.
+        if web {
+            *nav.popup_first.borrow_mut() = Some(uri.to_string());
+        }
         self.shared.borrow_mut().slots.insert(
             id,
             Slot {

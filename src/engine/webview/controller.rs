@@ -96,6 +96,12 @@ pub(super) struct TabNav {
     pub(super) last_gesture: Cell<Option<Instant>>,
     /// Last trusted click on a link: when, and the link's `http(s)` target.
     pub(super) last_click: RefCell<Option<(Instant, String)>>,
+    /// Last trusted click that landed on an invisible viewport-sized layer (a click-jacking
+    /// "glass pane"), as reported by the page guard script.
+    pub(super) glass_click: Cell<Option<Instant>>,
+    /// The vetted URL a hosted popup was opened with: only its first hop skips the redirect
+    /// guard, every later hop and navigation in that window is checked.
+    pub(super) popup_first: RefCell<Option<String>>,
     /// Documents/frames of the current page whose `$csp=sandbox` rules apply, by host.
     pub(super) sandbox: RefCell<HashMap<String, SandboxPolicy>>,
     /// Scriptlet/cosmetic scripts registered for embedded frames: `(frame host, script id)`.

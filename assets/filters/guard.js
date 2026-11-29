@@ -11,18 +11,61 @@
     }
 
     if (window.top === window && wv) {
-        var report = function (href) {
-            try { wv.postMessage(JSON.stringify({ t: 'click', h: href })); } catch (e) { /* ignore */ }
+        var report = function (href, glass) {
+            try { wv.postMessage(JSON.stringify({ t: 'click', h: href, o: !!glass })); } catch (e) { /* ignore */ }
         };
+        var linkOf = function (el) {
+            var a = null;
+            try { a = el && el.closest ? el.closest('a[href]') : null; } catch (err) { a = null; }
+            return a && /^https?:/i.test(a.href) ? a.href : '';
+        };
+        // A click-jacking "glass pane": an empty, invisible layer covering most of the viewport.
+        // Only reported; the host acts on it when the click also opens/redirects to another site.
+        var isGlass = function (el) {
+            try {
+                if (!el || el === document.body || el === document.documentElement) { return false; }
+                var cs = getComputedStyle(el);
+                if (cs.position !== 'fixed' && cs.position !== 'absolute') { return false; }
+                var r = el.getBoundingClientRect();
+                if (r.width < innerWidth * 0.5 || r.height < innerHeight * 0.5) { return false; }
+                if ((el.textContent || '').trim() ||
+                    el.querySelector('a[href],button,input,select,textarea,video,audio,img,svg,canvas,iframe')) { return false; }
+                var clear = /^(transparent|rgba\(\s*\d+,\s*\d+,\s*\d+,\s*0\s*\))$/.test(cs.backgroundColor);
+                return parseFloat(cs.opacity) < 0.05 || (clear && cs.backgroundImage === 'none');
+            } catch (err) { return false; }
+        };
+        var lastGlass = null;
         addEventListener('pointerdown', function (e) {
             if (!e.isTrusted) { return; }
-            var el = e.target, a = null;
-            try { a = el && el.closest ? el.closest('a[href]') : null; } catch (err) { a = null; }
-            report(a && /^https?:/i.test(a.href) ? a.href : '');
+            var el = e.target, href = linkOf(el), glass = false;
+            if (!href && isGlass(el)) {
+                glass = true;
+                lastGlass = el;
+                // A real link under the pane is what the user was aiming at.
+                try {
+                    var under = document.elementsFromPoint(e.clientX, e.clientY);
+                    for (var i = 0; i < under.length && !href; i++) {
+                        if (under[i] !== el) { href = linkOf(under[i]); }
+                    }
+                } catch (err) { /* ignore */ }
+            }
+            report(href, glass);
         }, true);
         addEventListener('keydown', function (e) {
-            if (e.isTrusted) { report(''); }
+            if (!e.isTrusted) { return; }
+            report(e.key === 'Enter' ? linkOf(document.activeElement) : '', false);
         }, true);
+        // The host caught a popup/redirect right after a glass-pane click: kill that layer.
+        wv.addEventListener('message', function (ev) {
+            var m = ev.data;
+            if (m && m.t === 'zap' && lastGlass) {
+                try {
+                    lastGlass.style.setProperty('display', 'none', 'important');
+                    lastGlass.style.setProperty('pointer-events', 'none', 'important');
+                } catch (err) { /* ignore */ }
+                lastGlass = null;
+            }
+        });
     }
 
     // Normal single-page apps push a handful of states on load; a trap pushes continuously.

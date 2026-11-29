@@ -171,21 +171,33 @@ fn guard_navigation(
         nav.chain_user.set(user.as_bool());
         nav.chain_started.set(Some(Instant::now()));
         *nav.origin.borrow_mut() = source.borrow().clone();
+        // A hosted popup's vetted first hop; its redirects fall through to the checks below.
+        let first = nav.popup_first.borrow_mut().take();
+        if first.is_some_and(|f| same_url(&f, uri)) {
+            return false;
+        }
     }
     let origin = nav.origin.borrow();
     if nav.chain_host.get() || !shield.is_enabled() || shield.site_disabled(&origin) {
         return false;
     }
     let clicked = nav.chain_user.get();
+    // The gesture only counts as the user's own when it was a click on a link to this very
+    // site; a click handler on a button or an invisible layer that sets `location` carries
+    // the same user-gesture flag but is how click-hijack ads redirect.
+    let linked = clicked && link_click_to(nav, shield, uri);
+    let hijacked = clicked
+        && !linked
+        && (glass_click(nav) || (!redirected && link_click_elsewhere(nav, shield, uri)));
     // A deliberate click on a domain-level rule (newsletter/affiliate links) is the user's
-    // call; `$popup` rules still stop redirect hops behind a click.
+    // call; `$popup` rules still stop redirect hops and script redirects behind a click.
     let mut cancel = match shield.check_navigation(uri, &origin) {
-        RedirectHit::Strict => !(clicked && !redirected),
-        RedirectHit::Loose => !clicked,
+        RedirectHit::Strict => redirected || !linked,
+        RedirectHit::Loose => !clicked || hijacked,
         RedirectHit::None => false,
     };
     if !cancel
-        && !clicked
+        && !linked
         && !redirected
         && let Some((at, blocked)) = nav.last_popup_block.borrow().as_ref()
         && at.elapsed() < POPUP_FALLBACK_WINDOW
@@ -193,7 +205,7 @@ fn guard_navigation(
     {
         cancel = target != from && host_of(blocked).as_deref() == Some(target.as_str());
     }
-    if !cancel && !clicked && !redirected && shield.cross_site(uri, &origin) {
+    if !cancel && !linked && !redirected && shield.cross_site(uri, &origin) {
         // Tab-under: a script opened a window and, in the same moment, sent this tab to a
         // third site (not the opener's, not what was opened).
         let tab_under = nav
@@ -205,24 +217,61 @@ fn guard_navigation(
             });
         // A frame under a `$csp=sandbox` rule without `allow-top-navigation`.
         let sandboxed = nav.sandbox.borrow().values().any(|p| p.no_top_nav);
-        cancel = tab_under || sandboxed;
+        cancel = tab_under || (!clicked && sandboxed);
     }
     cancel
 }
 
-/// The clicked link of a page-guard `{"t":"click","h":href}` message (empty when the
-/// click wasn't on an `http(s)` link). `None` for any other message.
-fn parse_click(message: &str) -> Option<String> {
+/// Same page URL, ignoring case and a trailing slash (the runtime normalises the URL it loads).
+fn same_url(a: &str, b: &str) -> bool {
+    a.trim_end_matches('/').eq_ignore_ascii_case(b.trim_end_matches('/'))
+}
+
+/// A recent trusted click on a link that points to the same site as `uri`.
+fn link_click_to(nav: &TabNav, shield: &AdblockShield, uri: &str) -> bool {
+    nav.last_click
+        .borrow()
+        .as_ref()
+        .is_some_and(|(at, href)| at.elapsed() < guards::CLICK_WINDOW && !shield.cross_site(uri, href))
+}
+
+/// A recent trusted click on a link that points somewhere other than `uri`.
+fn link_click_elsewhere(nav: &TabNav, shield: &AdblockShield, uri: &str) -> bool {
+    nav.last_click
+        .borrow()
+        .as_ref()
+        .is_some_and(|(at, href)| at.elapsed() < guards::CLICK_WINDOW && shield.cross_site(uri, href))
+}
+
+/// A recent trusted click landed on an invisible viewport-sized layer.
+fn glass_click(nav: &TabNav) -> bool {
+    nav.glass_click.get().is_some_and(|at| at.elapsed() < guards::CLICK_WINDOW)
+}
+
+/// Tells the page guard to disable the glass pane it last saw clicked.
+fn zap_glass(wv: Option<&ICoreWebView2>) {
+    if let Some(wv) = wv {
+        let json = HSTRING::from(r#"{"t":"zap"}"#);
+        let _ = unsafe { wv.PostWebMessageAsJson(PCWSTR(json.as_ptr())) };
+    }
+}
+
+/// The clicked link of a page-guard `{"t":"click","h":href,"o":glass}` message (empty when
+/// the click wasn't on an `http(s)` link) and whether it hit an invisible full-viewport layer.
+/// `None` for any other message.
+fn parse_click(message: &str) -> Option<(String, bool)> {
     #[derive(serde::Deserialize)]
     struct Click {
         t: String,
         h: String,
+        #[serde(default)]
+        o: bool,
     }
     if message.len() > 4096 {
         return None;
     }
     let click: Click = serde_json::from_str(message).ok()?;
-    (click.t == "click").then(|| if is_web(&click.h) { click.h } else { String::new() })
+    (click.t == "click").then(|| (if is_web(&click.h) { click.h } else { String::new() }, click.o))
 }
 
 /// URL of the frame that called `window.open`, when it differs from the top-level page.
@@ -383,9 +432,10 @@ impl ControllerCtx {
                             return Ok(());
                         }
                         let msg = take_pwstr(msg);
-                        if let Some(href) = parse_click(&msg) {
+                        if let Some((href, glass)) = parse_click(&msg) {
                             let now = Instant::now();
                             nav.last_gesture.set(Some(now));
+                            nav.glass_click.set(glass.then_some(now));
                             *nav.last_click.borrow_mut() = (!href.is_empty()).then_some((now, href));
                             return Ok(());
                         }
@@ -427,6 +477,9 @@ impl ControllerCtx {
                                     let _ = args.SetCancel(true);
                                     // A cancelled hop leaves the page where it was.
                                     *source.borrow_mut() = nav.origin.borrow().clone();
+                                    if glass_click(&nav) {
+                                        zap_glass(sender.as_ref());
+                                    }
                                     let _ = tx.send(WebEvent::AdBlocked(tab));
                                     let _ = tx.send(WebEvent::Blocked {
                                         tab,
@@ -608,7 +661,7 @@ impl ControllerCtx {
                 let ctx = self.clone();
                 let env = env.clone();
                 let _ = webview.add_NewWindowRequested(
-                    &NewWindowRequestedEventHandler::create(Box::new(move |_, args| {
+                    &NewWindowRequestedEventHandler::create(Box::new(move |sender, args| {
                         let Some(args) = args else { return Ok(()) };
                         let mut uri = PWSTR::null();
                         let uri = if args.Uri(&mut uri).is_ok() {
@@ -645,7 +698,19 @@ impl ControllerCtx {
                                         && shield.cross_site(&uri, &page)
                                         && shield.cross_site(&uri, href)
                                 });
-                            if !user || sandboxed || hijack || shield.check_popup(&uri, &openers) {
+                            // A click on an invisible full-viewport layer that opens another site.
+                            let glass = user && glass_click(&nav) && shield.cross_site(&uri, &page);
+                            // Plain domain rules (`||popads.net^`) count here too, unless the user
+                            // clicked a link to that very site.
+                            let listed = shield.check_popup(&uri, &openers)
+                                || (!link_click_to(&nav, &shield, &uri)
+                                    && openers
+                                        .iter()
+                                        .any(|o| shield.check_popup_domain(&uri, o)));
+                            if !user || sandboxed || hijack || glass || listed {
+                                if glass {
+                                    zap_glass(sender.as_ref());
+                                }
                                 let _ = args.SetHandled(true);
                                 *nav.last_popup_block.borrow_mut() =
                                     Some((Instant::now(), uri.clone()));
