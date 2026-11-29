@@ -193,9 +193,19 @@ fn guard_navigation(
     // call; `$popup` rules still stop redirect hops and script redirects behind a click.
     let mut cancel = match shield.check_navigation(uri, &origin) {
         RedirectHit::Strict => redirected || !linked,
-        RedirectHit::Loose => !clicked || hijacked,
+        RedirectHit::Loose => !clicked || hijacked || (redirected && nav.popup_child.get()),
         RedirectHit::None => false,
     };
+    // An invisible full-viewport layer was just clicked and this navigation (or a redirect
+    // hop of it) leaves the site without a real link behind the click: a click-hijack.
+    if !cancel
+        && !linked
+        && glass_click(nav)
+        && nav.last_click.borrow().is_none()
+        && shield.cross_site(uri, &origin)
+    {
+        cancel = true;
+    }
     if !cancel
         && !linked
         && !redirected

@@ -30,15 +30,17 @@
                 if (r.width < innerWidth * 0.5 || r.height < innerHeight * 0.5) { return false; }
                 if ((el.textContent || '').trim() ||
                     el.querySelector('a[href],button,input,select,textarea,video,audio,img,svg,canvas,iframe')) { return false; }
-                var clear = /^(transparent|rgba\(\s*\d+,\s*\d+,\s*\d+,\s*0\s*\))$/.test(cs.backgroundColor);
+                var bg = /^rgba\(\s*\d+,\s*\d+,\s*\d+,\s*([\d.]+)\s*\)$/.exec(cs.backgroundColor);
+                var clear = cs.backgroundColor === 'transparent' || (bg && parseFloat(bg[1]) < 0.05);
                 return parseFloat(cs.opacity) < 0.05 || (clear && cs.backgroundImage === 'none');
             } catch (err) { return false; }
         };
         var lastGlass = null;
         addEventListener('pointerdown', function (e) {
             if (!e.isTrusted) { return; }
-            var el = e.target, href = linkOf(el), glass = false;
-            if (!href && isGlass(el)) {
+            var el = e.target, href = '', glass = false;
+            // Checked before the link test: an invisible full-screen <a href=ad> is a pane too.
+            if (isGlass(el)) {
                 glass = true;
                 lastGlass = el;
                 // A real link under the pane is what the user was aiming at.
@@ -48,6 +50,9 @@
                         if (under[i] !== el) { href = linkOf(under[i]); }
                     }
                 } catch (err) { /* ignore */ }
+            } else {
+                href = linkOf(el);
+                lastGlass = null;
             }
             report(href, glass);
         }, true);
