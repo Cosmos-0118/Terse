@@ -136,14 +136,20 @@ impl TerseApp {
         self.session_dirty = true;
     }
 
-    pub(super) fn open_settings(&mut self) {
-        match self.tabs.iter().find(|t| t.page() == Page::Settings) {
+    /// Show an internal page (settings, history, ...): reuse its tab if it is already open.
+    pub(super) fn open_internal(&mut self, url: &str) {
+        let page = Page::of(url);
+        match self.tabs.iter().find(|t| t.page() == page) {
             Some(t) => self.select(t.id),
             None => {
                 let at = self.active_index() + 1;
-                self.open_tab(SETTINGS_URL, at);
+                self.open_tab(url, at);
             }
         }
+    }
+
+    pub(super) fn open_settings(&mut self) {
+        self.open_internal(SETTINGS_URL);
     }
 
     /// The address bar lost focus: a pending "add shortcut" entry is abandoned.

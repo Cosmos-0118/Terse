@@ -12,15 +12,20 @@ use tokio::runtime::Handle;
 use crate::engine::adblock::AdblockShield;
 use crate::engine::favicon::FaviconCache;
 use crate::engine::webview::{PhysicalRect, WebEvent, WebViewHost};
+use crate::model::blocklog::{self, BlockEntry, BlockLog};
+use crate::model::history::{History, now_secs};
 use crate::model::omnibox::{self, host_of};
 use crate::model::session::{SavedTab, Session};
 use crate::model::settings::{AppSettings, MAX_SHORTCUTS};
 use crate::model::shortcuts::Shortcut;
-use crate::model::tab::{NEW_TAB_URL, Page, Tab};
+use crate::model::tab::{ADBLOCK_URL, HISTORY_URL, NEW_TAB_URL, Page, Tab};
+use crate::platform::clock::local_offset_secs;
 use crate::platform::gfx::Rect;
 use crate::platform::wake::Waker;
 use crate::ui::chrome::tabstrip::{self, TabStripState};
 use crate::ui::chrome::toolbar::{self, OmniboxState, ToolbarData};
+use crate::ui::pages::adblock::{self, AdblockData, AdblockState};
+use crate::ui::pages::history::{self, HistoryData, HistoryState};
 use crate::ui::pages::settings::{self, FilterStatus, SettingsData, SettingsState};
 use crate::ui::pages::newtab::Tile;
 use crate::ui::pages::{error, newtab};
@@ -54,6 +59,13 @@ pub struct TerseApp {
     session: Session,
     session_dirty: bool,
     last_session_save: Instant,
+    history: History,
+    /// Bumped on every change to `history`, so the History page knows when to regroup.
+    history_rev: u64,
+    history_dirty: bool,
+    last_history_save: Instant,
+    /// What the shield stopped this run (memory only).
+    blocklog: BlockLog,
     /// Cached New Tab tiles; cleared whenever visit data changes.
     top_sites: Option<Vec<Tile>>,
     /// The next address-bar submit pins a site instead of navigating.
@@ -67,6 +79,8 @@ pub struct TerseApp {
     strip: TabStripState,
     pub omni: OmniboxState,
     settings_ui: SettingsState,
+    history_ui: HistoryState,
+    adblock_ui: AdblockState,
     filter_status: FilterStatus,
     init_error: Option<String>,
     pub fullscreen: bool,
@@ -106,6 +120,11 @@ impl TerseApp {
             top_sites: None,
             adding_shortcut: false,
             last_session_save: Instant::now(),
+            history: History::load(),
+            history_rev: 0,
+            history_dirty: false,
+            last_history_save: Instant::now(),
+            blocklog: BlockLog::default(),
             tabs: Vec::new(),
             active: 0,
             next_id: 1,
@@ -113,6 +132,8 @@ impl TerseApp {
             strip: TabStripState::default(),
             omni: OmniboxState::default(),
             settings_ui: SettingsState::default(),
+            history_ui: HistoryState::default(),
+            adblock_ui: AdblockState::default(),
             filter_status: FilterStatus::Idle,
             init_error: None,
             fullscreen: false,
@@ -203,6 +224,10 @@ impl TerseApp {
                             self.session.record_visit(&url);
                             self.top_sites = None;
                         }
+                        if self.history.record(&url, now_secs()) {
+                            self.history_rev += 1;
+                            self.history_dirty = true;
+                        }
                         self.session_dirty = true;
                     }
                 }
@@ -211,6 +236,10 @@ impl TerseApp {
                         tab.title = title.clone();
                         let url = tab.url.clone();
                         self.session.update_site(&url, Some(&title), None);
+                        if self.history.set_title(&url, &title) {
+                            self.history_rev += 1;
+                            self.history_dirty = true;
+                        }
                         self.top_sites = None;
                         self.session_dirty = true;
                     }
@@ -260,6 +289,16 @@ impl TerseApp {
                     if let Some(tab) = self.tab_mut(id) {
                         tab.blocked += 1;
                     }
+                }
+                WebEvent::BlockLog { kind, url, resource, page } => {
+                    self.blocklog.push(BlockEntry {
+                        time: now_secs(),
+                        host: host_of(&url).unwrap_or_default(),
+                        page_host: host_of(&page).unwrap_or_default(),
+                        resource: blocklog::resource_label(resource).to_string(),
+                        kind,
+                        url,
+                    });
                 }
                 WebEvent::OpenInNewTab(url) => {
                     let at = self.active_index() + 1;
@@ -373,6 +412,7 @@ impl TerseApp {
             Shortcut::Forward => self.webview.go_forward(self.active),
             Shortcut::ToggleFullscreen => self.set_fullscreen(!self.fullscreen),
             Shortcut::OpenSettings => self.open_settings(),
+            Shortcut::OpenHistory => self.open_internal(HISTORY_URL),
         }
     }
 
@@ -412,6 +452,24 @@ impl TerseApp {
                 self.webview.stop(self.active);
             }
             AppAction::OpenSettings => self.open_settings(),
+            AppAction::OpenHistory => self.open_internal(HISTORY_URL),
+            AppAction::OpenAdblock => self.open_internal(ADBLOCK_URL),
+            AppAction::OpenNewTab(url) => {
+                let at = self.active_index() + 1;
+                self.open_tab(&url, at);
+            }
+            AppAction::RemoveHistory { url, time } => {
+                if self.history.remove(&url, time) {
+                    self.history_rev += 1;
+                    self.history_dirty = true;
+                }
+            }
+            AppAction::ClearHistory => {
+                self.history.clear();
+                self.history_rev += 1;
+                self.history_dirty = true;
+            }
+            AppAction::ClearBlockLog => self.blocklog.clear(),
             AppAction::FocusPage => {
                 self.adding_shortcut = false;
                 if self.tabs[self.active_index()].page() == Page::Web {
@@ -525,6 +583,16 @@ impl TerseApp {
     pub fn save_session(&mut self) {
         self.snapshot_session();
         self.session.save();
+        if std::mem::take(&mut self.history_dirty) {
+            self.history.save();
+        }
+    }
+
+    fn save_history_in_background(&mut self) {
+        self.history_dirty = false;
+        self.last_history_save = Instant::now();
+        let history = self.history.clone();
+        self.rt.spawn_blocking(move || history.save());
     }
 
     // -------------------------------------------------------------- frame
@@ -641,6 +709,33 @@ impl TerseApp {
                 &mut self.favicons,
                 &mut actions,
             ),
+            Page::History => history::render(
+                ui,
+                content,
+                &mut self.history_ui,
+                HistoryData {
+                    entries: &self.history.entries,
+                    sites: &self.session.sites,
+                    revision: self.history_rev,
+                    now: now_secs(),
+                    offset: local_offset_secs(),
+                },
+                &mut self.favicons,
+                &mut actions,
+            ),
+            Page::Adblock => adblock::render(
+                ui,
+                content,
+                &mut self.adblock_ui,
+                AdblockData {
+                    log: &self.blocklog,
+                    enabled: self.shield.is_enabled(),
+                    blocked_total: self.shield.total_blocked(),
+                    rule_count: self.shield.rule_count(),
+                    offset: local_offset_secs(),
+                },
+                &mut actions,
+            ),
             Page::Web => {
                 if !chrome_only {
                     ui.g.fill_rect(content, 0.0, theme::PAGE);
@@ -723,6 +818,13 @@ impl TerseApp {
             self.save_session_in_background();
         } else if self.session_dirty {
             ui.request_frame_after(Duration::from_secs(2));
+        }
+        if self.history_dirty {
+            if self.last_history_save.elapsed() >= Duration::from_secs(3) {
+                self.save_history_in_background();
+            } else {
+                ui.request_frame_after(Duration::from_secs(3));
+            }
         }
     }
 }

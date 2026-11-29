@@ -49,6 +49,9 @@ pub struct Ui {
     pub wake_after: Option<Duration>,
     /// Strip areas that are *not* window-drag area (tabs, buttons), refilled every frame.
     pub caption_blockers: Vec<Rect>,
+    /// Characters typed this frame while the page (not the address bar) had focus; backspace
+    /// is `\u{8}` and Escape `\u{1b}`. Cleared by [`Ui::end_frame`].
+    pub typed: String,
     active: Option<u64>,
     /// Animated values with the frame they were last touched; stale ones (closed tabs,
     /// widgets of pages no longer shown) are pruned so the map can't grow without bound.
@@ -79,6 +82,7 @@ impl Ui {
             animating: false,
             wake_after: None,
             caption_blockers: Vec::new(),
+            typed: String::new(),
             active: None,
             anims: HashMap::new(),
             frame: 0,
@@ -111,6 +115,7 @@ impl Ui {
         self.input.released = false;
         self.input.mid_released = false;
         self.input.wheel = 0.0;
+        self.typed.clear();
     }
 
     /// Ask for another frame after `d` (like a repaint timer).

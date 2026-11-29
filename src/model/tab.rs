@@ -4,12 +4,16 @@ use super::omnibox::host_of;
 
 pub const NEW_TAB_URL: &str = "terse://newtab";
 pub const SETTINGS_URL: &str = "terse://settings";
+pub const HISTORY_URL: &str = "terse://history";
+pub const ADBLOCK_URL: &str = "terse://adblock";
 
 /// What occupies a tab's content area.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Page {
     NewTab,
     Settings,
+    History,
+    Adblock,
     Web,
 }
 
@@ -18,6 +22,8 @@ impl Page {
         match url {
             "" | NEW_TAB_URL | "about:blank" => Page::NewTab,
             SETTINGS_URL => Page::Settings,
+            HISTORY_URL => Page::History,
+            ADBLOCK_URL => Page::Adblock,
             _ => Page::Web,
         }
     }
@@ -217,6 +223,8 @@ impl Tab {
         match self.page() {
             Page::NewTab => "New Tab".to_string(),
             Page::Settings => "Settings".to_string(),
+            Page::History => "History".to_string(),
+            Page::Adblock => "Ad blocking".to_string(),
             Page::Web => host_of(&self.url).unwrap_or_else(|| self.url.clone()),
         }
     }
@@ -238,6 +246,8 @@ mod tests {
     fn classifies_internal_pages() {
         assert_eq!(Page::of(NEW_TAB_URL), Page::NewTab);
         assert_eq!(Page::of(SETTINGS_URL), Page::Settings);
+        assert_eq!(Page::of(HISTORY_URL), Page::History);
+        assert_eq!(Page::of(ADBLOCK_URL), Page::Adblock);
         assert_eq!(Page::of("https://example.com"), Page::Web);
     }
 

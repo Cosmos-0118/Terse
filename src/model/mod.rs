@@ -1,5 +1,8 @@
 //! Pure browser data and rules. Nothing here touches Win32, Direct2D or WebView2.
 
+pub mod blocklog;
+pub mod datetime;
+pub mod history;
 pub mod omnibox;
 pub mod session;
 pub mod settings;

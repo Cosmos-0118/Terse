@@ -114,6 +114,7 @@ const SHORTCUTS: &[(&str, &[&[&str]])] = &[
     ("Find in page", &[&["Ctrl", "F"]]),
     ("Zoom in / out", &[&["Ctrl", "+"], &["Ctrl", "−"]]),
     ("Full screen", &[&["F11"]]),
+    ("History", &[&["Ctrl", "H"]]),
     ("Developer tools", &[&["F12"]]),
 ];
 
@@ -369,6 +370,27 @@ fn privacy_section(ui: &mut Ui, c: &mut Col, data: &SettingsData<'_>, actions: &
     let btn = Rect::xywh(c.right() - PAD_X - 92.0, row2 + (ROW_H - 32.0) / 2.0, 92.0, 32.0);
     if button(ui, id_of("update-lists"), btn, if busy { "Updating…" } else { "Update" }, !busy) {
         actions.push(AppAction::UpdateFilterLists);
+    }
+    c.y += ROW_H * 2.0;
+
+    group_label(ui, c, "Activity");
+    let card_y = c.y;
+    card(ui, c, ROW_H * 2.0);
+    let btn_w = 104.0;
+    let rows = [
+        ("Blocked requests", "See what the shield has stopped", "View log", "open-adblock", AppAction::OpenAdblock),
+        ("Browsing history", "Pages you have visited, with search", "Open", "open-history", AppAction::OpenHistory),
+    ];
+    for (i, (title, desc, label, id, action)) in rows.into_iter().enumerate() {
+        let y = card_y + i as f32 * ROW_H;
+        if i > 0 {
+            divider(ui, c, y);
+        }
+        row_text(ui, c.x + PAD_X, text_r, y, ROW_H, title, desc, theme::TEXT_DIM);
+        let btn = Rect::xywh(c.right() - PAD_X - btn_w, y + (ROW_H - 32.0) / 2.0, btn_w, 32.0);
+        if button(ui, id_of(id), btn, label, true) {
+            actions.push(action);
+        }
     }
     c.y += ROW_H * 2.0;
 
@@ -631,7 +653,7 @@ fn keycaps(ui: &mut Ui, right: f32, mid: f32, alts: &[&[&str]]) -> f32 {
 }
 
 /// 1234567 -> "1,234,567".
-fn thousands(n: u64) -> String {
+pub(super) fn thousands(n: u64) -> String {
     let s = n.to_string();
     let mut out = String::with_capacity(s.len() + s.len() / 3);
     for (i, ch) in s.chars().enumerate() {

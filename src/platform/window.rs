@@ -772,6 +772,17 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                     DefWindowProcW(hwnd, msg, wp, lp)
                 }
             }
+            WM_CHAR => {
+                // Ctrl+<letter> arrives as a control character; those are shortcuts, not text.
+                let (ctrl, _, alt) = mods();
+                if let Some(ch) = char::from_u32(wp.0 as u32).filter(|_| !ctrl && !alt) {
+                    with_shell(|s| {
+                        s.ui.typed.push(ch);
+                        invalidate(hwnd);
+                    });
+                }
+                LRESULT(0)
+            }
             WM_APP_KEY => {
                 let m = lp.0;
                 with_shell(|s| s.run_shortcut(wp.0 as u32, m & 1 != 0, m & 2 != 0, m & 4 != 0));

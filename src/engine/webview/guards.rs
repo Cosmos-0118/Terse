@@ -3,6 +3,7 @@
 //! embedded-frame hooks, the in-page guard script, and drive-by downloads / notification
 //! prompts / external-app launches.
 
+use crate::model::blocklog::BlockKind;
 use std::cell::RefCell;
 use std::ffi::c_void;
 use std::rc::Rc;
@@ -332,6 +333,12 @@ pub(super) fn register_extra_guards(
                 if listed || drive_by {
                     let _ = args.SetCancel(true);
                     let _ = tx.send(WebEvent::AdBlocked(tab));
+                    let _ = tx.send(WebEvent::BlockLog {
+                        kind: BlockKind::Download,
+                        url: url.clone(),
+                        resource: "",
+                        page: page.clone(),
+                    });
                 }
                 Ok(())
             }));

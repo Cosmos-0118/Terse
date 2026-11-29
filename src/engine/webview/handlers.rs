@@ -2,6 +2,7 @@
 
 use std::rc::Rc;
 
+use crate::model::blocklog::BlockKind;
 use crate::model::shortcuts::Shortcut;
 use super::WebEvent;
 use std::cell::{Cell, RefCell};
@@ -487,6 +488,7 @@ impl ControllerCtx {
                                 );
                             }
                         }
+                        let replaced = matches!(verdict, Verdict::Redirect { .. });
                         let response = match verdict {
                             Verdict::Allow => return Ok(()),
                             Verdict::Redirect { mime, body } => surrogate_response(&env, &mime, &body),
@@ -506,6 +508,12 @@ impl ControllerCtx {
                             );
                             let _ = args.SetResponse(&resp);
                             let _ = tx.send(WebEvent::AdBlocked(tab));
+                            let _ = tx.send(WebEvent::BlockLog {
+                                kind: if replaced { BlockKind::Replaced } else { BlockKind::Blocked },
+                                url: uri.clone(),
+                                resource: resource_type(kind),
+                                page: src.clone(),
+                            });
                         }
                         Ok(())
                     })),
@@ -627,6 +635,12 @@ impl ControllerCtx {
                                         zap_overlay(sender.as_ref());
                                     }
                                     let _ = tx.send(WebEvent::AdBlocked(tab));
+                                    let _ = tx.send(WebEvent::BlockLog {
+                                        kind: BlockKind::Redirect,
+                                        url: uri.clone(),
+                                        resource: "",
+                                        page: source.borrow().clone(),
+                                    });
                                     let _ = tx.send(WebEvent::Blocked {
                                         tab,
                                         popup: false,
@@ -933,6 +947,12 @@ impl ControllerCtx {
                                 *nav.last_popup_block.borrow_mut() =
                                     Some((Instant::now(), uri.clone()));
                                 let _ = tx.send(WebEvent::AdBlocked(tab));
+                                let _ = tx.send(WebEvent::BlockLog {
+                                    kind: BlockKind::Popup,
+                                    url: uri.clone(),
+                                    resource: "",
+                                    page: page.clone(),
+                                });
                                 let _ = tx.send(WebEvent::Blocked {
                                     tab,
                                     popup: true,

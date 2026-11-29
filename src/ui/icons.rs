@@ -133,6 +133,11 @@ pub fn search(g: &mut Gfx, c: Pt, s: f32, col: Color) {
     );
 }
 
+pub fn clock(g: &mut Gfx, c: Pt, s: f32, col: Color) {
+    g.stroke_circle(c, s * 0.44, col, 1.5);
+    g.polyline(&[pt(c.x, c.y - s * 0.24), c, pt(c.x + s * 0.18, c.y + s * 0.1)], col, 1.5);
+}
+
 pub fn shield(g: &mut Gfx, c: Pt, s: f32, col: Color, filled: bool) {
     let w = s * 0.42;
     let pts = [

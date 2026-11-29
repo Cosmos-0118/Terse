@@ -22,6 +22,7 @@ use webview2_com::TrySuspendCompletedHandler;
 use windows_core::{BOOL, Interface};
 
 use crate::engine::adblock::AdblockShield;
+use crate::model::blocklog::BlockKind;
 use crate::model::shortcuts::Shortcut;
 use crate::platform::wake::Waker;
 
@@ -52,6 +53,13 @@ pub enum WebEvent {
     DomReady(u64),
     FaviconChanged(u64, String),
     AdBlocked(u64),
+    /// What the shield just stopped, for the Ad blocking page (`resource` is an engine type).
+    BlockLog {
+        kind: BlockKind,
+        url: String,
+        resource: &'static str,
+        page: String,
+    },
     OpenInNewTab(String),
     /// A redirect or popup was cancelled; `url` can still be opened on request.
     Blocked {

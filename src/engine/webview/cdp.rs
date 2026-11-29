@@ -26,6 +26,7 @@ use windows_core::{HSTRING, Interface, PCWSTR, PWSTR};
 use super::{EventTx, WebEvent};
 use crate::engine::adblock::{AdblockShield, Verdict};
 use crate::engine::telemetry;
+use crate::model::blocklog::BlockKind;
 
 /// What the network blocker needs for one tab.
 pub(super) struct NetShield {
@@ -315,6 +316,7 @@ fn on_request_paused(wv: &ICoreWebView2, tab: u64, session: &str, v: &Value) {
                 format_args!("{method} type={rtype} url={:?} page={page:?}", cut(url, 300)),
             );
             let _ = net.tx.send(WebEvent::AdBlocked(tab));
+            log_block(&net, BlockKind::Blocked, url, rtype, &page);
             call(
                 wv,
                 session,
@@ -330,6 +332,7 @@ fn on_request_paused(wv: &ICoreWebView2, tab: u64, session: &str, v: &Value) {
                 format_args!("{method} type={rtype} surrogate={mime} url={:?}", cut(url, 300)),
             );
             let _ = net.tx.send(WebEvent::AdBlocked(tab));
+            log_block(&net, BlockKind::Replaced, url, rtype, &page);
             call(
                 wv,
                 session,
@@ -349,6 +352,16 @@ fn on_request_paused(wv: &ICoreWebView2, tab: u64, session: &str, v: &Value) {
             );
         }
     }
+}
+
+/// Tells the Ad blocking page what was stopped.
+fn log_block(net: &NetShield, kind: BlockKind, url: &str, rtype: &str, page: &str) {
+    let _ = net.tx.send(WebEvent::BlockLog {
+        kind,
+        url: url.to_string(),
+        resource: engine_type(rtype),
+        page: page.to_string(),
+    });
 }
 
 fn cut(s: &str, n: usize) -> String {

@@ -16,6 +16,7 @@ pub enum Shortcut {
     Forward,
     ToggleFullscreen,
     OpenSettings,
+    OpenHistory,
 }
 
 /// Map a Win32 virtual-key code + modifier state to a shortcut (used for keys pressed inside web pages).
@@ -49,6 +50,7 @@ pub fn from_virtual_key(vk: u32, ctrl: bool, shift: bool, alt: bool) -> Option<S
         _ if vk == VK_NEXT && !shift => Some(Shortcut::NextTab),
         _ if vk == VK_PRIOR && !shift => Some(Shortcut::PrevTab),
         _ if vk == VK_OEM_COMMA && !shift => Some(Shortcut::OpenSettings),
+        _ if letter(b'H') && !shift => Some(Shortcut::OpenHistory),
         _ if (b'1' as u32..=b'8' as u32).contains(&vk) && !shift => {
             Some(Shortcut::SelectTab((vk - b'1' as u32) as usize))
         }

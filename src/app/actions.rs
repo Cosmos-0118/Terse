@@ -21,6 +21,9 @@ pub enum AppAction {
     Reload,
     Stop,
     OpenSettings,
+    OpenHistory,
+    /// The Ad blocking page: what the shield has stopped.
+    OpenAdblock,
     ToggleAdblock,
     /// Open the popup / follow the redirect the shield just blocked.
     AllowBlocked,
@@ -37,6 +40,12 @@ pub enum AppAction {
     /// Unpin the shortcut with this URL.
     RemoveShortcut(String),
     ClearTopSites,
+    /// Open a URL in a new tab next to the current one.
+    OpenNewTab(String),
+    /// History page: remove one visit.
+    RemoveHistory { url: String, time: u64 },
+    ClearHistory,
+    ClearBlockLog,
     /// Give keyboard focus back to the page (e.g. Escape in the address bar).
     FocusPage,
     /// Start editing the address bar (clicked the field or the New Tab search box).

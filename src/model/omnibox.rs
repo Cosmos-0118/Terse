@@ -1,7 +1,7 @@
 //! Address bar input handling: decide whether text is a URL or a search, and format URLs for display.
 
 use super::settings::SearchEngine;
-use super::tab::{NEW_TAB_URL, SETTINGS_URL};
+use super::tab::{ADBLOCK_URL, HISTORY_URL, NEW_TAB_URL, SETTINGS_URL};
 
 /// Turn whatever the user typed into a URL to load.
 pub fn resolve_input(raw: &str, engine: SearchEngine) -> Option<String> {
@@ -13,6 +13,12 @@ pub fn resolve_input(raw: &str, engine: SearchEngine) -> Option<String> {
     match lower.as_str() {
         "terse://settings" | "about:settings" | "chrome://settings" | "edge://settings" => {
             return Some(SETTINGS_URL.to_string());
+        }
+        "terse://history" | "about:history" | "chrome://history" | "edge://history" => {
+            return Some(HISTORY_URL.to_string());
+        }
+        "terse://adblock" | "about:adblock" | "terse://blocked" => {
+            return Some(ADBLOCK_URL.to_string());
         }
         "terse://newtab" | "about:newtab" | "chrome://newtab" => {
             return Some(NEW_TAB_URL.to_string());
