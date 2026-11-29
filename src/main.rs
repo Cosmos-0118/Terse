@@ -3,6 +3,7 @@
 mod app;
 mod engine;
 mod model;
+mod perf;
 mod platform;
 mod ui;
 

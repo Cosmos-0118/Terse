@@ -102,6 +102,7 @@ impl TerseApp {
         let waker = Waker(hwnd);
         let settings = AppSettings::load();
         crate::engine::telemetry::set_enabled(settings.telemetry);
+        crate::perf::set_enabled(settings.perf_log);
         let shield = Rc::new(AdblockShield::new(settings.adblock_enabled, waker));
         let webview = WebViewHost::new(hwnd, Rc::clone(&shield), waker);
         let session = Session::load();
@@ -522,6 +523,11 @@ impl TerseApp {
                 crate::engine::telemetry::set_enabled(on);
                 self.webview.set_telemetry(on);
             }
+            AppAction::SetPerfLog(on) => {
+                self.settings.perf_log = on;
+                self.settings.save();
+                crate::perf::set_enabled(on);
+            }
             AppAction::SetShowRecentSites(on) => {
                 self.settings.show_recent_sites = on;
                 self.settings.save();
@@ -600,11 +606,20 @@ impl TerseApp {
     /// Poll events, lay out and paint the whole window, and sync the native web view.
     /// Returns the actions to run once painting is finished.
     pub fn frame(&mut self, ui: &mut Ui) {
-        self.apply_background_work();
-        for url in self.favicons.poll() {
-            ui.g.forget_image(&url);
+        {
+            let _p = crate::perf::scope("apply_background_work", 0);
+            self.apply_background_work();
         }
-        self.poll_events();
+        {
+            let _p = crate::perf::scope("favicons.poll", 0);
+            for url in self.favicons.poll() {
+                ui.g.forget_image(&url);
+            }
+        }
+        {
+            let _p = crate::perf::scope("poll_events", 0);
+            self.poll_events();
+        }
 
         // Advance per-tab loading bar easing (frame-rate-independent).
         for tab in &mut self.tabs {
@@ -647,6 +662,7 @@ impl TerseApp {
         let mut content_top = 0.0;
         if !self.fullscreen {
             let strip = Rect::ltrb(0.0, 0.0, w, tabstrip::HEIGHT);
+            let _p = crate::perf::scope("tabstrip", 0);
             tabstrip::render(
                 ui,
                 strip,
@@ -656,7 +672,9 @@ impl TerseApp {
                 &mut self.favicons,
                 &mut actions,
             );
+            drop(_p);
             let bar = Rect::ltrb(0.0, tabstrip::HEIGHT, w, tabstrip::HEIGHT + toolbar::HEIGHT);
+            let _p = crate::perf::scope("toolbar", 0);
             toolbar::render(
                 ui,
                 bar,
@@ -772,6 +790,7 @@ impl TerseApp {
             ui.g.fill_rect(Rect::ltrb(0.0, h - m, w, h), 0.0, theme::FRAME);
         }
         // Keep the native child windows in sync with the layout.
+        let _p = crate::perf::scope("webview-sync", 0);
         match web_rect {
             Some(r) if !self.minimized => {
                 self.webview
@@ -790,10 +809,13 @@ impl TerseApp {
         ui.request_frame_after(
             next.map_or(Duration::from_secs(60), |d| d.max(Duration::from_secs(1))),
         );
+        drop(_p);
 
+        let _p = crate::perf::scope("actions", 0);
         for action in actions {
             self.handle_action(action);
         }
+        drop(_p);
 
         // Window title follows the active tab (avoid per-frame formatting when unchanged).
         let t = &self.tabs[self.active_index()];

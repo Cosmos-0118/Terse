@@ -95,6 +95,8 @@ pub struct AppSettings {
     pub adblock_enabled: bool,
     /// Write diagnostics to `telemetry.log`. Off by default; when off nothing is collected.
     pub telemetry: bool,
+    /// Record UI stalls to `perf.log`. Off by default; when off nothing is measured.
+    pub perf_log: bool,
     pub restore_session: bool,
     /// Show the most visited sites on the New Tab page.
     pub show_recent_sites: bool,
@@ -110,6 +112,7 @@ impl Default for AppSettings {
             search_engine: SearchEngine::Google,
             adblock_enabled: true,
             telemetry: false,
+            perf_log: false,
             restore_session: true,
             show_recent_sites: false,
             shortcuts: Vec::new(),

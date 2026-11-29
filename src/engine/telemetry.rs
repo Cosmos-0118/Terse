@@ -3,7 +3,7 @@
 //!
 //! While off, nothing is formatted, written or collected: no log file is open, the page guard
 //! script is registered without its logging half, and the DevTools tap's extra domains are
-//! disabled. The log lives in the data directory (the repository root in debug builds);
+//! disabled. The log lives in `<data dir>/logs` (in every build, never the repository);
 //! `TERSE_TELEMETRY_FILE` overrides the path. Each time telemetry is switched on the previous log
 //! is kept as `telemetry-<unix time>.log` (the newest 8 are retained) and a fresh
 //! `telemetry.log` begins.
@@ -29,10 +29,7 @@ fn log_path() -> PathBuf {
     if let Some(path) = std::env::var_os("TERSE_TELEMETRY_FILE") {
         return PathBuf::from(path);
     }
-    if cfg!(debug_assertions) {
-        return PathBuf::from(concat!(env!("CARGO_MANIFEST_DIR"), "/telemetry.log"));
-    }
-    crate::model::storage::data_dir().join("telemetry.log")
+    crate::model::storage::logs_dir().join("telemetry.log")
 }
 
 /// Switches telemetry on or off. Off closes the log file and stops all collection.

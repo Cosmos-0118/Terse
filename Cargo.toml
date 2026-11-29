@@ -58,3 +58,11 @@ opt-level = 3
 
 [profile.release.package.image]
 opt-level = 3
+
+# Debug builds (build.ps1 without -Release) run every dependency unoptimised, which made the
+# adblock engine ~100x slower on the UI thread. Optimise dependencies, keep this crate debuggable.
+[profile.dev.package."*"]
+opt-level = 3
+
+[profile.dev]
+opt-level = 1

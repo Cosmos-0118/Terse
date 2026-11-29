@@ -15,6 +15,13 @@ pub fn data_dir() -> PathBuf {
     fallback
 }
 
+/// Where diagnostic logs (`telemetry.log`, `perf.log`) live: `<data dir>/logs`, never the repo.
+pub fn logs_dir() -> PathBuf {
+    let dir = data_dir().join("logs");
+    let _ = std::fs::create_dir_all(&dir);
+    dir
+}
+
 pub fn load_json<T: for<'de> Deserialize<'de> + Default>(name: &str) -> T {
     std::fs::read_to_string(data_dir().join(name))
         .ok()

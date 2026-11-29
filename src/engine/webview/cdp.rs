@@ -104,9 +104,20 @@ const NET_EVENTS: [&str; 5] = [
     "Fetch.requestPaused",
 ];
 
+/// Only the resource types a filter list can act on are held for a verdict. Stylesheets, fonts,
+/// media and the like are the bulk of a page's requests and each held request is a UI-thread
+/// round trip, so they go straight to the network.
 const FETCH_ENABLE: (&str, &str) = (
     "Fetch.enable",
-    r#"{"patterns":[{"urlPattern":"http://*"},{"urlPattern":"https://*"}]}"#,
+    r#"{"patterns":[
+{"urlPattern":"http*","resourceType":"Document"},
+{"urlPattern":"http*","resourceType":"Script"},
+{"urlPattern":"http*","resourceType":"XHR"},
+{"urlPattern":"http*","resourceType":"Fetch"},
+{"urlPattern":"http*","resourceType":"Image"},
+{"urlPattern":"http*","resourceType":"Ping"},
+{"urlPattern":"http*","resourceType":"EventSource"},
+{"urlPattern":"http*","resourceType":"Other"}]}"#,
 );
 
 /// Extra domains the telemetry tap needs on the page and on every auto-attached frame session.
@@ -173,15 +184,18 @@ pub(super) fn attach(webview: &ICoreWebView2, tab: u64, net: NetShield) {
                 let (Some(wv), Some(args)) = (sender, args) else {
                     return Ok(());
                 };
+                let _perf = crate::perf::scope(name, 0);
                 let tap = telemetry::enabled();
                 if !tap && !NET_EVENTS.contains(&name) {
                     return Ok(());
                 }
                 let mut json = PWSTR::null();
+                let _pj = crate::perf::scope("cdp.read-json", 0);
                 if unsafe { args.ParameterObjectAsJson(&mut json) }.is_err() {
                     return Ok(());
                 }
                 let json = take_pwstr(json);
+                drop(_pj);
                 let mut session = String::new();
                 if let Ok(a2) = args.cast::<ICoreWebView2DevToolsProtocolEventReceivedEventArgs2>() {
                     let mut s = PWSTR::null();
@@ -189,7 +203,11 @@ pub(super) fn attach(webview: &ICoreWebView2, tab: u64, net: NetShield) {
                         session = take_pwstr(s);
                     }
                 }
-                if let Ok(v) = serde_json::from_str::<Value>(&json) {
+                let parsed = {
+                    let _p = crate::perf::scope("cdp.parse", json.len() as u32);
+                    serde_json::from_str::<Value>(&json)
+                };
+                if let Ok(v) = parsed {
                     on_event(&wv, tab, name, &session, &v, tap);
                 }
                 Ok(())
@@ -286,7 +304,10 @@ fn on_request_paused(wv: &ICoreWebView2, tab: u64, session: &str, v: &Value) {
         "" => "GET",
         m => m,
     };
-    let verdict = net.shield.check(url, &page, engine_type(rtype), method);
+    let verdict = {
+        let _p = crate::perf::scope("shield.check", url.len() as u32);
+        net.shield.check(url, &page, engine_type(rtype), method)
+    };
     if telemetry::enabled() {
         static EVENTS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
         let n = EVENTS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -307,6 +328,7 @@ fn on_request_paused(wv: &ICoreWebView2, tab: u64, session: &str, v: &Value) {
             );
         }
     }
+    let _p = crate::perf::scope("cdp.respond", 0);
     match verdict {
         Verdict::Allow => proceed(wv),
         Verdict::Block => {

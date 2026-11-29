@@ -396,7 +396,7 @@ fn privacy_section(ui: &mut Ui, c: &mut Col, data: &SettingsData<'_>, actions: &
 
     group_label(ui, c, "Diagnostics");
     let card_y = c.y;
-    card(ui, c, ROW_H);
+    card(ui, c, ROW_H * 2.0);
     row_text(
         ui,
         c.x + PAD_X,
@@ -419,7 +419,31 @@ fn privacy_section(ui: &mut Ui, c: &mut Col, data: &SettingsData<'_>, actions: &
     ) {
         actions.push(AppAction::SetTelemetry(!s.telemetry));
     }
-    c.y += ROW_H;
+    let y = card_y + ROW_H;
+    divider(ui, c, y);
+    row_text(
+        ui,
+        c.x + PAD_X,
+        text_r,
+        y,
+        ROW_H,
+        "Record slow frames",
+        if s.perf_log {
+            "Logging UI stalls over 4 ms to perf.log"
+        } else {
+            "Off. Nothing is measured"
+        },
+        theme::TEXT_DIM,
+    );
+    if toggle(
+        ui,
+        id_of("perf-toggle"),
+        pt(c.right() - PAD_X - 36.0, y + (ROW_H - 20.0) / 2.0),
+        s.perf_log,
+    ) {
+        actions.push(AppAction::SetPerfLog(!s.perf_log));
+    }
+    c.y += ROW_H * 2.0;
 }
 
 fn startup_section(ui: &mut Ui, c: &mut Col, data: &SettingsData<'_>, actions: &mut Vec<AppAction>) {

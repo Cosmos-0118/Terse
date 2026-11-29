@@ -355,8 +355,13 @@ impl Shell {
         if !self.ui.g.begin() {
             return;
         }
-        self.app.frame(&mut self.ui);
+        {
+            let _p = crate::perf::scope("frame", 0);
+            self.app.frame(&mut self.ui);
+        }
+        let _p = crate::perf::scope("g.end", 0);
         self.ui.g.end();
+        drop(_p);
         let i = self.ui.input;
         // Clicks may change app state after the frame was drawn, so repaint once more. Wheel
         // and hover are already reflected in the frame that consumed them.
@@ -383,6 +388,7 @@ impl Shell {
 
     /// Show / move the address-bar edit control. Returns true if something changed.
     fn sync_edit(&mut self) -> bool {
+        let _perf = crate::perf::scope("sync_edit", 0);
         let mut changed = false;
         unsafe {
             if let Some(seed) = self.app.omni.begin.take() {
@@ -450,6 +456,7 @@ impl Shell {
 
     /// Run window operations the controller queued. Returns true if any ran.
     fn apply_cmds(&mut self) -> bool {
+        let _perf = crate::perf::scope("apply_cmds", 0);
         let cmds = std::mem::take(&mut self.app.win_cmds);
         let any = !cmds.is_empty();
         // Only commands that change the window size need the render target resized.
@@ -630,6 +637,7 @@ impl Shell {
 // ----------------------------------------------------------------- wndproc
 
 unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
+    let _perf = crate::perf::scope("wndproc", msg);
     unsafe {
         match msg {
             WM_NCCALCSIZE => {
