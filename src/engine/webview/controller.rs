@@ -99,6 +99,9 @@ pub(super) struct TabNav {
     /// Last trusted click that landed on an invisible viewport-sized layer (a click-jacking
     /// "glass pane"), as reported by the page guard script.
     pub(super) glass_click: Cell<Option<Instant>>,
+    /// Last trusted click on something that is neither a link nor a control (plain text or
+    /// layout): the "click anywhere" trigger of pop-under scripts.
+    pub(super) blind_click: Cell<Option<Instant>>,
     /// The user is interacting with a viewport-sized overlay `<iframe>` (an ad layer, as reported
     /// by the page guard script): clicks inside it never reach the top document.
     pub(super) overlay_frame: Cell<bool>,

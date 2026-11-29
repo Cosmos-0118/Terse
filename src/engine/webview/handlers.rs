@@ -47,6 +47,7 @@ use webview2_com::Microsoft::Web::WebView2::Win32::{
 use webview2_com::{FocusChangedEventHandler, ProcessFailedEventHandler};
 
 use super::controller::{TabNav, set_request_filters};
+use crate::engine::telemetry;
 use super::environment::ControllerCtx;
 use super::guards::{self, FrameCtx, TAB_UNDER_WINDOW, host_of, is_web};
 
@@ -214,6 +215,10 @@ fn guard_navigation(
     {
         cancel = target != from && host_of(blocked).as_deref() == Some(target.as_str());
     }
+    // A click on plain page content (not a link or control) that sends this tab to another site.
+    if !cancel && !linked && !redirected && clicked && blind_click(nav) && shield.cross_site(uri, &origin) {
+        cancel = true;
+    }
     if !cancel && !linked && !redirected && shield.cross_site(uri, &origin) {
         // Tab-under: a script opened a window and, in the same moment, sent this tab to a
         // third site (not the opener's, not what was opened).
@@ -257,6 +262,11 @@ fn glass_click(nav: &TabNav) -> bool {
     nav.glass_click.get().is_some_and(|at| at.elapsed() < guards::CLICK_WINDOW)
 }
 
+/// A recent trusted click that hit neither a link nor anything that looks clickable.
+fn blind_click(nav: &TabNav) -> bool {
+    nav.blind_click.get().is_some_and(|at| at.elapsed() < Duration::from_millis(1500))
+}
+
 /// Tells the page guard to disable the glass pane it last saw clicked.
 fn zap_glass(wv: Option<&ICoreWebView2>) {
     if let Some(wv) = wv {
@@ -271,6 +281,20 @@ fn zap_overlay(wv: Option<&ICoreWebView2>) {
         let json = HSTRING::from(r#"{"t":"zap","f":1}"#);
         let _ = unsafe { wv.PostWebMessageAsJson(PCWSTR(json.as_ptr())) };
     }
+}
+
+/// A page-guard `{"t":"log","m":text}` telemetry line (only when telemetry is on).
+fn parse_log(message: &str) -> Option<String> {
+    #[derive(serde::Deserialize)]
+    struct Line {
+        t: String,
+        m: String,
+    }
+    if !telemetry::enabled() || message.len() > 4096 {
+        return None;
+    }
+    let line: Line = serde_json::from_str(message).ok()?;
+    (line.t == "log").then_some(line.m)
 }
 
 /// A page-guard `{"t":"ad"}` message: the page script removed an unprompted ad overlay.
@@ -299,19 +323,26 @@ fn parse_overlay(message: &str) -> Option<bool> {
 /// The clicked link of a page-guard `{"t":"click","h":href,"o":glass}` message (empty when
 /// the click wasn't on an `http(s)` link) and whether it hit an invisible full-viewport layer.
 /// `None` for any other message.
-fn parse_click(message: &str) -> Option<(String, bool)> {
+fn parse_click(message: &str) -> Option<(String, bool, bool)> {
     #[derive(serde::Deserialize)]
     struct Click {
         t: String,
         h: String,
         #[serde(default)]
         o: bool,
+        #[serde(default = "yes")]
+        i: bool,
+    }
+    fn yes() -> bool {
+        true
     }
     if message.len() > 4096 {
         return None;
     }
     let click: Click = serde_json::from_str(message).ok()?;
-    (click.t == "click").then(|| (if is_web(&click.h) { click.h } else { String::new() }, click.o))
+    (click.t == "click").then(|| {
+        (if is_web(&click.h) { click.h } else { String::new() }, click.o, click.i)
+    })
 }
 
 /// URL of the frame that called `window.open`, when it differs from the top-level page.
@@ -449,6 +480,11 @@ impl ControllerCtx {
                                 .ok()
                         });
                         if let Some(resp) = response {
+                            telemetry::log(
+                                tab,
+                                "SHIELD-BLOCK",
+                                format_args!("{method} type={} url={uri:?} page={:?}", resource_type(kind), *src),
+                            );
                             let _ = args.SetResponse(&resp);
                             let _ = tx.send(WebEvent::AdBlocked(tab));
                         }
@@ -473,18 +509,31 @@ impl ControllerCtx {
                             return Ok(());
                         }
                         let msg = take_pwstr(msg);
-                        if let Some((href, glass)) = parse_click(&msg) {
+                        if let Some((href, glass, interactive)) = parse_click(&msg) {
+                            telemetry::log(
+                                tab,
+                                "CLICK",
+                                format_args!("href={href:?} glass={glass} interactive={interactive}"),
+                            );
                             let now = Instant::now();
+                            nav.blind_click
+                                .set((!interactive && !glass && href.is_empty()).then_some(now));
                             nav.last_gesture.set(Some(now));
                             nav.glass_click.set(glass.then_some(now));
                             *nav.last_click.borrow_mut() = (!href.is_empty()).then_some((now, href));
                             return Ok(());
                         }
+                        if let Some(line) = parse_log(&msg) {
+                            telemetry::log(tab, "JS", format_args!("{line}"));
+                            return Ok(());
+                        }
                         if parse_ad(&msg) {
+                            telemetry::log(tab, "AD-ZAPPED", format_args!("by page guard"));
                             let _ = tx.send(WebEvent::AdBlocked(tab));
                             return Ok(());
                         }
                         if let Some(open) = parse_overlay(&msg) {
+                            telemetry::log(tab, "OVERLAY-FOCUS", format_args!("{open}"));
                             nav.overlay_frame.set(open);
                             return Ok(());
                         }
@@ -515,14 +564,39 @@ impl ControllerCtx {
                                 let uri = take_pwstr(uri);
                                 let mut redirected = BOOL(0);
                                 let _ = args.IsRedirected(&mut redirected);
-                                if guard_navigation(
+                                let cancel = guard_navigation(
                                     &shield,
                                     &nav,
                                     &source,
                                     &args,
                                     &uri,
                                     redirected.as_bool(),
-                                ) {
+                                );
+                                if telemetry::enabled() {
+                                    let origin = nav.origin.borrow().clone();
+                                    telemetry::log(
+                                        tab,
+                                        "NAV",
+                                        format_args!(
+                                            "uri={uri:?} origin={origin:?} redirected={} user={} \
+                                             host_chain={} popup_child={} list={:?} glass_click={} \
+                                             overlay_frame={} last_click_ms={:?} => {}",
+                                            redirected.as_bool(),
+                                            nav.chain_user.get(),
+                                            nav.chain_host.get(),
+                                            nav.popup_child.get(),
+                                            shield.check_navigation(&uri, &origin),
+                                            glass_click(&nav),
+                                            nav.overlay_frame.get(),
+                                            nav.last_click
+                                                .borrow()
+                                                .as_ref()
+                                                .map(|(t, _)| t.elapsed().as_millis()),
+                                            if cancel { "CANCEL" } else { "ALLOW" }
+                                        ),
+                                    );
+                                }
+                                if cancel {
                                     let _ = args.SetCancel(true);
                                     // A cancelled hop leaves the page where it was.
                                     *source.borrow_mut() = nav.origin.borrow().clone();
@@ -730,6 +804,15 @@ impl ControllerCtx {
                             return Ok(());
                         }
                         let page = source.borrow().clone();
+                        telemetry::log(
+                            tab,
+                            "NEWWIN",
+                            format_args!(
+                                "uri={uri:?} page={page:?} shield={} overlay_frame={}",
+                                shield.is_enabled() && !shield.site_disabled(&page),
+                                nav.overlay_frame.get()
+                            ),
+                        );
                         // An empty `about:blank` window opened from an overlay iframe is how the ad
                         // script gets a window it then points at the advert.
                         let blank = lower.is_empty() || lower == "about:blank";
@@ -772,7 +855,14 @@ impl ControllerCtx {
                                 .last_gesture
                                 .get()
                                 .is_some_and(|at| at.elapsed() < std::time::Duration::from_secs(5));
+                            // "Click anywhere": the click hit plain page content, not a link or a
+                            // control, and a window for another site opened anyway.
+                            let blind = user
+                                && web
+                                && blind_click(&nav)
+                                && shield.cross_site(&uri, &page);
                             let overlay = overlay
+                                || blind
                                 || (user
                                     && web
                                     && !top_gesture
@@ -787,6 +877,26 @@ impl ControllerCtx {
                                     && openers
                                         .iter()
                                         .any(|o| shield.check_popup_domain(&uri, o)));
+                            telemetry::log(
+                                tab,
+                                "NEWWIN-DECIDE",
+                                format_args!(
+                                    "user={user} frame={frame:?} blind_click={blind} top_gesture={top_gesture} \
+                                     last_gesture_ms={:?} link_click={:?} sandboxed={sandboxed} \
+                                     hijack={hijack} glass={glass} overlay={overlay} listed={listed} \
+                                     => {}",
+                                    nav.last_gesture.get().map(|t| t.elapsed().as_millis()),
+                                    nav.last_click
+                                        .borrow()
+                                        .as_ref()
+                                        .map(|(t, h)| (t.elapsed().as_millis(), h.clone())),
+                                    if !user || sandboxed || hijack || glass || overlay || listed {
+                                        "BLOCK"
+                                    } else {
+                                        "ALLOW"
+                                    }
+                                ),
+                            );
                             if !user || sandboxed || hijack || glass || overlay || listed {
                                 if glass {
                                     zap_glass(sender.as_ref());
@@ -834,9 +944,11 @@ impl ControllerCtx {
                     shield: Rc::clone(&self.shield),
                     nav: Rc::clone(&nav),
                     source: Rc::clone(&source),
+                    tab,
                 },
             );
             guards::register_extra_guards(webview, &self.shield, &nav, &source, &self.tx, tab);
+            super::cdp::attach(webview, tab);
 
             {
                 let tx = self.tx.clone();

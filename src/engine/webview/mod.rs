@@ -72,6 +72,7 @@ pub enum WebEvent {
     PageFocused,
 }
 
+mod cdp;
 mod controller;
 mod environment;
 mod guards;

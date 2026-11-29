@@ -33,6 +33,7 @@ use crate::engine::adblock::{AdblockShield, Verdict};
 
 /// See `assets/filters/guard.js`.
 const GUARD_JS: &str = include_str!("../../../assets/filters/guard.js");
+use crate::engine::telemetry;
 
 /// A click this recent is what a script-opened window is compared against.
 pub(super) const CLICK_WINDOW: Duration = Duration::from_millis(600);
@@ -84,7 +85,8 @@ pub(super) fn set_guard_script(webview: &ICoreWebView2, nav: &Rc<TabNav>, enable
     }
     let nav = Rc::clone(nav);
     let wv = webview.clone();
-    add_script(webview, GUARD_JS, move |id| {
+    let script = GUARD_JS.replace("__TELEMETRY__", if telemetry::enabled() { "true" } else { "false" });
+    add_script(webview, &script, move |id| {
         let Some(id) = id else { return };
         if nav.guard_on.get() && nav.guard_script.borrow().is_none() {
             *nav.guard_script.borrow_mut() = Some(id);
@@ -112,6 +114,7 @@ pub(super) struct FrameCtx {
     pub(super) shield: Rc<AdblockShield>,
     pub(super) nav: Rc<TabNav>,
     pub(super) source: Rc<RefCell<String>>,
+    pub(super) tab: u64,
 }
 
 /// Watches every embedded frame (recursively): filters its navigations as sub-documents,
@@ -170,7 +173,13 @@ fn frame_navigating(cx: &FrameCtx, args: &ICoreWebView2NavigationStartingEventAr
     if !is_web(&uri) || !cx.shield.is_enabled() || cx.shield.site_disabled(&page) {
         return;
     }
-    if cx.shield.check(&uri, &page, "subdocument", "GET") == Verdict::Block {
+    let verdict = cx.shield.check(&uri, &page, "subdocument", "GET");
+    telemetry::log(
+        cx.tab,
+        "FRAME-NAV",
+        format_args!("uri={uri:?} page={page:?} => {}", if verdict == Verdict::Block { "BLOCK" } else { "allow" }),
+    );
+    if verdict == Verdict::Block {
         unsafe {
             let _ = args.SetCancel(true);
         }
@@ -315,6 +324,11 @@ pub(super) fn register_extra_guards(
                             || nav.popup_child.get()));
                 let listed = shield.check(&url, &page, "other", "GET") == Verdict::Block;
                 let drive_by = !asked && risky_download(&url) && shield.cross_site(&url, &page);
+                telemetry::log(
+                    tab,
+                    "DOWNLOAD",
+                    format_args!("url={url:?} asked={asked} listed={listed} drive_by={drive_by}"),
+                );
                 if listed || drive_by {
                     let _ = args.SetCancel(true);
                     let _ = tx.send(WebEvent::AdBlocked(tab));
@@ -348,6 +362,11 @@ impl ControllerCtx {
             sh.next_popup += 1;
             POPUP_ID_BASE + sh.next_popup
         };
+        telemetry::log(
+            opener,
+            "POPUP-HOSTED",
+            format_args!("new_tab={id} uri={uri:?} opener_url={opener_url:?}"),
+        );
         let nav = Rc::new(TabNav::default());
         nav.popup_child.set(true);
         // The runtime loads the (already vetted) target itself, so that first hop is let
