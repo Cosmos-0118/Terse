@@ -32,8 +32,20 @@ pub use actions::{AppAction, WinCmd};
 /// resized from its left, right and bottom edges.
 pub const RESIZE_MARGIN: f32 = 4.0;
 
+/// How long the "Blocked ... Allow once" chip stays in the toolbar.
+const NOTICE_TTL: std::time::Duration = std::time::Duration::from_secs(12);
+
+/// The most recent popup or redirect the shield cancelled, so it can be allowed.
+struct Notice {
+    tab: u64,
+    popup: bool,
+    url: String,
+    at: Instant,
+}
+
 pub struct TerseApp {
     rt: Handle,
+    notice: Option<Notice>,
     shield: Rc<AdblockShield>,
     pub webview: WebViewHost,
     favicons: FaviconCache,
@@ -63,8 +75,7 @@ pub struct TerseApp {
     /// What the previous frame painted, to know when the page area can be left untouched.
     last_page: Option<Page>,
     last_size: (u32, u32),
-
-    /// Drained by the shell after every frame / input event.
+    last_windowed: bool,
     pub win_cmds: Vec<WinCmd>,
     waker: Waker,
 
@@ -81,7 +92,9 @@ impl TerseApp {
         let session = Session::load();
         let (filter_tx, filter_rx) = mpsc::channel();
 
+        shield.set_disabled_sites(settings.shield_off_sites.clone());
         let mut app = Self {
+            notice: None,
             favicons: FaviconCache::new(rt.clone(), waker),
             rt,
             shield,
@@ -106,11 +119,18 @@ impl TerseApp {
             window_title: String::new(),
             last_page: None,
             last_size: (0, 0),
+            last_windowed: false,
             win_cmds: Vec::new(),
             waker,
             filter_tx,
             filter_rx,
         };
+
+        // The full lists carry the `$popup` / redirect rules; fetch them on first run and
+        // refresh them every few days instead of waiting for a manual update.
+        if app.settings.adblock_enabled && AdblockShield::lists_stale() {
+            app.start_filter_update();
+        }
 
         // Restore the previous session (tabs load lazily when first selected).
         let saved = std::mem::take(&mut app.session.tabs);
@@ -155,7 +175,7 @@ impl TerseApp {
 
     // ------------------------------------------------------------ events
 
-    fn poll_webview(&mut self) {
+    pub fn poll_events(&mut self) {
         for ev in self.webview.poll_events() {
             match ev {
                 WebEvent::Ready(id) => {
@@ -169,6 +189,7 @@ impl TerseApp {
                     self.init_error = Some(msg);
                     for t in &mut self.tabs {
                         t.loading = false;
+                        t.load.reset();
                     }
                 }
                 WebEvent::UrlChanged(id, url) => {
@@ -200,13 +221,28 @@ impl TerseApp {
                 } => {
                     if let Some(t) = self.tab_mut(tab) {
                         if let Some(loading) = loading {
-                            if loading && !t.loading {
-                                t.blocked = 0;
+                            if loading {
+                                if !t.loading {
+                                    t.blocked = 0;
+                                }
+                                t.load.start();
+                            } else {
+                                t.load.finish();
                             }
                             t.loading = loading;
                         }
                         t.can_go_back = can_go_back;
                         t.can_go_forward = can_go_forward;
+                    }
+                }
+                WebEvent::ContentLoading(id) => {
+                    if let Some(t) = self.tab_mut(id) {
+                        t.load.content_loading();
+                    }
+                }
+                WebEvent::DomReady(id) => {
+                    if let Some(t) = self.tab_mut(id) {
+                        t.load.dom_ready();
                     }
                 }
                 WebEvent::FaviconChanged(id, uri) => {
@@ -227,6 +263,17 @@ impl TerseApp {
                     let at = self.active_index() + 1;
                     self.open_tab(&url, at);
                 }
+                WebEvent::Blocked { tab, popup, url } => {
+                    self.notice = Some(Notice {
+                        tab,
+                        popup,
+                        url,
+                        at: Instant::now(),
+                    });
+                }
+                WebEvent::PopupOpened { tab, opener, url } => {
+                    self.open_popup_tab(tab, opener, &url);
+                }
                 WebEvent::Fullscreen(on) => self.set_fullscreen(on),
                 WebEvent::CloseRequested(id) => self.close_tab(id),
                 WebEvent::Shortcut(s) => self.handle_shortcut(s),
@@ -242,6 +289,44 @@ impl TerseApp {
                 Err(e) => FilterStatus::Failed(e),
             };
         }
+    }
+
+    /// Shields off (or back on) for the active tab's site, then reload it.
+    fn toggle_site_trust(&mut self) {
+        let Some(url) = self.tabs.iter().find(|t| t.id == self.active).map(|t| t.url.clone())
+        else {
+            return;
+        };
+        let Some(host) = host_of(&url) else { return };
+        let host = host.strip_prefix("www.").unwrap_or(&host).to_string();
+        if self.shield.site_disabled(&url) {
+            // Also drops a parent-domain entry that was covering this host.
+            self.settings
+                .shield_off_sites
+                .retain(|h| host != *h && !host.ends_with(&format!(".{h}")));
+        } else {
+            self.settings.shield_off_sites.push(host);
+        }
+        self.shield
+            .set_disabled_sites(self.settings.shield_off_sites.clone());
+        self.settings.save();
+        self.notice = None;
+        self.webview.reload(self.active);
+    }
+
+    /// Download the community filter lists in the background (no-op while one is running).
+    fn start_filter_update(&mut self) {
+        if matches!(self.filter_status, FilterStatus::Updating) {
+            return;
+        }
+        self.filter_status = FilterStatus::Updating;
+        let tx = self.filter_tx.clone();
+        let waker = self.waker;
+        self.rt.spawn(async move {
+            let res = AdblockShield::download_community_lists().await.map(|_| ());
+            let _ = tx.send(res);
+            waker.wake();
+        });
     }
 
     pub fn handle_shortcut(&mut self, s: Shortcut) {
@@ -273,7 +358,15 @@ impl TerseApp {
                     self.select(t.id);
                 }
             }
-            Shortcut::Reload => self.webview.reload(self.active),
+            Shortcut::Reload => {
+                if let Some(t) = self.tab_mut(self.active)
+                    && t.page() == Page::Web
+                {
+                    t.loading = true;
+                    t.load.start();
+                }
+                self.webview.reload(self.active);
+            }
             Shortcut::Back => self.webview.go_back(self.active),
             Shortcut::Forward => self.webview.go_forward(self.active),
             Shortcut::ToggleFullscreen => self.set_fullscreen(!self.fullscreen),
@@ -300,8 +393,22 @@ impl TerseApp {
             AppAction::Open(url) => self.navigate_active(url),
             AppAction::Back => self.webview.go_back(self.active),
             AppAction::Forward => self.webview.go_forward(self.active),
-            AppAction::Reload => self.webview.reload(self.active),
-            AppAction::Stop => self.webview.stop(self.active),
+            AppAction::Reload => {
+                if let Some(t) = self.tab_mut(self.active)
+                    && t.page() == Page::Web
+                {
+                    t.loading = true;
+                    t.load.start();
+                }
+                self.webview.reload(self.active);
+            }
+            AppAction::Stop => {
+                if let Some(t) = self.tab_mut(self.active) {
+                    t.loading = false;
+                    t.load.stop();
+                }
+                self.webview.stop(self.active);
+            }
             AppAction::OpenSettings => self.open_settings(),
             AppAction::FocusPage => {
                 self.adding_shortcut = false;
@@ -328,18 +435,19 @@ impl TerseApp {
                     self.webview.reload(self.active);
                 }
             }
-            AppAction::UpdateFilterLists => {
-                if !matches!(self.filter_status, FilterStatus::Updating) {
-                    self.filter_status = FilterStatus::Updating;
-                    let tx = self.filter_tx.clone();
-                    let waker = self.waker;
-                    self.rt.spawn(async move {
-                        let res = AdblockShield::download_community_lists().await.map(|_| ());
-                        let _ = tx.send(res);
-                        waker.wake();
-                    });
+            AppAction::UpdateFilterLists => self.start_filter_update(),
+            AppAction::AllowBlocked => {
+                if let Some(n) = self.notice.take() {
+                    if !n.popup && self.index_of(n.tab).is_some() {
+                        // The browser's own navigation is never guarded.
+                        self.webview.navigate(n.tab, &n.url);
+                    } else {
+                        let at = self.active_index() + 1;
+                        self.open_tab(&n.url, at);
+                    }
                 }
             }
+            AppAction::ToggleSiteTrust => self.toggle_site_trust(),
             AppAction::SetSearchEngine(e) => {
                 self.settings.search_engine = e;
                 self.settings.save();
@@ -420,7 +528,12 @@ impl TerseApp {
         for url in self.favicons.poll() {
             ui.g.forget_image(&url);
         }
-        self.poll_webview();
+        self.poll_events();
+
+        // Advance per-tab loading bar easing (frame-rate-independent).
+        for tab in &mut self.tabs {
+            tab.load.advance(ui.dt);
+        }
 
         let mut actions = Vec::new();
         let (w, h) = ui.g.size;
@@ -430,8 +543,8 @@ impl TerseApp {
         let windowed = !self.fullscreen && !ui.maximized;
 
         // While a live web view covers the page area and nothing about the layout changed, only
-        // the chrome needs repainting (tab spinner, progress bar): skipping the page-sized fill
-        // keeps loading animations off the CPU.
+        // the chrome needs repainting (tab spinner, progress bar): clipping to the chrome strip
+        // keeps loading animations minimal.
         let fresh = ui.g.take_fresh();
         let size_key = (w.to_bits(), h.to_bits());
         let chrome_only = page == Page::Web
@@ -441,16 +554,17 @@ impl TerseApp {
             && self.init_error.is_none()
             && self.last_page == Some(Page::Web)
             && self.last_size == size_key
+            && self.last_windowed == windowed
             && self.webview.is_live(active_id);
         self.last_page = Some(page);
         self.last_size = size_key;
+        self.last_windowed = windowed;
 
+        let chrome_h = tabstrip::HEIGHT + toolbar::HEIGHT;
         if chrome_only {
-            ui.g.fill_rect(
-                Rect::ltrb(0.0, 0.0, w, tabstrip::HEIGHT + toolbar::HEIGHT),
-                0.0,
-                theme::FRAME,
-            );
+            let chrome_rect = Rect::ltrb(0.0, 0.0, w, chrome_h);
+            ui.g.push_clip(chrome_rect);
+            ui.g.fill_rect(chrome_rect, 0.0, theme::FRAME);
         } else {
             ui.g.clear(theme::FRAME);
         }
@@ -474,14 +588,22 @@ impl TerseApp {
                 ToolbarData {
                     tab: &self.tabs[idx],
                     adblock_on: self.shield.is_enabled(),
+                    site_trusted: self.shield.site_disabled(&self.tabs[idx].url),
+                    notice: self
+                        .notice
+                        .as_ref()
+                        .filter(|n| n.tab == active_id && n.at.elapsed() < NOTICE_TTL)
+                        .map(|n| n.popup),
                     search_engine: self.settings.search_engine,
                 },
                 &mut actions,
             );
-            content_top = tabstrip::HEIGHT + toolbar::HEIGHT;
+            content_top = chrome_h;
+        }
+        if chrome_only {
+            ui.g.pop_clip();
         }
         let content = Rect::ltrb(0.0, content_top, w, h);
-
         let mut web_rect: Option<Rect> = None;
         match page {
             Page::NewTab => {
@@ -538,7 +660,7 @@ impl TerseApp {
             }
         }
 
-        if windowed {
+        if windowed && !chrome_only {
             // The web view is inset so the resize grips stay reachable; paint that inset in the
             // frame colour so it reads as a uniform window border on every page type.
             let m = RESIZE_MARGIN;
@@ -547,7 +669,6 @@ impl TerseApp {
             ui.g.fill_rect(Rect::ltrb(w - m, t, w, h), 0.0, theme::FRAME);
             ui.g.fill_rect(Rect::ltrb(0.0, h - m, w, h), 0.0, theme::FRAME);
         }
-
         // Keep the native child windows in sync with the layout.
         match web_rect {
             Some(r) if !self.minimized => {
@@ -564,19 +685,25 @@ impl TerseApp {
             self.handle_action(action);
         }
 
-        // Window title follows the active tab.
-        let title = {
-            let t = &self.tabs[self.active_index()];
-            match t.page() {
-                Page::NewTab => "Terse".to_string(),
-                _ => format!("{} - Terse", t.display_title()),
+        // Window title follows the active tab (avoid per-frame formatting when unchanged).
+        let t = &self.tabs[self.active_index()];
+        let title_matches = match t.page() {
+            Page::NewTab => self.window_title == "Terse",
+            _ => {
+                let d = t.display_title();
+                self.window_title.len() == d.len() + 8
+                    && self.window_title.starts_with(d)
+                    && self.window_title.ends_with(" - Terse")
             }
         };
-        if title != self.window_title {
+        if !title_matches {
+            let title = match t.page() {
+                Page::NewTab => "Terse".to_string(),
+                _ => format!("{} - Terse", t.display_title()),
+            };
             self.win_cmds.push(WinCmd::Title(title.clone()));
             self.window_title = title;
         }
-
         if self.session_dirty && self.last_session_save.elapsed() >= Duration::from_secs(2) {
             self.save_session_in_background();
         } else if self.session_dirty {

@@ -39,6 +39,19 @@ impl TerseApp {
         id
     }
 
+    /// A page opened a window; its web view already exists (hosted by the engine), so the
+    /// tab only needs to appear next to its opener.
+    pub(super) fn open_popup_tab(&mut self, id: u64, opener: u64, url: &str) {
+        let mut tab = Tab::new(id, url);
+        tab.popup = true;
+        tab.loading = true;
+        tab.load.start();
+        let at = self.index_of(opener).map_or(self.tabs.len(), |i| i + 1);
+        self.tabs.insert(at, tab);
+        self.select(id);
+        self.session_dirty = true;
+    }
+
     pub(super) fn select(&mut self, id: u64) {
         let Some(tab) = self.tabs.iter().find(|t| t.id == id) else {
             return;
@@ -50,6 +63,7 @@ impl TerseApp {
                 let url = tab.url.clone();
                 if let Some(t) = self.tab_mut(id) {
                     t.loading = true;
+                    t.load.start();
                 }
                 self.webview.navigate(id, &url);
             }
@@ -110,6 +124,7 @@ impl TerseApp {
         tab.favicon_url = None;
         if page == Page::Web {
             tab.loading = true;
+            tab.load.start();
             tab.title = tab.fallback_title();
             self.init_error = None;
             self.webview.navigate(id, &url);

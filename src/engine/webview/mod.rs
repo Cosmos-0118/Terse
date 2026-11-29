@@ -4,7 +4,9 @@
 //! - Background tabs are hidden and set to a low memory target; the active tab runs normally.
 //! - Every network request (including service/shared workers where supported) passes through
 //!   `adblock-rust` in `WebResourceRequested`; cosmetic rules and scriptlets are injected per navigation.
-//! - `target=_blank` links open as new tabs; scripted popups (OAuth etc.) keep WebView2's default window.
+//! - Windows a page opens (`target=_blank`, `window.open`, OAuth popups) are hosted as tabs so
+//!   `window.opener` keeps working; unsolicited, `$popup`-listed or sandboxed popups never open,
+//!   and page-initiated cross-site redirects that match a filter are cancelled (`guards.rs`).
 //! - Browser shortcuts pressed inside a page are forwarded to the shell via `AcceleratorKeyPressed`.
 
 use std::rc::Rc;
@@ -44,9 +46,25 @@ pub enum WebEvent {
         can_go_back: bool,
         can_go_forward: bool,
     },
+    /// First bytes of the new document are committed and parsing has begun.
+    ContentLoading(u64),
+    /// Initial HTML has been parsed and the DOM is ready.
+    DomReady(u64),
     FaviconChanged(u64, String),
     AdBlocked(u64),
     OpenInNewTab(String),
+    /// A redirect or popup was cancelled; `url` can still be opened on request.
+    Blocked {
+        tab: u64,
+        popup: bool,
+        url: String,
+    },
+    /// A page opened a window that is hosted as tab `tab` (its `window.opener` stays intact).
+    PopupOpened {
+        tab: u64,
+        opener: u64,
+        url: String,
+    },
     Fullscreen(bool),
     CloseRequested(u64),
     Shortcut(Shortcut),
@@ -56,6 +74,7 @@ pub enum WebEvent {
 
 mod controller;
 mod environment;
+mod guards;
 mod handlers;
 
 use controller::*;
@@ -98,6 +117,7 @@ impl WebViewHost {
                 spare: Spare::None,
                 slots: HashMap::new(),
                 queued: Vec::new(),
+                next_popup: 0,
             })),
             tx,
             rx,
@@ -132,7 +152,10 @@ impl WebViewHost {
             let mut sh = self.shared.borrow_mut();
             if let Some(slot) = sh.slots.get_mut(&tab) {
                 match &slot.live {
-                    Some(live) => navigate_live(live, url),
+                    Some(live) => {
+                        slot.nav.host_nav.set(true);
+                        navigate_live(live, url);
+                    }
                     None => slot.pending_url = Some(url.to_string()),
                 }
                 return;
@@ -148,6 +171,7 @@ impl WebViewHost {
                     demoted: false,
                     suspended: false,
                     source: Rc::new(RefCell::new(url.to_string())),
+                    nav: Rc::new(TabNav::default()),
                 },
             );
         }
@@ -203,19 +227,29 @@ impl WebViewHost {
         }
     }
 
+    /// The next navigation in `tab` is the browser's own, never a page redirect.
+    fn mark_host_nav(&self, tab: u64) {
+        if let Some(slot) = self.shared.borrow().slots.get(&tab) {
+            slot.nav.host_nav.set(true);
+        }
+    }
+
     pub fn go_back(&self, tab: u64) {
+        self.mark_host_nav(tab);
         self.with_live(tab, |l| unsafe {
             let _ = l.webview.GoBack();
         });
     }
 
     pub fn go_forward(&self, tab: u64) {
+        self.mark_host_nav(tab);
         self.with_live(tab, |l| unsafe {
             let _ = l.webview.GoForward();
         });
     }
 
     pub fn reload(&self, tab: u64) {
+        self.mark_host_nav(tab);
         self.with_live(tab, |l| unsafe {
             let _ = l.webview.Reload();
         });
@@ -275,6 +309,9 @@ impl WebViewHost {
 
     pub fn close(&mut self, tab: u64) {
         let slot = self.shared.borrow_mut().slots.remove(&tab);
+        if let Some(slot) = &slot {
+            slot.nav.webview.borrow_mut().take();
+        }
         if let Some(Slot {
             live: Some(live), ..
         }) = slot
@@ -291,6 +328,7 @@ impl WebViewHost {
         for slot in self.shared.borrow().slots.values() {
             if let Some(live) = &slot.live {
                 set_request_filters(&live.webview, enabled);
+                guards::set_guard_script(&live.webview, &slot.nav, enabled);
             }
         }
     }

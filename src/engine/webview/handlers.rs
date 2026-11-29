@@ -7,7 +7,7 @@ use super::WebEvent;
 use std::cell::{Cell, RefCell};
 use std::collections::HashSet;
 
-use crate::engine::adblock::{AdblockShield, CosmeticPage, Verdict};
+use crate::engine::adblock::{AdblockShield, CosmeticPage, RedirectHit, Verdict};
 
 use webview2_com::Microsoft::Web::WebView2::Win32::{
     COREWEBVIEW2_KEY_EVENT_KIND, COREWEBVIEW2_KEY_EVENT_KIND_KEY_DOWN,
@@ -17,17 +17,20 @@ use webview2_com::Microsoft::Web::WebView2::Win32::{
     COREWEBVIEW2_WEB_RESOURCE_CONTEXT_FETCH, COREWEBVIEW2_WEB_RESOURCE_CONTEXT_IMAGE,
     COREWEBVIEW2_WEB_RESOURCE_CONTEXT_MEDIA, COREWEBVIEW2_WEB_RESOURCE_CONTEXT_SCRIPT,
     COREWEBVIEW2_WEB_RESOURCE_CONTEXT_STYLESHEET,
-    COREWEBVIEW2_WEB_RESOURCE_CONTEXT_XML_HTTP_REQUEST, ICoreWebView2,
-    ICoreWebView2_15, ICoreWebView2Controller,
-    ICoreWebView2Environment, ICoreWebView2WebResourceResponse,
+    COREWEBVIEW2_WEB_RESOURCE_CONTEXT_XML_HTTP_REQUEST, ICoreWebView2, ICoreWebView2_2,
+    ICoreWebView2_15, ICoreWebView2Controller, ICoreWebView2Environment,
+    ICoreWebView2WebResourceResponse, COREWEBVIEW2_NAVIGATION_KIND_NEW_DOCUMENT,
+    ICoreWebView2Deferral, ICoreWebView2NavigationStartingEventArgs,
+    ICoreWebView2NavigationStartingEventArgs3, ICoreWebView2NewWindowRequestedEventArgs,
+    ICoreWebView2NewWindowRequestedEventArgs3,
 };
 use webview2_com::{
-    AcceleratorKeyPressedEventHandler, ContainsFullScreenElementChangedEventHandler, DocumentTitleChangedEventHandler,
-    FaviconChangedEventHandler, NavigationCompletedEventHandler,
-    NavigationStartingEventHandler, NewWindowRequestedEventHandler, SourceChangedEventHandler,
-    WebMessageReceivedEventHandler, WebResourceRequestedEventHandler,
-    WindowCloseRequestedEventHandler, take_pwstr,
-    AddScriptToExecuteOnDocumentCreatedCompletedHandler,
+    AcceleratorKeyPressedEventHandler, AddScriptToExecuteOnDocumentCreatedCompletedHandler,
+    ContainsFullScreenElementChangedEventHandler, ContentLoadingEventHandler,
+    DOMContentLoadedEventHandler, DocumentTitleChangedEventHandler, FaviconChangedEventHandler,
+    NavigationCompletedEventHandler, NavigationStartingEventHandler,
+    NewWindowRequestedEventHandler, SourceChangedEventHandler, WebMessageReceivedEventHandler,
+    WebResourceRequestedEventHandler, WindowCloseRequestedEventHandler, take_pwstr,
 };
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     GetKeyState, VK_CONTROL, VK_MENU, VK_SHIFT,
@@ -43,8 +46,9 @@ use webview2_com::Microsoft::Web::WebView2::Win32::{
 };
 use webview2_com::{FocusChangedEventHandler, ProcessFailedEventHandler};
 
-use super::controller::set_request_filters;
+use super::controller::{TabNav, set_request_filters};
 use super::environment::ControllerCtx;
+use super::guards::{self, FrameCtx, TAB_UNDER_WINDOW, host_of, is_web};
 
 /// Per-tab state for the cosmetic bootstrap script.
 #[derive(Default)]
@@ -57,6 +61,10 @@ struct CosmeticState {
     last_stripped: RefCell<Option<String>>,
     /// Exceptions for the current page's generic cosmetic lookup.
     exceptions: RefCell<HashSet<String>>,
+    /// Script registrations still in flight. A document request is held until they finish, so
+    /// scriptlets are in place before the page's first inline script can run.
+    pending: Cell<u32>,
+    waiters: RefCell<Vec<ICoreWebView2Deferral>>,
 }
 
 impl CosmeticState {
@@ -75,8 +83,17 @@ impl CosmeticState {
         let this = Rc::clone(self);
         let wv = webview.clone();
         let generation = self.generation.get();
+        self.pending.set(self.pending.get() + 1);
         let handler = AddScriptToExecuteOnDocumentCreatedCompletedHandler::create(Box::new(
             move |res, id| {
+                this.pending.set(this.pending.get().saturating_sub(1));
+                if this.pending.get() == 0 {
+                    for waiter in this.waiters.borrow_mut().drain(..) {
+                        unsafe {
+                            let _ = waiter.Complete();
+                        }
+                    }
+                }
                 if res.is_err() {
                     return Ok(());
                 }
@@ -90,13 +107,16 @@ impl CosmeticState {
             },
         ));
         let script = HSTRING::from(page.script);
-        unsafe {
-            let _ = webview.AddScriptToExecuteOnDocumentCreated(PCWSTR(script.as_ptr()), &handler);
+        let started = unsafe {
+            webview.AddScriptToExecuteOnDocumentCreated(PCWSTR(script.as_ptr()), &handler)
+        };
+        if started.is_err() {
+            self.pending.set(self.pending.get().saturating_sub(1));
         }
     }
 }
 
-fn remove_script(webview: &ICoreWebView2, id: &str) {
+pub(super) fn remove_script(webview: &ICoreWebView2, id: &str) {
     let id = HSTRING::from(id);
     unsafe {
         let _ = webview.RemoveScriptToExecuteOnDocumentCreated(PCWSTR(id.as_ptr()));
@@ -118,6 +138,101 @@ fn surrogate_response(
         env.CreateWebResourceResponse(&stream, 200, w!("OK"), PCWSTR(headers.as_ptr()))
             .ok()
     }
+}
+
+/// How long after a blocked popup a page-initiated navigation to the same host is treated as
+/// the `if (!window.open(ad)) location.href = ad` fallback.
+const POPUP_FALLBACK_WINDOW: Duration = Duration::from_millis(1200);
+
+/// Anti-redirect guard for a top-level navigation or one HTTP-redirect hop of it. Returns
+/// `true` when it must be cancelled. Nothing is cancelled unless a filter rule matches (or it
+/// is the fallback of a popup just blocked), and browser-initiated navigations (omnibox,
+/// reload, back/forward) are never touched, so typed URLs always load.
+fn guard_navigation(
+    shield: &AdblockShield,
+    nav: &TabNav,
+    source: &RefCell<String>,
+    args: &ICoreWebView2NavigationStartingEventArgs,
+    uri: &str,
+    redirected: bool,
+) -> bool {
+    if !redirected {
+        let mut user = BOOL(0);
+        let _ = unsafe { args.IsUserInitiated(&mut user) };
+        let new_document = args
+            .cast::<ICoreWebView2NavigationStartingEventArgs3>()
+            .ok()
+            .is_none_or(|a3| {
+                let mut kind = COREWEBVIEW2_NAVIGATION_KIND_NEW_DOCUMENT;
+                unsafe { a3.NavigationKind(&mut kind) }.is_err()
+                    || kind == COREWEBVIEW2_NAVIGATION_KIND_NEW_DOCUMENT
+            });
+        nav.chain_host.set(nav.host_nav.replace(false) || !new_document);
+        nav.chain_user.set(user.as_bool());
+        nav.chain_started.set(Some(Instant::now()));
+        *nav.origin.borrow_mut() = source.borrow().clone();
+    }
+    let origin = nav.origin.borrow();
+    if nav.chain_host.get() || !shield.is_enabled() || shield.site_disabled(&origin) {
+        return false;
+    }
+    let clicked = nav.chain_user.get();
+    // A deliberate click on a domain-level rule (newsletter/affiliate links) is the user's
+    // call; `$popup` rules still stop redirect hops behind a click.
+    let mut cancel = match shield.check_navigation(uri, &origin) {
+        RedirectHit::Strict => !(clicked && !redirected),
+        RedirectHit::Loose => !clicked,
+        RedirectHit::None => false,
+    };
+    if !cancel
+        && !clicked
+        && !redirected
+        && let Some((at, blocked)) = nav.last_popup_block.borrow().as_ref()
+        && at.elapsed() < POPUP_FALLBACK_WINDOW
+        && let (Some(target), Some(from)) = (host_of(uri), host_of(&origin))
+    {
+        cancel = target != from && host_of(blocked).as_deref() == Some(target.as_str());
+    }
+    if !cancel && !clicked && !redirected && shield.cross_site(uri, &origin) {
+        // Tab-under: a script opened a window and, in the same moment, sent this tab to a
+        // third site (not the opener's, not what was opened).
+        let tab_under = nav
+            .last_popup_ok
+            .borrow()
+            .as_ref()
+            .is_some_and(|(at, target)| {
+                at.elapsed() < TAB_UNDER_WINDOW && shield.cross_site(uri, target)
+            });
+        // A frame under a `$csp=sandbox` rule without `allow-top-navigation`.
+        let sandboxed = nav.sandbox.borrow().values().any(|p| p.no_top_nav);
+        cancel = tab_under || sandboxed;
+    }
+    cancel
+}
+
+/// The clicked link of a page-guard `{"t":"click","h":href}` message (empty when the
+/// click wasn't on an `http(s)` link). `None` for any other message.
+fn parse_click(message: &str) -> Option<String> {
+    #[derive(serde::Deserialize)]
+    struct Click {
+        t: String,
+        h: String,
+    }
+    if message.len() > 4096 {
+        return None;
+    }
+    let click: Click = serde_json::from_str(message).ok()?;
+    (click.t == "click").then(|| if is_web(&click.h) { click.h } else { String::new() })
+}
+
+/// URL of the frame that called `window.open`, when it differs from the top-level page.
+fn opener_frame_url(args: &ICoreWebView2NewWindowRequestedEventArgs) -> Option<String> {
+    let args3 = args.cast::<ICoreWebView2NewWindowRequestedEventArgs3>().ok()?;
+    let info = unsafe { args3.OriginalSourceFrameInfo() }.ok()?;
+    let mut src = PWSTR::null();
+    unsafe { info.Source(&mut src) }.ok()?;
+    let src = take_pwstr(src);
+    (!src.is_empty()).then_some(src)
 }
 
 /// Answers the page's `{"c": [classes], "i": [ids]}` report (see `cosmetic.js`) with the generic
@@ -177,18 +292,26 @@ impl ControllerCtx {
         controller: &ICoreWebView2Controller,
         webview: &ICoreWebView2,
         source: Rc<RefCell<String>>,
+        nav: Rc<TabNav>,
     ) {
         unsafe {
             let mut token = 0i64;
+            *nav.webview.borrow_mut() = Some(webview.clone());
+
+            // Cosmetic filtering + scriptlets: a bootstrap script registered per navigation, plus
+            // the host side of its generic class/id lookup.
+            let cosmetic = Rc::new(CosmeticState::default());
 
             // Ad & tracker blocking.
             if self.shield.is_enabled() {
                 set_request_filters(webview, true);
+                guards::set_guard_script(webview, &nav, true);
             }
             {
                 let env = env.clone();
                 let shield = Rc::clone(&self.shield);
                 let source = Rc::clone(&source);
+                let cosmetic = Rc::clone(&cosmetic);
                 let tx = self.tx.clone();
                 let _ = webview.add_WebResourceRequested(
                     &WebResourceRequestedEventHandler::create(Box::new(move |_, args| {
@@ -201,17 +324,28 @@ impl ControllerCtx {
                             return Ok(());
                         }
                         let uri = take_pwstr(uri);
+                        let mut kind = COREWEBVIEW2_WEB_RESOURCE_CONTEXT_ALL;
+                        let _ = args.ResourceContext(&mut kind);
+                        let src = source.borrow();
+                        if kind == COREWEBVIEW2_WEB_RESOURCE_CONTEXT_DOCUMENT && uri == *src {
+                            // Hold the page's own document until its scriptlets are registered;
+                            // top-level navigations are never blocked here.
+                            if cosmetic.pending.get() > 0
+                                && let Ok(deferral) = args.GetDeferral()
+                            {
+                                cosmetic.waiters.borrow_mut().push(deferral);
+                            }
+                            return Ok(());
+                        }
                         let mut method = PWSTR::null();
                         let method = if req.Method(&mut method).is_ok() {
                             take_pwstr(method)
                         } else {
                             String::from("GET")
                         };
-                        let mut kind = COREWEBVIEW2_WEB_RESOURCE_CONTEXT_ALL;
-                        let _ = args.ResourceContext(&mut kind);
                         let response = match shield.check(
                             &uri,
-                            &source.borrow(),
+                            &src,
                             resource_type(kind),
                             &method,
                         ) {
@@ -235,12 +369,10 @@ impl ControllerCtx {
                 );
             }
 
-            // Cosmetic filtering + scriptlets: a bootstrap script registered per navigation, plus
-            // the host side of its generic class/id lookup.
-            let cosmetic = Rc::new(CosmeticState::default());
             {
                 let shield = Rc::clone(&self.shield);
                 let cosmetic = Rc::clone(&cosmetic);
+                let nav = Rc::clone(&nav);
                 let _ = webview.add_WebMessageReceived(
                     &WebMessageReceivedEventHandler::create(Box::new(move |sender, args| {
                         let (Some(wv), Some(args)) = (sender, args) else {
@@ -250,11 +382,15 @@ impl ControllerCtx {
                         if args.TryGetWebMessageAsString(&mut msg).is_err() {
                             return Ok(());
                         }
-                        let json = generic_hide_reply(
-                            &shield,
-                            &cosmetic.exceptions.borrow(),
-                            &take_pwstr(msg),
-                        );
+                        let msg = take_pwstr(msg);
+                        if let Some(href) = parse_click(&msg) {
+                            let now = Instant::now();
+                            nav.last_gesture.set(Some(now));
+                            *nav.last_click.borrow_mut() = (!href.is_empty()).then_some((now, href));
+                            return Ok(());
+                        }
+                        let json =
+                            generic_hide_reply(&shield, &cosmetic.exceptions.borrow(), &msg);
                         if let Some(json) = json {
                             let json = HSTRING::from(json);
                             let _ = wv.PostWebMessageAsJson(PCWSTR(json.as_ptr()));
@@ -271,17 +407,58 @@ impl ControllerCtx {
                 let source = Rc::clone(&source);
                 let shield = Rc::clone(&self.shield);
                 let cosmetic = Rc::clone(&cosmetic);
+                let nav = Rc::clone(&nav);
                 let _ = webview.add_NavigationStarting(
                     &NavigationStartingEventHandler::create(Box::new(move |sender, args| {
                         if let Some(args) = args {
                             let mut uri = PWSTR::null();
                             if args.Uri(&mut uri).is_ok() {
                                 let uri = take_pwstr(uri);
+                                let mut redirected = BOOL(0);
+                                let _ = args.IsRedirected(&mut redirected);
+                                if guard_navigation(
+                                    &shield,
+                                    &nav,
+                                    &source,
+                                    &args,
+                                    &uri,
+                                    redirected.as_bool(),
+                                ) {
+                                    let _ = args.SetCancel(true);
+                                    // A cancelled hop leaves the page where it was.
+                                    *source.borrow_mut() = nav.origin.borrow().clone();
+                                    let _ = tx.send(WebEvent::AdBlocked(tab));
+                                    let _ = tx.send(WebEvent::Blocked {
+                                        tab,
+                                        popup: false,
+                                        url: uri.clone(),
+                                    });
+                                    // An opened window that never got a page has nothing to show.
+                                    if nav.popup_child.get() && !nav.committed_web.get() {
+                                        let _ = tx.send(WebEvent::CloseRequested(tab));
+                                    }
+                                    let (back, fwd) = nav_flags(sender.as_ref());
+                                    let _ = tx.send(WebEvent::NavState {
+                                        tab,
+                                        loading: Some(false),
+                                        can_go_back: back,
+                                        can_go_forward: fwd,
+                                    });
+                                    return Ok(());
+                                }
+                                if !redirected.as_bool() {
+                                    guards::reset_page_state(&nav);
+                                }
+                                // `$csp=sandbox` on the document itself: no popups from it.
+                                if let Some(mut policy) = shield.sandbox_policy(&uri, &uri, false)
+                                    && let Some(host) = host_of(&uri)
+                                {
+                                    policy.no_top_nav = false;
+                                    nav.sandbox.borrow_mut().insert(host, policy);
+                                }
                                 // `$removeparam`: restart the navigation without tracking params.
                                 // Never on server redirects, and never twice for the same URL:
                                 // a site that re-adds the params would otherwise loop forever.
-                                let mut redirected = BOOL(0);
-                                let _ = args.IsRedirected(&mut redirected);
                                 if !redirected.as_bool()
                                     && cosmetic.last_stripped.borrow().as_deref() != Some(uri.as_str())
                                     && let Some(clean) = shield.strip_tracking_params(&uri)
@@ -289,12 +466,13 @@ impl ControllerCtx {
                                 {
                                     *cosmetic.last_stripped.borrow_mut() = Some(uri.clone());
                                     let _ = args.SetCancel(true);
+                                    nav.host_nav.set(true);
                                     let clean = HSTRING::from(clean);
                                     let _ = wv.Navigate(PCWSTR(clean.as_ptr()));
                                     return Ok(());
                                 }
                                 if let Some(wv) = sender.as_ref() {
-                                    cosmetic.register(wv, shield.cosmetic_page(&uri));
+                                    cosmetic.register(wv, shield.cosmetic_page(&uri, false));
                                 }
                                 *source.borrow_mut() = uri;
                             }
@@ -313,8 +491,35 @@ impl ControllerCtx {
             }
             {
                 let tx = self.tx.clone();
+                let _ = webview.add_ContentLoading(
+                    &ContentLoadingEventHandler::create(Box::new(move |_, _| {
+                        let _ = tx.send(WebEvent::ContentLoading(tab));
+                        Ok(())
+                    })),
+                    &mut token,
+                );
+            }
+            if let Ok(wv2) = webview.cast::<ICoreWebView2_2>() {
+                let tx = self.tx.clone();
+                let _ = wv2.add_DOMContentLoaded(
+                    &DOMContentLoadedEventHandler::create(Box::new(move |_, _| {
+                        let _ = tx.send(WebEvent::DomReady(tab));
+                        Ok(())
+                    })),
+                    &mut token,
+                );
+            }
+            {
+                let tx = self.tx.clone();
+                let nav = Rc::clone(&nav);
                 let _ = webview.add_NavigationCompleted(
                     &NavigationCompletedEventHandler::create(Box::new(move |sender, _| {
+                        if let Some(wv) = sender.as_ref() {
+                            let mut src = PWSTR::null();
+                            if wv.Source(&mut src).is_ok() && is_web(&take_pwstr(src)) {
+                                nav.committed_web.set(true);
+                            }
+                        }
                         let (back, fwd) = nav_flags(sender.as_ref());
                         let _ = tx.send(WebEvent::NavState {
                             tab,
@@ -329,6 +534,7 @@ impl ControllerCtx {
             }
             {
                 let tx = self.tx.clone();
+                let source = Rc::clone(&source);
                 let _ = webview.add_SourceChanged(
                     &SourceChangedEventHandler::create(Box::new(move |sender, _| {
                         if let Some(wv) = sender {
@@ -388,37 +594,100 @@ impl ControllerCtx {
                 );
             }
 
-            // Links that ask for a new window open as tabs; sized popups keep WebView2's own window
-            // so `window.opener` flows (e.g. "Sign in with Google") keep working.
+            // Popup guard first: a window opened without a user gesture, from a `$csp=sandbox`
+            // document, to a `$popup`-listed target, or unrelated to the link just clicked never
+            // opens (sized or not; pop-unders nearly always pass a size). Whatever is left is
+            // hosted as a tab of its own, so `window.opener` flows (e.g. "Sign in with Google")
+            // keep working while a `window.open('about:blank')` + redirect trampoline is still
+            // caught by the navigation guard.
             {
                 let tx = self.tx.clone();
+                let shield = Rc::clone(&self.shield);
+                let source = Rc::clone(&source);
+                let nav = Rc::clone(&nav);
+                let ctx = self.clone();
+                let env = env.clone();
                 let _ = webview.add_NewWindowRequested(
                     &NewWindowRequestedEventHandler::create(Box::new(move |_, args| {
                         let Some(args) = args else { return Ok(()) };
+                        let mut uri = PWSTR::null();
+                        let uri = if args.Uri(&mut uri).is_ok() {
+                            take_pwstr(uri)
+                        } else {
+                            String::new()
+                        };
+                        let lower = uri.to_ascii_lowercase();
+                        let web = is_web(&uri);
+                        if !web && !lower.is_empty() && lower != "about:blank" {
+                            // Pages must not open internal/file URLs.
+                            let _ = args.SetHandled(true);
+                            return Ok(());
+                        }
+                        let page = source.borrow().clone();
+                        if web && shield.is_enabled() && !shield.site_disabled(&page) {
+                            let mut user = BOOL(0);
+                            let _ = args.IsUserInitiated(&mut user);
+                            let user = user.as_bool();
+                            let frame = opener_frame_url(&args);
+                            let mut openers = vec![page.as_str()];
+                            openers.extend(frame.as_deref());
+                            let sandboxed = frame
+                                .as_deref()
+                                .and_then(host_of)
+                                .or_else(|| host_of(&page))
+                                .is_some_and(|h| {
+                                    nav.sandbox.borrow().get(&h).is_some_and(|p| p.no_popups)
+                                });
+                            // A click on one link, and a window for some unrelated third site.
+                            let hijack = user
+                                && nav.last_click.borrow().as_ref().is_some_and(|(at, href)| {
+                                    at.elapsed() < guards::CLICK_WINDOW
+                                        && shield.cross_site(&uri, &page)
+                                        && shield.cross_site(&uri, href)
+                                });
+                            if !user || sandboxed || hijack || shield.check_popup(&uri, &openers) {
+                                let _ = args.SetHandled(true);
+                                *nav.last_popup_block.borrow_mut() =
+                                    Some((Instant::now(), uri.clone()));
+                                let _ = tx.send(WebEvent::AdBlocked(tab));
+                                let _ = tx.send(WebEvent::Blocked {
+                                    tab,
+                                    popup: true,
+                                    url: uri,
+                                });
+                                return Ok(());
+                            }
+                            *nav.last_popup_ok.borrow_mut() = Some((Instant::now(), uri.clone()));
+                        }
+                        if ctx.host_popup(&env, tab, &page, &uri, &args) {
+                            return Ok(());
+                        }
+                        // Couldn't take the window over: links become plain tabs, anything
+                        // else keeps WebView2's own window.
                         let mut has_size = BOOL(0);
                         if let Ok(features) = args.WindowFeatures() {
                             let _ = features.HasSize(&mut has_size);
                         }
-                        if has_size.as_bool() {
-                            return Ok(());
-                        }
-                        let mut uri = PWSTR::null();
-                        if args.Uri(&mut uri).is_ok() {
-                            let uri = take_pwstr(uri);
-                            let lower = uri.to_ascii_lowercase();
-                            if lower.starts_with("http://") || lower.starts_with("https://") {
-                                let _ = args.SetHandled(true);
-                                let _ = tx.send(WebEvent::OpenInNewTab(uri));
-                            } else if lower != "about:blank" {
-                                // Pages must not open internal/file URLs in a new tab.
-                                let _ = args.SetHandled(true);
-                            }
+                        if web && !has_size.as_bool() {
+                            let _ = args.SetHandled(true);
+                            let _ = tx.send(WebEvent::OpenInNewTab(uri));
                         }
                         Ok(())
                     })),
                     &mut token,
                 );
             }
+
+            // Frames, notification prompts, external-app launches and drive-by downloads.
+            guards::hook_frames(
+                webview,
+                FrameCtx {
+                    shield: Rc::clone(&self.shield),
+                    nav: Rc::clone(&nav),
+                    source: Rc::clone(&source),
+                },
+            );
+            guards::register_extra_guards(webview, &self.shield, &nav, &source, &self.tx, tab);
 
             {
                 let tx = self.tx.clone();

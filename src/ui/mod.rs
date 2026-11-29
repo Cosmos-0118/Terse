@@ -118,11 +118,10 @@ impl Ui {
         self.wake_after = Some(self.wake_after.map_or(d, |w| w.min(d)));
     }
 
-    /// Ask for continuous ~30 fps frames (spinners, progress bars, drags).
+    /// Ask for continuous display-refresh frames (spinners, progress bars, drags).
     pub fn request_animation(&mut self) {
         self.animating = true;
     }
-
     pub fn interact(&mut self, id: u64, rect: Rect) -> Resp {
         let i = self.input;
         let inside = i.mouse_in && rect.contains(i.mouse);

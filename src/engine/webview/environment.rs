@@ -181,12 +181,12 @@ impl ControllerCtx {
         tab: u64,
         controller: ICoreWebView2Controller,
     ) {
-        let Some(source) = self
+        let Some((source, nav)) = self
             .shared
             .borrow()
             .slots
             .get(&tab)
-            .map(|s| Rc::clone(&s.source))
+            .map(|s| (Rc::clone(&s.source), Rc::clone(&s.nav)))
         else {
             // Tab was closed while its webview was being created.
             unsafe {
@@ -215,7 +215,7 @@ impl ControllerCtx {
             if let Ok(c2) = controller.cast::<ICoreWebView2Controller2>() {
                 let _ = c2.SetDefaultBackgroundColor(PAGE_BACKGROUND);
             }
-            self.register_handlers(env, tab, &controller, &webview, source);
+            self.register_handlers(env, tab, &controller, &webview, source, nav);
         }
 
         let live = Live {
@@ -235,6 +235,7 @@ impl ControllerCtx {
             }
             apply_visibility(&live, slot.visible);
             if let Some(url) = slot.pending_url.take() {
+                slot.nav.host_nav.set(true);
                 navigate_live(&live, &url);
             }
             slot.live = Some(live);

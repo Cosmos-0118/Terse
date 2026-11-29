@@ -1,0 +1,453 @@
+//! Anti-redirect guards that sit beside the navigation handler: windows pages open (hosted as
+//! tabs so `window.opener` works but redirects stay filterable), `$csp=sandbox` bookkeeping and
+//! embedded-frame hooks, the in-page guard script, and drive-by downloads / notification
+//! prompts / external-app launches.
+
+use std::cell::RefCell;
+use std::ffi::c_void;
+use std::rc::Rc;
+use std::time::{Duration, Instant};
+
+use webview2_com::Microsoft::Web::WebView2::Win32::{
+    COREWEBVIEW2_PERMISSION_KIND, COREWEBVIEW2_PERMISSION_KIND_NOTIFICATIONS,
+    COREWEBVIEW2_PERMISSION_STATE_DENY, ICoreWebView2, ICoreWebView2Controller,
+    ICoreWebView2Environment, ICoreWebView2Frame, ICoreWebView2Frame2, ICoreWebView2Frame7,
+    ICoreWebView2NavigationStartingEventArgs, ICoreWebView2NewWindowRequestedEventArgs,
+    ICoreWebView2_4, ICoreWebView2_18,
+};
+use webview2_com::{
+    AddScriptToExecuteOnDocumentCreatedCompletedHandler,
+    CreateCoreWebView2ControllerCompletedHandler, DownloadStartingEventHandler,
+    FrameChildFrameCreatedEventHandler, FrameCreatedEventHandler,
+    FrameNavigationStartingEventHandler, LaunchingExternalUriSchemeEventHandler,
+    PermissionRequestedEventHandler, take_pwstr,
+};
+use windows::Win32::Foundation::HWND;
+use windows_core::{BOOL, HSTRING, Interface, PCWSTR, PWSTR};
+
+use super::controller::{POPUP_ID_BASE, Slot, Spare, TabNav};
+use super::environment::ControllerCtx;
+use super::handlers::remove_script;
+use super::{EventTx, WebEvent};
+use crate::engine::adblock::{AdblockShield, Verdict};
+
+/// See `assets/filters/guard.js`.
+const GUARD_JS: &str = include_str!("../../../assets/filters/guard.js");
+
+/// A click this recent is what a script-opened window is compared against.
+pub(super) const CLICK_WINDOW: Duration = Duration::from_millis(600);
+/// A popup followed by a cross-site navigation of the opener within this long is a tab-under.
+pub(super) const TAB_UNDER_WINDOW: Duration = Duration::from_millis(500);
+
+pub(super) fn host_of(url: &str) -> Option<String> {
+    url::Url::parse(url).ok()?.host_str().map(str::to_ascii_lowercase)
+}
+
+pub(super) fn is_web(url: &str) -> bool {
+    let lower = url.trim_start().to_ascii_lowercase();
+    lower.starts_with("http://") || lower.starts_with("https://")
+}
+
+pub(super) fn within(at: Option<Instant>, window: Duration) -> bool {
+    at.is_some_and(|t| t.elapsed() < window)
+}
+
+/// Registers `script` for every new document; `done` gets the script id (or `None`).
+pub(super) fn add_script(
+    webview: &ICoreWebView2,
+    script: &str,
+    done: impl FnOnce(Option<String>) + 'static,
+) {
+    let mut done = Some(done);
+    let handler = AddScriptToExecuteOnDocumentCreatedCompletedHandler::create(Box::new(
+        move |res, id| {
+            if let Some(done) = done.take() {
+                done(res.is_ok().then_some(id));
+            }
+            Ok(())
+        },
+    ));
+    let script = HSTRING::from(script);
+    unsafe {
+        let _ = webview.AddScriptToExecuteOnDocumentCreated(PCWSTR(script.as_ptr()), &handler);
+    }
+}
+
+/// Adds or removes the page guard script (history-flood, dialog-loop and click reporting).
+pub(super) fn set_guard_script(webview: &ICoreWebView2, nav: &Rc<TabNav>, enabled: bool) {
+    nav.guard_on.set(enabled);
+    if let Some(id) = nav.guard_script.borrow_mut().take() {
+        remove_script(webview, &id);
+    }
+    if !enabled {
+        return;
+    }
+    let nav = Rc::clone(nav);
+    let wv = webview.clone();
+    add_script(webview, GUARD_JS, move |id| {
+        let Some(id) = id else { return };
+        if nav.guard_on.get() && nav.guard_script.borrow().is_none() {
+            *nav.guard_script.borrow_mut() = Some(id);
+        } else {
+            remove_script(&wv, &id);
+        }
+    });
+}
+
+/// A new top-level page starts: forget the previous page's frames and their scripts.
+pub(super) fn reset_page_state(nav: &TabNav) {
+    nav.sandbox.borrow_mut().clear();
+    nav.frame_gen.set(nav.frame_gen.get() + 1);
+    let scripts = std::mem::take(&mut *nav.frame_scripts.borrow_mut());
+    if let Some(wv) = nav.webview.borrow().clone() {
+        for (_, id) in scripts.iter().filter(|(_, id)| !id.is_empty()) {
+            remove_script(&wv, id);
+        }
+    }
+}
+
+/// Everything a frame event needs; cloned into each frame's handlers.
+#[derive(Clone)]
+pub(super) struct FrameCtx {
+    pub(super) shield: Rc<AdblockShield>,
+    pub(super) nav: Rc<TabNav>,
+    pub(super) source: Rc<RefCell<String>>,
+}
+
+/// Watches every embedded frame (recursively): filters its navigations as sub-documents,
+/// records `$csp=sandbox` policies, and gives it its own site's scriptlets and cosmetic rules.
+pub(super) fn hook_frames(webview: &ICoreWebView2, cx: FrameCtx) {
+    let Ok(wv4) = webview.cast::<ICoreWebView2_4>() else {
+        return;
+    };
+    let mut token = 0i64;
+    let handler = FrameCreatedEventHandler::create(Box::new(move |_, args| {
+        if let Some(frame) = args.and_then(|a| unsafe { a.Frame() }.ok()) {
+            hook_frame(&frame, &cx);
+        }
+        Ok(())
+    }));
+    unsafe {
+        let _ = wv4.add_FrameCreated(&handler, &mut token);
+    }
+}
+
+fn hook_frame(frame: &ICoreWebView2Frame, cx: &FrameCtx) {
+    let mut token = 0i64;
+    if let Ok(frame2) = frame.cast::<ICoreWebView2Frame2>() {
+        let cx = cx.clone();
+        let handler = FrameNavigationStartingEventHandler::create(Box::new(move |_, args| {
+            if let Some(args) = args {
+                frame_navigating(&cx, &args);
+            }
+            Ok(())
+        }));
+        unsafe {
+            let _ = frame2.add_NavigationStarting(&handler, &mut token);
+        }
+    }
+    if let Ok(frame7) = frame.cast::<ICoreWebView2Frame7>() {
+        let cx = cx.clone();
+        let handler = FrameChildFrameCreatedEventHandler::create(Box::new(move |_, args| {
+            if let Some(child) = args.and_then(|a| unsafe { a.Frame() }.ok()) {
+                hook_frame(&child, &cx);
+            }
+            Ok(())
+        }));
+        unsafe {
+            let _ = frame7.add_FrameCreated(&handler, &mut token);
+        }
+    }
+}
+
+fn frame_navigating(cx: &FrameCtx, args: &ICoreWebView2NavigationStartingEventArgs) {
+    let mut uri = PWSTR::null();
+    if unsafe { args.Uri(&mut uri) }.is_err() {
+        return;
+    }
+    let uri = take_pwstr(uri);
+    let page = cx.source.borrow().clone();
+    if !is_web(&uri) || !cx.shield.is_enabled() || cx.shield.site_disabled(&page) {
+        return;
+    }
+    if cx.shield.check(&uri, &page, "subdocument", "GET") == Verdict::Block {
+        unsafe {
+            let _ = args.SetCancel(true);
+        }
+        return;
+    }
+    let Some(host) = host_of(&uri) else { return };
+    if let Some(policy) = cx.shield.sandbox_policy(&uri, &page, true) {
+        cx.nav.sandbox.borrow_mut().insert(host.clone(), policy);
+    }
+    let Some(cosmetic) = cx.shield.cosmetic_page(&uri, true) else {
+        return;
+    };
+    {
+        let mut scripts = cx.nav.frame_scripts.borrow_mut();
+        if scripts.len() >= 16 || scripts.iter().any(|(h, _)| *h == host) {
+            return;
+        }
+        scripts.push((host.clone(), String::new()));
+    }
+    let Some(wv) = cx.nav.webview.borrow().clone() else {
+        return;
+    };
+    let nav = Rc::clone(&cx.nav);
+    let generation = nav.frame_gen.get();
+    let wv2 = wv.clone();
+    add_script(&wv, &cosmetic.script, move |id| {
+        let mut scripts = nav.frame_scripts.borrow_mut();
+        match id {
+            Some(id) if nav.frame_gen.get() == generation => {
+                if let Some(entry) = scripts.iter_mut().find(|(h, _)| *h == host) {
+                    entry.1 = id;
+                }
+            }
+            Some(id) => remove_script(&wv2, &id),
+            None => scripts.retain(|(h, _)| *h != host),
+        }
+    });
+}
+
+/// Schemes pages may open without a gesture (app launchers people expect to start by themselves).
+const AUTO_LAUNCH_OK: [&str; 8] = [
+    "mailto", "tel", "sms", "zoommtg", "zoomus", "msteams", "slack", "webex",
+];
+
+const RISKY_DOWNLOADS: [&str; 18] = [
+    "exe", "msi", "bat", "cmd", "ps1", "scr", "iso", "zip", "jar", "apk", "dmg", "vbs", "lnk",
+    "hta", "msix", "appx", "rar", "7z",
+];
+
+fn risky_download(url: &str) -> bool {
+    let Ok(parsed) = url::Url::parse(url) else {
+        return false;
+    };
+    let name = parsed.path().rsplit('/').next().unwrap_or("");
+    name.rsplit_once('.')
+        .is_some_and(|(_, ext)| RISKY_DOWNLOADS.contains(&ext.to_ascii_lowercase().as_str()))
+}
+
+/// Notification prompts nobody asked for, app launches and drive-by downloads.
+pub(super) fn register_extra_guards(
+    webview: &ICoreWebView2,
+    shield: &Rc<AdblockShield>,
+    nav: &Rc<TabNav>,
+    source: &Rc<RefCell<String>>,
+    tx: &EventTx,
+    tab: u64,
+) {
+    let mut token = 0i64;
+    unsafe {
+        {
+            let shield = Rc::clone(shield);
+            let source = Rc::clone(source);
+            let handler = PermissionRequestedEventHandler::create(Box::new(move |_, args| {
+                let Some(args) = args else { return Ok(()) };
+                let mut kind = COREWEBVIEW2_PERMISSION_KIND::default();
+                let mut user = BOOL(0);
+                let _ = args.PermissionKind(&mut kind);
+                let _ = args.IsUserInitiated(&mut user);
+                // "Click Allow to continue" traps ask for notifications with no gesture.
+                if kind == COREWEBVIEW2_PERMISSION_KIND_NOTIFICATIONS
+                    && !user.as_bool()
+                    && shield.is_enabled()
+                    && !shield.site_disabled(&source.borrow())
+                {
+                    let _ = args.SetState(COREWEBVIEW2_PERMISSION_STATE_DENY);
+                }
+                Ok(())
+            }));
+            let _ = webview.add_PermissionRequested(&handler, &mut token);
+        }
+
+        if let Ok(wv18) = webview.cast::<ICoreWebView2_18>() {
+            let shield = Rc::clone(shield);
+            let source = Rc::clone(source);
+            let handler = LaunchingExternalUriSchemeEventHandler::create(Box::new(
+                move |_, args| {
+                    let Some(args) = args else { return Ok(()) };
+                    let mut user = BOOL(0);
+                    let mut uri = PWSTR::null();
+                    let _ = args.IsUserInitiated(&mut user);
+                    if args.Uri(&mut uri).is_err() || user.as_bool() {
+                        return Ok(());
+                    }
+                    let uri = take_pwstr(uri);
+                    let scheme = uri.split(':').next().unwrap_or("").to_ascii_lowercase();
+                    if shield.is_enabled()
+                        && !shield.site_disabled(&source.borrow())
+                        && !AUTO_LAUNCH_OK.contains(&scheme.as_str())
+                    {
+                        let _ = args.SetCancel(true);
+                    }
+                    Ok(())
+                },
+            ));
+            let _ = wv18.add_LaunchingExternalUriScheme(&handler, &mut token);
+        }
+
+        if let Ok(wv4) = webview.cast::<ICoreWebView2_4>() {
+            let shield = Rc::clone(shield);
+            let source = Rc::clone(source);
+            let nav = Rc::clone(nav);
+            let tx = tx.clone();
+            let handler = DownloadStartingEventHandler::create(Box::new(move |_, args| {
+                let Some(args) = args else { return Ok(()) };
+                let page = source.borrow().clone();
+                if !shield.is_enabled() || shield.site_disabled(&page) {
+                    return Ok(());
+                }
+                let Ok(op) = args.DownloadOperation() else {
+                    return Ok(());
+                };
+                let mut uri = PWSTR::null();
+                if op.Uri(&mut uri).is_err() {
+                    return Ok(());
+                }
+                let url = take_pwstr(uri);
+                // The user asked for it: a recent click/key, or a navigation they started.
+                let asked = within(nav.last_gesture.get(), Duration::from_secs(5))
+                    || (within(nav.chain_started.get(), Duration::from_secs(10))
+                        && (nav.chain_host.get() || nav.chain_user.get()));
+                let listed = shield.check(&url, &page, "other", "GET") == Verdict::Block;
+                let drive_by = !asked && risky_download(&url) && shield.cross_site(&url, &page);
+                if listed || drive_by {
+                    let _ = args.SetCancel(true);
+                    let _ = tx.send(WebEvent::AdBlocked(tab));
+                }
+                Ok(())
+            }));
+            let _ = wv4.add_DownloadStarting(&handler, &mut token);
+        }
+    }
+}
+
+impl ControllerCtx {
+    /// Hosts the window `args` asks for as a new tab of its own, so `window.opener` keeps
+    /// working (OAuth, payment, print windows) while every navigation in it still goes
+    /// through the redirect guard with the opener as the initiator. `false` means nothing was
+    /// taken over and the caller falls back to opening a plain tab.
+    pub(super) fn host_popup(
+        &self,
+        env: &ICoreWebView2Environment,
+        opener: u64,
+        opener_url: &str,
+        uri: &str,
+        args: &ICoreWebView2NewWindowRequestedEventArgs,
+    ) -> bool {
+        let Ok(deferral) = (unsafe { args.GetDeferral() }) else {
+            return false;
+        };
+        let web = is_web(uri);
+        let id = {
+            let mut sh = self.shared.borrow_mut();
+            sh.next_popup += 1;
+            POPUP_ID_BASE + sh.next_popup
+        };
+        let nav = Rc::new(TabNav::default());
+        nav.popup_child.set(true);
+        // The runtime loads the (already vetted) target itself; a later `location.replace` is
+        // a separate navigation and is guarded.
+        nav.host_nav.set(web);
+        self.shared.borrow_mut().slots.insert(
+            id,
+            Slot {
+                live: None,
+                pending_url: None,
+                bounds: None,
+                visible: false,
+                hidden_since: Some(Instant::now()),
+                demoted: false,
+                suspended: false,
+                source: Rc::new(RefCell::new(opener_url.to_string())),
+                nav,
+            },
+        );
+        let _ = self.tx.send(WebEvent::PopupOpened {
+            tab: id,
+            opener,
+            url: if web { uri.to_string() } else { "about:blank".into() },
+        });
+
+        let spare = {
+            let mut sh = self.shared.borrow_mut();
+            match std::mem::replace(&mut sh.spare, Spare::None) {
+                Spare::Ready(c) => Some(c),
+                other => {
+                    sh.spare = other;
+                    None
+                }
+            }
+        };
+        if let Some(controller) = spare {
+            self.finish_popup(env, id, args, &deferral, Some(controller));
+            self.ensure_spare(env);
+            return true;
+        }
+        let ctx = self.clone();
+        let env2 = env.clone();
+        let args2 = args.clone();
+        let spare_deferral = deferral.clone();
+        let handler = CreateCoreWebView2ControllerCompletedHandler::create(Box::new(
+            move |res, controller| {
+                let controller = if res.is_ok() { controller } else { None };
+                ctx.finish_popup(&env2, id, &args2, &deferral, controller);
+                Ok(())
+            },
+        ));
+        let started = unsafe {
+            env.CreateCoreWebView2Controller(HWND(self.parent as *mut c_void), &handler)
+        };
+        if started.is_err() {
+            // The handler never runs: release the event ourselves; the page gets no window.
+            self.shared.borrow_mut().slots.remove(&id);
+            let _ = self.tx.send(WebEvent::CloseRequested(id));
+            unsafe {
+                let _ = args.SetHandled(true);
+                let _ = spare_deferral.Complete();
+            }
+        }
+        true
+    }
+
+    fn finish_popup(
+        &self,
+        env: &ICoreWebView2Environment,
+        id: u64,
+        args: &ICoreWebView2NewWindowRequestedEventArgs,
+        deferral: &webview2_com::Microsoft::Web::WebView2::Win32::ICoreWebView2Deferral,
+        controller: Option<ICoreWebView2Controller>,
+    ) {
+        let mut hosted = false;
+        if let Some(controller) = controller {
+            // `attach` registers every handler before the page gets the window.
+            self.attach(env, id, controller.clone());
+            if self.shared.borrow().slots.contains_key(&id)
+                && let Ok(webview) = unsafe { controller.CoreWebView2() }
+            {
+                unsafe {
+                    hosted = args.SetNewWindow(&webview).is_ok();
+                    let _ = args.SetHandled(true);
+                }
+            }
+        }
+        if !hosted {
+            if let Some(slot) = self.shared.borrow_mut().slots.remove(&id)
+                && let Some(live) = slot.live
+            {
+                unsafe {
+                    let _ = live.controller.Close();
+                }
+            }
+            let _ = self.tx.send(WebEvent::CloseRequested(id));
+            unsafe {
+                let _ = args.SetHandled(true);
+            }
+        }
+        unsafe {
+            let _ = deferral.Complete();
+        }
+    }
+}

@@ -1,11 +1,11 @@
-// Cosmetic filtering bootstrap, injected at document start into the top frame only.
+// Cosmetic filtering bootstrap, injected at document start (top frame, or embedded frames when `D.f`).
 // `__DATA__` is replaced with { h: hostname, g: genericHide, hide: [selectors], proc: [json rules] }.
 // Generic `##.class` / `###id` rules are resolved lazily by the host (two-stage, like Brave):
 // the page reports the classes/ids it uses and the host answers with only the selectors that apply.
 (function () {
     'use strict';
     var D = __DATA__;
-    if (window.top !== window || location.hostname !== D.h) { return; }
+    if ((window.top !== window) !== !!D.f || location.hostname !== D.h) { return; }
 
     var sheets = [];
     function addCss(css) {

@@ -3,7 +3,7 @@
 use std::rc::Rc;
 
 use super::PhysicalRect;
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 
 use webview2_com::Microsoft::Web::WebView2::Win32::{
@@ -18,6 +18,7 @@ use windows_core::{HSTRING, Interface, PCWSTR, w};
 use std::time::{Duration, Instant};
 
 use super::handlers::FILTER_CONTEXTS;
+use crate::engine::adblock::SandboxPolicy;
 
 /// Hidden tabs are suspended (timers/scripts frozen, memory trimmed) after this long.
 pub(super) const SUSPEND_AFTER: Duration = Duration::from_secs(300);
@@ -69,6 +70,45 @@ pub(super) struct Live {
     pub(super) webview: ICoreWebView2,
 }
 
+/// Navigation provenance for the anti-redirect guards. Shared between the host API (which
+/// marks browser-initiated navigations) and the WebView2 event handlers.
+#[derive(Default)]
+pub(super) struct TabNav {
+    /// The next navigation was started by the browser itself (omnibox, reload, back/forward).
+    pub(super) host_nav: Cell<bool>,
+    /// The navigation chain in flight is browser-initiated (covers its redirect hops).
+    pub(super) chain_host: Cell<bool>,
+    /// The chain's first hop came from a user gesture (a click).
+    pub(super) chain_user: Cell<bool>,
+    /// The page URL before the in-flight navigation chain started.
+    pub(super) origin: RefCell<String>,
+    /// The last popup the guard blocked, for the same-tab fallback-redirect check.
+    pub(super) last_popup_block: RefCell<Option<(Instant, String)>>,
+    /// The last popup that was allowed to open (tab-under detection).
+    pub(super) last_popup_ok: RefCell<Option<(Instant, String)>>,
+    /// This tab is a window the page opened with `window.open` (hosted so `window.opener` works).
+    pub(super) popup_child: Cell<bool>,
+    /// A real web page has loaded here (an empty popup that never gets one is closed).
+    pub(super) committed_web: Cell<bool>,
+    /// When the navigation chain in flight started.
+    pub(super) chain_started: Cell<Option<Instant>>,
+    /// Last trusted pointer/key event reported by the page guard script.
+    pub(super) last_gesture: Cell<Option<Instant>>,
+    /// Last trusted click on a link: when, and the link's `http(s)` target.
+    pub(super) last_click: RefCell<Option<(Instant, String)>>,
+    /// Documents/frames of the current page whose `$csp=sandbox` rules apply, by host.
+    pub(super) sandbox: RefCell<HashMap<String, SandboxPolicy>>,
+    /// Scriptlet/cosmetic scripts registered for embedded frames: `(frame host, script id)`.
+    pub(super) frame_scripts: RefCell<Vec<(String, String)>>,
+    pub(super) frame_gen: Cell<u64>,
+    /// The page guard script (see `assets/filters/guard.js`) and whether it should be present.
+    pub(super) guard_script: RefCell<Option<String>>,
+    pub(super) guard_on: Cell<bool>,
+    /// The tab's web view, for scripts registered from frame events. Cleared on close so the
+    /// handlers don't keep it alive.
+    pub(super) webview: RefCell<Option<ICoreWebView2>>,
+}
+
 pub(super) struct Slot {
     pub(super) live: Option<Live>,
     pub(super) pending_url: Option<String>,
@@ -81,6 +121,7 @@ pub(super) struct Slot {
     pub(super) suspended: bool,
     /// Current top-level URL, read by the adblock filter for first-party checks.
     pub(super) source: Rc<RefCell<String>>,
+    pub(super) nav: Rc<TabNav>,
 }
 
 pub(super) enum EnvState {
@@ -102,7 +143,12 @@ pub(super) struct Shared {
     pub(super) spare: Spare,
     pub(super) slots: HashMap<u64, Slot>,
     pub(super) queued: Vec<u64>,
+    /// Counter for tab ids of windows opened by pages (offset by [`POPUP_ID_BASE`]).
+    pub(super) next_popup: u64,
 }
+
+/// Popup tabs get ids from here up, so they never collide with the app's own tab ids.
+pub(super) const POPUP_ID_BASE: u64 = 1 << 40;
 
 pub(super) fn navigate_live(live: &Live, url: &str) {
     let h = HSTRING::from(url);

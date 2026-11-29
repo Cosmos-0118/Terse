@@ -1,34 +1,40 @@
 //! Thin Direct2D / DirectWrite canvas. All coordinates are device-independent pixels (DIPs);
 //! the render target's DPI is set to the window's so 1 unit == 1 CSS-style pixel.
 //!
-//! Uses the *software* render target: the shell only draws a few flat shapes and text, so
-//! there is no need to load a GPU driver stack into the browser process.
+//! Uses hardware-accelerated Direct2D by default (with automatic software fallback) and
+//! non-blocking retained presentation (`IMMEDIATELY | RETAINED_CONTENTS`): DWM handles
+//! composited vsync without stalling the UI thread's WebView2 COM callbacks.
 
 use std::collections::HashMap;
 use std::collections::hash_map::DefaultHasher;
+use std::f32::consts::{PI, TAU};
 use std::hash::{Hash, Hasher};
 use windows::Win32::Foundation::{HWND, RECT};
 use windows::Win32::Graphics::Direct2D::Common::{
-    D2D_RECT_F, D2D_SIZE_U, D2D1_ALPHA_MODE_PREMULTIPLIED, D2D1_COLOR_F,
+    D2D_RECT_F, D2D_SIZE_F, D2D_SIZE_U, D2D1_ALPHA_MODE_PREMULTIPLIED, D2D1_COLOR_F,
     D2D1_FIGURE_BEGIN_FILLED, D2D1_FIGURE_BEGIN_HOLLOW, D2D1_FIGURE_END_CLOSED,
-    D2D1_FIGURE_END_OPEN, D2D1_PIXEL_FORMAT,
+    D2D1_FIGURE_END_OPEN, D2D1_GRADIENT_STOP, D2D1_PIXEL_FORMAT,
 };
 use windows::Win32::Graphics::Direct2D::{
-    D2D1_ANTIALIAS_MODE_PER_PRIMITIVE, D2D1_BITMAP_INTERPOLATION_MODE_LINEAR,
-    D2D1_BITMAP_PROPERTIES, D2D1_CAP_STYLE_ROUND, D2D1_DASH_STYLE_SOLID, D2D1_DRAW_TEXT_OPTIONS_CLIP,
-    D2D1_ELLIPSE, D2D1_FACTORY_TYPE_SINGLE_THREADED, D2D1_HWND_RENDER_TARGET_PROPERTIES,
-    D2D1_LINE_JOIN_ROUND, D2D1_PRESENT_OPTIONS_NONE, D2D1_RENDER_TARGET_PROPERTIES,
-    D2D1_RENDER_TARGET_TYPE_SOFTWARE, D2D1_ROUNDED_RECT, D2D1_STROKE_STYLE_PROPERTIES,
-    D2D1CreateFactory, ID2D1Bitmap, ID2D1Factory, ID2D1HwndRenderTarget, ID2D1PathGeometry,
-    ID2D1SolidColorBrush, ID2D1StrokeStyle,
+    D2D1_ANTIALIAS_MODE_PER_PRIMITIVE, D2D1_ARC_SEGMENT, D2D1_ARC_SIZE_LARGE,
+    D2D1_ARC_SIZE_SMALL, D2D1_BITMAP_INTERPOLATION_MODE_LINEAR, D2D1_BITMAP_PROPERTIES,
+    D2D1_CAP_STYLE_ROUND, D2D1_DASH_STYLE_SOLID, D2D1_DRAW_TEXT_OPTIONS_CLIP, D2D1_ELLIPSE,
+    D2D1_EXTEND_MODE_CLAMP, D2D1_FACTORY_TYPE_SINGLE_THREADED, D2D1_GAMMA_2_2,
+    D2D1_HWND_RENDER_TARGET_PROPERTIES, D2D1_LINE_JOIN_ROUND,
+    D2D1_LINEAR_GRADIENT_BRUSH_PROPERTIES, D2D1_PRESENT_OPTIONS_IMMEDIATELY,
+    D2D1_PRESENT_OPTIONS_RETAIN_CONTENTS, D2D1_RENDER_TARGET_PROPERTIES,
+    D2D1_RENDER_TARGET_TYPE_DEFAULT, D2D1_RENDER_TARGET_TYPE_SOFTWARE, D2D1_ROUNDED_RECT,
+    D2D1_STROKE_STYLE_PROPERTIES, D2D1_SWEEP_DIRECTION_CLOCKWISE, D2D1CreateFactory, ID2D1Bitmap,
+    ID2D1Factory, ID2D1HwndRenderTarget, ID2D1PathGeometry, ID2D1SolidColorBrush,
+    ID2D1StrokeStyle,
 };
 use windows::Win32::Graphics::DirectWrite::{
     DWRITE_FACTORY_TYPE_SHARED, DWRITE_FONT_STRETCH_NORMAL, DWRITE_FONT_STYLE_NORMAL,
-    DWRITE_FONT_WEIGHT_NORMAL, DWRITE_FONT_WEIGHT_SEMI_BOLD, DWRITE_MEASURING_MODE_NATURAL,
-    DWRITE_PARAGRAPH_ALIGNMENT_CENTER, DWRITE_TEXT_ALIGNMENT_CENTER, DWRITE_TEXT_ALIGNMENT_LEADING,
-    DWRITE_TEXT_ALIGNMENT_TRAILING, DWRITE_TEXT_METRICS, DWRITE_TRIMMING,
-    DWRITE_TRIMMING_GRANULARITY_CHARACTER, DWRITE_WORD_WRAPPING_NO_WRAP, DWriteCreateFactory,
-    IDWriteFactory, IDWriteTextFormat,
+    DWRITE_FONT_WEIGHT_NORMAL, DWRITE_FONT_WEIGHT_SEMI_BOLD, DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
+    DWRITE_TEXT_ALIGNMENT_CENTER, DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_TEXT_ALIGNMENT_TRAILING,
+    DWRITE_TEXT_METRICS, DWRITE_TRIMMING, DWRITE_TRIMMING_GRANULARITY_CHARACTER,
+    DWRITE_WORD_WRAPPING_NO_WRAP, DWriteCreateFactory, IDWriteFactory, IDWriteTextFormat,
+    IDWriteTextLayout,
 };
 use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_B8G8R8A8_UNORM;
 use windows::Win32::UI::WindowsAndMessaging::GetClientRect;
@@ -37,7 +43,7 @@ use windows_numerics::Vector2;
 
 const MAX_CACHED_PATHS: usize = 256;
 const MAX_MEASURED: usize = 512;
-
+const MAX_LAYOUTS: usize = 256;
 mod types;
 pub use types::*;
 
@@ -81,6 +87,8 @@ pub struct Gfx {
     paths: HashMap<u64, ID2D1PathGeometry>,
     /// Text widths keyed by (text, size, bold).
     measured: HashMap<(String, u32, bool), f32>,
+    /// Pre-shaped DirectWrite text layouts keyed by (text, size, flags, w_half_dip, h_half_dip).
+    layouts: HashMap<(String, u32, u8, i32, i32), IDWriteTextLayout>,
     /// The render target was (re)created or resized, so its pixels are undefined and the
     /// next frame must repaint everything.
     fresh: bool,
@@ -118,6 +126,7 @@ impl Gfx {
                 bitmaps: HashMap::new(),
                 paths: HashMap::new(),
                 measured: HashMap::new(),
+                layouts: HashMap::new(),
                 fresh: true,
                 scale: dpi as f32 / 96.0,
                 size: (0.0, 0.0),
@@ -146,6 +155,7 @@ impl Gfx {
         self.brush = None;
         self.bitmaps.clear();
         self.measured.clear();
+        self.layouts.clear();
         self.fresh = true;
         self.refresh_size();
     }
@@ -179,8 +189,8 @@ impl Gfx {
         }
         let (w, h) = self.pixel_size();
         unsafe {
-            let props = D2D1_RENDER_TARGET_PROPERTIES {
-                r#type: D2D1_RENDER_TARGET_TYPE_SOFTWARE,
+            let make_props = |rt_type| D2D1_RENDER_TARGET_PROPERTIES {
+                r#type: rt_type,
                 pixelFormat: D2D1_PIXEL_FORMAT {
                     format: DXGI_FORMAT_B8G8R8A8_UNORM,
                     alphaMode: D2D1_ALPHA_MODE_PREMULTIPLIED,
@@ -193,9 +203,22 @@ impl Gfx {
                     width: w,
                     height: h,
                 },
-                presentOptions: D2D1_PRESENT_OPTIONS_NONE,
+                // Non-blocking present (DWM composites vsync-aligned with no tearing) so `EndDraw`
+                // never stalls the UI thread's WebView2 COM callbacks, and retained contents so
+                // chrome-only repaints preserve the rest of the frame.
+                presentOptions: D2D1_PRESENT_OPTIONS_IMMEDIATELY
+                    | D2D1_PRESENT_OPTIONS_RETAIN_CONTENTS,
             };
-            let Ok(rt) = self.d2d.CreateHwndRenderTarget(&props, &hwnd_props) else {
+            let rt = self
+                .d2d
+                .CreateHwndRenderTarget(&make_props(D2D1_RENDER_TARGET_TYPE_DEFAULT), &hwnd_props)
+                .or_else(|_| {
+                    self.d2d.CreateHwndRenderTarget(
+                        &make_props(D2D1_RENDER_TARGET_TYPE_SOFTWARE),
+                        &hwnd_props,
+                    )
+                });
+            let Ok(rt) = rt else {
                 return false;
             };
             let dpi = self.scale * 96.0;
@@ -276,6 +299,36 @@ impl Gfx {
         }
     }
 
+    /// Fill `r` with a horizontal linear gradient from `r.l` to `r.r`.
+    pub fn fill_rect_gradient_h(&mut self, r: Rect, stops: &[(f32, Color)]) {
+        if r.w() <= 0.0 || r.h() <= 0.0 || stops.is_empty() {
+            return;
+        }
+        let d2d_stops: Vec<D2D1_GRADIENT_STOP> = stops
+            .iter()
+            .map(|&(position, c)| D2D1_GRADIENT_STOP {
+                position,
+                color: d2d_color(c),
+            })
+            .collect();
+        unsafe {
+            let Ok(coll) = self.rt().CreateGradientStopCollection(
+                &d2d_stops,
+                D2D1_GAMMA_2_2,
+                D2D1_EXTEND_MODE_CLAMP,
+            ) else {
+                return;
+            };
+            let props = D2D1_LINEAR_GRADIENT_BRUSH_PROPERTIES {
+                startPoint: d2d_pt(pt(r.l, r.t)),
+                endPoint: d2d_pt(pt(r.r, r.t)),
+            };
+            let Ok(brush) = self.rt().CreateLinearGradientBrush(&props, None, &coll) else {
+                return;
+            };
+            self.rt().FillRectangle(&d2d_rect(r), &brush);
+        }
+    }
     /// Rect whose top corners are rounded (tab shape); the bottom stays square.
     pub fn fill_rect_top_rounded(&mut self, r: Rect, radius: f32, c: Color) {
         self.fill_rect(r, radius, c);
@@ -329,6 +382,42 @@ impl Gfx {
         }
     }
 
+    /// Smooth native circular arc (used by animated spinners without polluting the static path cache).
+    pub fn arc(&mut self, c: Pt, r: f32, start: f32, sweep: f32, col: Color, width: f32) {
+        let sweep = sweep.clamp(0.01, TAU - 0.01);
+        let end = start + sweep;
+        let p0 = pt(c.x + start.cos() * r, c.y + start.sin() * r);
+        let p1 = pt(c.x + end.cos() * r, c.y + end.sin() * r);
+        let seg = D2D1_ARC_SEGMENT {
+            point: d2d_pt(p1),
+            size: D2D_SIZE_F {
+                width: r,
+                height: r,
+            },
+            rotationAngle: 0.0,
+            sweepDirection: D2D1_SWEEP_DIRECTION_CLOCKWISE,
+            arcSize: if sweep > PI {
+                D2D1_ARC_SIZE_LARGE
+            } else {
+                D2D1_ARC_SIZE_SMALL
+            },
+        };
+        unsafe {
+            let Ok(geo) = self.d2d.CreatePathGeometry() else {
+                return;
+            };
+            let Ok(sink) = geo.Open() else {
+                return;
+            };
+            sink.BeginFigure(d2d_pt(p0), D2D1_FIGURE_BEGIN_HOLLOW);
+            sink.AddArc(&seg);
+            sink.EndFigure(D2D1_FIGURE_END_OPEN);
+            if sink.Close().is_ok() {
+                self.rt()
+                    .DrawGeometry(&geo, self.brush(col), width, &self.stroke);
+            }
+        }
+    }
     fn path(&mut self, pts: &[Pt], filled: bool, closed: bool) -> Option<ID2D1PathGeometry> {
         if pts.len() < 2 {
             return None;
@@ -465,23 +554,46 @@ impl Gfx {
 
     /// Draw `s` vertically centred in `r`. `ellipsis` trims overflow with "…".
     pub fn text_ex(&mut self, r: Rect, s: &str, size: f32, col: Color, align: Align, bold: bool, ellipsis: bool) {
-        if s.is_empty() || r.w() <= 0.0 {
+        if s.is_empty() || r.w() <= 0.0 || r.h() <= 0.0 {
             return;
         }
-        let Some(fmt) = self.format(size, bold, align, ellipsis) else {
-            return;
+        let flags = bold as u8
+            | (ellipsis as u8) << 1
+            | match align {
+                Align::Left => 0,
+                Align::Center => 1,
+                Align::Right => 2,
+            } << 2;
+        let w_key = (r.w() * 2.0).round() as i32;
+        let h_key = (r.h() * 2.0).round() as i32;
+        let key = (s.to_owned(), size.to_bits(), flags, w_key, h_key);
+        let layout = if let Some(cached) = self.layouts.get(&key) {
+            cached.clone()
+        } else {
+            let Some(fmt) = self.format(size, bold, align, ellipsis) else {
+                return;
+            };
+            let wide: Vec<u16> = s.encode_utf16().collect();
+            let Ok(layout) = (unsafe {
+                self.dw
+                    .CreateTextLayout(&wide, &fmt, r.w().max(1.0), r.h().max(1.0))
+            }) else {
+                return;
+            };
+            if self.layouts.len() >= MAX_LAYOUTS {
+                self.layouts.clear();
+            }
+            self.layouts.insert(key, layout.clone());
+            layout
         };
-        let wide: Vec<u16> = s.encode_utf16().collect();
         // Segoe UI's line box sits a little low; nudge so text looks optically centred.
-        let r = r.translate(0.0, -size * 0.06);
+        let origin = pt(r.l, r.t - size * 0.06);
         unsafe {
-            self.rt().DrawText(
-                &wide,
-                &fmt,
-                &d2d_rect(r),
+            self.rt().DrawTextLayout(
+                d2d_pt(origin),
+                &layout,
                 self.brush(col),
                 D2D1_DRAW_TEXT_OPTIONS_CLIP,
-                DWRITE_MEASURING_MODE_NATURAL,
             );
         }
     }

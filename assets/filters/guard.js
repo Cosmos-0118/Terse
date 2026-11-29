@@ -1,0 +1,56 @@
+// Terse page guard: registered once per tab (and removed when shields are off).
+//  - reports trusted pointer/key gestures (and the clicked link) so the host can tell a real
+//    click from a script-opened pop-under;
+//  - stops history.pushState flooding (back-button traps) when the page has no user activation;
+//  - rate-limits alert/confirm/prompt loops that lock a tab.
+(function () {
+    'use strict';
+    var wv = window.chrome && window.chrome.webview;
+    function active() {
+        return !!(navigator.userActivation && navigator.userActivation.isActive);
+    }
+
+    if (window.top === window && wv) {
+        var report = function (href) {
+            try { wv.postMessage(JSON.stringify({ t: 'click', h: href })); } catch (e) { /* ignore */ }
+        };
+        addEventListener('pointerdown', function (e) {
+            if (!e.isTrusted) { return; }
+            var el = e.target, a = null;
+            try { a = el && el.closest ? el.closest('a[href]') : null; } catch (err) { a = null; }
+            report(a && /^https?:/i.test(a.href) ? a.href : '');
+        }, true);
+        addEventListener('keydown', function (e) {
+            if (e.isTrusted) { report(''); }
+        }, true);
+    }
+
+    // Normal single-page apps push a handful of states on load; a trap pushes continuously.
+    try {
+        var pushes = [];
+        var push = history.pushState;
+        history.pushState = function () {
+            if (!active()) {
+                var now = Date.now();
+                pushes = pushes.filter(function (t) { return now - t < 3000; });
+                if (pushes.length >= 5) { return; }
+                pushes.push(now);
+            }
+            return push.apply(this, arguments);
+        };
+    } catch (e) { /* history unavailable */ }
+
+    ['alert', 'confirm', 'prompt'].forEach(function (name) {
+        var orig = window[name];
+        if (typeof orig !== 'function') { return; }
+        var count = 0, since = 0;
+        window[name] = function () {
+            var now = Date.now();
+            if (now - since > 10000) { since = now; count = 0; }
+            if (!active() && ++count > 2) {
+                return name === 'confirm' ? false : name === 'prompt' ? null : undefined;
+            }
+            return orig.apply(this, arguments);
+        };
+    });
+})();

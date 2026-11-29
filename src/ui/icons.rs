@@ -203,9 +203,11 @@ pub fn keyboard(g: &mut Gfx, c: Pt, s: f32, col: Color) {
 /// Indeterminate spinner for loading tabs.
 pub fn spinner(g: &mut Gfx, c: Pt, s: f32, col: Color, time: f64) {
     let r = s * 0.42;
-    let start = (time * 5.0) as f32 % TAU;
-    let sweep = PI * 1.1 + (time * 2.4).sin() as f32 * 0.6;
-    g.polyline(&arc(c, r, start, start + sweep, 24), col, 2.0);
+    let phase = (time * 1.15) as f32;
+    let breathe = (phase * TAU).sin() * 0.5 + 0.5;
+    let start = (time * 4.8) as f32 % TAU;
+    let sweep = PI * (0.45 + breathe * 1.05);
+    g.arc(c, r, start, sweep, col, 1.9);
 }
 
 /// Letter avatar used when a site has no favicon.

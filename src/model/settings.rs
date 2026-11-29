@@ -98,6 +98,8 @@ pub struct AppSettings {
     pub show_recent_sites: bool,
     /// Sites pinned to the New Tab page by the user.
     pub shortcuts: Vec<SiteShortcut>,
+    /// Sites where the user turned shields off (a host also covers its subdomains).
+    pub shield_off_sites: Vec<String>,
 }
 
 impl Default for AppSettings {
@@ -108,6 +110,7 @@ impl Default for AppSettings {
             restore_session: true,
             show_recent_sites: false,
             shortcuts: Vec::new(),
+            shield_off_sites: Vec::new(),
         }
     }
 }

@@ -34,7 +34,10 @@ const COSMETIC_JS: &str = include_str!("../../assets/filters/cosmetic.js");
 
 /// Community lists fetched by [`AdblockShield::download_community_lists`]. The uBlock lists
 /// are the `.min` builds (preprocessor directives already resolved).
-const LISTS: [(&str, &str); 8] = [
+const LISTS: [(&str, &str); 10] = [
+    // Pop-ups, overlays and redirect traps (heavy on `$popup` rules).
+    ("ubo-annoyances.txt", "https://ublockorigin.github.io/uAssets/filters/annoyances.min.txt"),
+    ("adguard-popups.txt", "https://filters.adtidy.org/extension/ublock/filters/19.txt"),
     ("easylist.txt", "https://easylist.to/easylist/easylist.txt"),
     ("easyprivacy.txt", "https://easylist.to/easylist/easyprivacy.txt"),
     ("ubo-filters.txt", "https://ublockorigin.github.io/uAssets/filters/filters.min.txt"),
@@ -66,9 +69,58 @@ pub struct CosmeticPage {
     pub exceptions: HashSet<String>,
 }
 
+/// Result of checking a page-initiated cross-site navigation or redirect hop.
+#[derive(Debug, PartialEq, Eq, Clone, Copy)]
+pub enum RedirectHit {
+    None,
+    /// A domain-level block rule (`||ad.example^`) matches the target. Safe to cancel only
+    /// when the navigation was not a deliberate click.
+    Loose,
+    /// A `$popup` rule (ad/scam redirect list) matches the target.
+    Strict,
+}
+
+/// What a `$csp=sandbox ...` rule denies a document. WebView2 can't rewrite response headers,
+/// so the guards enforce these two bits themselves (no popups, no cross-site top navigation).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct SandboxPolicy {
+    pub no_popups: bool,
+    pub no_top_nav: bool,
+}
+
+/// The `sandbox` directive of a (comma-joined) CSP header value, if any.
+fn parse_sandbox(csp: &str) -> Option<SandboxPolicy> {
+    let mut found: Option<SandboxPolicy> = None;
+    for directive in csp.split([',', ';']) {
+        let mut parts = directive.split_whitespace();
+        if !parts.next().is_some_and(|d| d.eq_ignore_ascii_case("sandbox")) {
+            continue;
+        }
+        let tokens: Vec<String> = parts.map(str::to_ascii_lowercase).collect();
+        let has = |t: &str| tokens.iter().any(|x| x == t);
+        let policy = SandboxPolicy {
+            no_popups: !has("allow-popups"),
+            no_top_nav: !has("allow-top-navigation") && !has("allow-top-navigation-by-user-activation"),
+        };
+        found = Some(match found {
+            Some(prev) => SandboxPolicy {
+                no_popups: prev.no_popups || policy.no_popups,
+                no_top_nav: prev.no_top_nav || policy.no_top_nav,
+            },
+            None => policy,
+        });
+    }
+    found
+}
+
 pub struct AdblockShield {
+    /// Sites where the user turned shields off (host or any parent domain).
+    disabled_sites: RefCell<HashSet<String>>,
     /// Only touched on the UI thread (WebView2 callbacks run there).
     engine: RefCell<Engine>,
+    /// `$popup` rules (rewritten to document rules; `adblock` itself rejects `popup`). Kept
+    /// apart so unrelated `@@` exceptions in the main engine can never allow a popup.
+    popup: RefCell<Engine>,
     /// Result of the background list compile, applied from the `WM_APP_WAKE` handler
     /// (never inside a network request callback).
     pending: RefCell<Option<mpsc::Receiver<Loaded>>>,
@@ -81,6 +133,7 @@ pub struct AdblockShield {
 /// A finished background compile.
 struct Loaded {
     bytes: Vec<u8>,
+    popup_bytes: Vec<u8>,
     count: u64,
     resources: Vec<Resource>,
 }
@@ -98,11 +151,142 @@ fn load_resources() -> Vec<Resource> {
     serde_json::from_str(RESOURCES_JSON).unwrap_or_default()
 }
 
+/// Resource-type options: a `$popup` rule that also carries one of these has a second,
+/// independent meaning for that type, which stays in the main engine.
+const TYPE_OPTIONS: [&str; 17] = [
+    "script", "image", "stylesheet", "css", "xhr", "xmlhttprequest", "subdocument", "frame",
+    "media", "font", "ping", "websocket", "other", "object", "document", "doc", "all",
+];
+
+/// Options that keep their meaning when a `$popup` rule is turned into a `$document` rule.
+/// Anything else (`denyallow`, `csp`, `redirect`, ...) would change what the rule matches, so
+/// such rules are skipped rather than approximated.
+fn popup_safe_option(opt: &str) -> bool {
+    matches!(
+        opt,
+        "third-party"
+            | "3p"
+            | "~third-party"
+            | "~3p"
+            | "first-party"
+            | "1p"
+            | "~first-party"
+            | "~1p"
+            | "important"
+            | "match-case"
+            | "badfilter"
+    ) || opt.starts_with("domain=")
+        || opt.starts_with("from=")
+}
+
+/// Splits one network rule that mentions `popup`. `None` when the line is unaffected;
+/// otherwise `(rule for the main engine, rule for the popup engine)`.
+///
+/// - `$~popup` is dropped from the main rule (adblock rejects it, losing the whole rule).
+/// - `$popup` becomes `$document` in the popup engine; the main engine only keeps the rule
+///   when it also has a resource-type option.
+fn split_popup_rule(line: &str) -> Option<(Option<String>, Option<String>)> {
+    let t = line.trim();
+    if t.is_empty()
+        || t.starts_with('!')
+        || t.starts_with('[')
+        || ["##", "#@#", "#?#", "#$#", "#%#", "#@$#"].iter().any(|m| t.contains(m))
+    {
+        return None;
+    }
+    let (pattern, opts) = t.rsplit_once('$')?;
+    let tokens: Vec<&str> = opts.split(',').map(str::trim).collect();
+    let has_popup = tokens.contains(&"popup");
+    let has_not_popup = tokens.contains(&"~popup");
+    if !has_popup && !has_not_popup {
+        return None;
+    }
+    let others: Vec<&str> = tokens
+        .iter()
+        .copied()
+        .filter(|o| *o != "popup" && *o != "~popup")
+        .collect();
+    let join = |opts: &[&str]| {
+        if opts.is_empty() {
+            pattern.to_string()
+        } else {
+            format!("{pattern}${}", opts.join(","))
+        }
+    };
+
+    let main = if has_not_popup && !has_popup {
+        Some(join(&others))
+    } else if others.iter().any(|o| TYPE_OPTIONS.contains(o)) {
+        Some(join(&others))
+    } else {
+        None
+    };
+    let popup = if has_popup && others.iter().all(|o| TYPE_OPTIONS.contains(o) || popup_safe_option(o)) {
+        let mut opts = vec!["document"];
+        opts.extend(others.iter().copied().filter(|o| !TYPE_OPTIONS.contains(o)));
+        Some(format!("{pattern}${}", opts.join(",")))
+    } else {
+        None
+    };
+    Some((main, popup))
+}
+
+/// Rewrites a list for the two engines: `(main list, popup rules)`.
+fn split_popup_list(text: &str) -> (std::borrow::Cow<'_, str>, String) {
+    if !text.contains("popup") {
+        return (std::borrow::Cow::Borrowed(text), String::new());
+    }
+    let mut main = String::with_capacity(text.len());
+    let mut popup = String::new();
+    for line in text.lines() {
+        match split_popup_rule(line) {
+            None => {
+                main.push_str(line);
+                main.push('\n');
+            }
+            Some((m, p)) => {
+                if let Some(m) = m {
+                    main.push_str(&m);
+                    main.push('\n');
+                }
+                if let Some(p) = p {
+                    popup.push_str(&p);
+                    popup.push('\n');
+                }
+            }
+        }
+    }
+    (std::borrow::Cow::Owned(main), popup)
+}
+
+fn popup_parse_options() -> ParseOptions {
+    ParseOptions {
+        rule_types: RuleTypes::NetworkOnly,
+        ..ParseOptions::default()
+    }
+}
+
+/// Compiles lists into the main engine and the `$popup` engine.
+fn compile<'a>(lists: impl IntoIterator<Item = &'a str>) -> (Engine, Engine) {
+    let mut main = FilterSet::new(false);
+    let mut popup = FilterSet::new(false);
+    for text in lists {
+        let (rest, popup_rules) = split_popup_list(text);
+        main.add_filter_list(rest.into_owned(), parse_options());
+        if !popup_rules.is_empty() {
+            popup.add_filter_list(popup_rules, popup_parse_options());
+        }
+    }
+    (
+        Engine::new_with_filter_set(main),
+        Engine::new_with_filter_set(popup),
+    )
+}
+
 /// Compile the built-in rules, plus every cached `.txt` list when `with_lists` is set.
-fn build_engine(with_lists: bool) -> (Engine, u64) {
-    let mut filter_set = FilterSet::new(false);
+fn build_engine(with_lists: bool) -> (Engine, Engine, u64) {
     let mut count = count_valid_lines(BUILTIN_RULES);
-    filter_set.add_filter_list(BUILTIN_RULES.to_string(), parse_options());
+    let mut texts: Vec<String> = Vec::new();
 
     if with_lists && let Ok(entries) = std::fs::read_dir(AdblockShield::cache_dir()) {
         for entry in entries.flatten() {
@@ -111,17 +295,23 @@ fn build_engine(with_lists: bool) -> (Engine, u64) {
                 && let Ok(text) = std::fs::read_to_string(&path)
             {
                 count += count_valid_lines(&text);
-                filter_set.add_filter_list(text, parse_options());
+                texts.push(text);
             }
         }
     }
-    (Engine::new_with_filter_set(filter_set), count)
+    let (main, popup) = compile(
+        std::iter::once(BUILTIN_RULES).chain(texts.iter().map(String::as_str)),
+    );
+    (main, popup, count)
 }
 
-/// Bumped whenever the compiled rule set changes shape (v2: cosmetic rules are kept), so an
-/// older snapshot is never reused.
-const SNAPSHOT_FILE: &str = "engine-v2.dat";
-const LEGACY_SNAPSHOT_FILE: &str = "engine.dat";
+/// Bumped whenever the compiled rule set changes shape (v2: cosmetic rules are kept; v3: a
+/// second `$popup` engine), so an older snapshot is never reused.
+const SNAPSHOT_FILE: &str = "engine-v3.dat";
+const LEGACY_SNAPSHOT_FILES: [&str; 2] = ["engine.dat", "engine-v2.dat"];
+
+/// Lists older than this are re-downloaded in the background at startup.
+const LIST_MAX_AGE: std::time::Duration = std::time::Duration::from_secs(3 * 24 * 3600);
 
 fn newest_list_mtime() -> Option<std::time::SystemTime> {
     std::fs::read_dir(AdblockShield::cache_dir())
@@ -132,37 +322,58 @@ fn newest_list_mtime() -> Option<std::time::SystemTime> {
         .max()
 }
 
-/// Snapshot layout: 8-byte little-endian rule count, then `Engine::serialize()` bytes.
-/// Only used when it is at least as new as every cached list.
-fn read_snapshot() -> Option<(Vec<u8>, u64)> {
+/// Both engines, serialized.
+struct Snapshot {
+    main: Vec<u8>,
+    popup: Vec<u8>,
+    count: u64,
+}
+
+/// Snapshot layout: little-endian rule count (8), main engine length (8), then the main and
+/// popup `Engine::serialize()` bytes. Only used when it is at least as new as every cached list.
+fn read_snapshot() -> Option<Snapshot> {
     let path = AdblockShield::cache_dir().join(SNAPSHOT_FILE);
     let snap_time = std::fs::metadata(&path).ok()?.modified().ok()?;
     if newest_list_mtime()? > snap_time {
         return None;
     }
-    let mut bytes = std::fs::read(&path).ok()?;
-    if bytes.len() < 8 {
+    let bytes = std::fs::read(&path).ok()?;
+    if bytes.len() < 16 {
         return None;
     }
     let count = u64::from_le_bytes(bytes[..8].try_into().ok()?);
-    bytes.drain(..8);
+    let main_len = usize::try_from(u64::from_le_bytes(bytes[8..16].try_into().ok()?)).ok()?;
+    let body = &bytes[16..];
+    if main_len > body.len() {
+        return None;
+    }
+    let (main, popup) = body.split_at(main_len);
     // Reject snapshots from an incompatible adblock version instead of loading nothing.
-    Engine::default().deserialize(&bytes).ok()?;
-    Some((bytes, count))
+    Engine::default().deserialize(main).ok()?;
+    Engine::default().deserialize(popup).ok()?;
+    Some(Snapshot {
+        main: main.to_vec(),
+        popup: popup.to_vec(),
+        count,
+    })
 }
 
-fn write_snapshot(bytes: &[u8], count: u64) {
+fn write_snapshot(snap: &Snapshot) {
     let dir = AdblockShield::cache_dir();
     let tmp = dir.join("engine.dat.tmp");
-    let mut out = Vec::with_capacity(bytes.len() + 8);
-    out.extend_from_slice(&count.to_le_bytes());
-    out.extend_from_slice(bytes);
+    let mut out = Vec::with_capacity(snap.main.len() + snap.popup.len() + 16);
+    out.extend_from_slice(&snap.count.to_le_bytes());
+    out.extend_from_slice(&(snap.main.len() as u64).to_le_bytes());
+    out.extend_from_slice(&snap.main);
+    out.extend_from_slice(&snap.popup);
     if std::fs::write(&tmp, out).is_ok()
         && std::fs::rename(&tmp, dir.join(SNAPSHOT_FILE)).is_err()
     {
         let _ = std::fs::remove_file(&tmp);
     }
-    let _ = std::fs::remove_file(dir.join(LEGACY_SNAPSHOT_FILE));
+    for legacy in LEGACY_SNAPSHOT_FILES {
+        let _ = std::fs::remove_file(dir.join(legacy));
+    }
 }
 
 fn has_cached_lists() -> bool {
@@ -182,6 +393,12 @@ fn parse_data_uri(uri: &str) -> Option<(String, Vec<u8>)> {
     Some((mime.to_string(), BASE64.decode(payload).ok()?))
 }
 
+/// `scheme://host/` of a web URL, for domain-level rule matching.
+fn site_root(url: &str) -> Option<String> {
+    let parsed = url::Url::parse(url).ok()?;
+    Some(format!("{}://{}/", parsed.scheme(), parsed.host_str()?))
+}
+
 /// Only plain web pages get cosmetic filtering.
 fn web_host(url: &str) -> Option<String> {
     let parsed = url::Url::parse(url).ok()?;
@@ -195,9 +412,11 @@ impl AdblockShield {
     /// Starts with the small built-in ruleset; cached full lists compile on a background
     /// thread and are swapped in when ready, so startup never waits on them.
     pub fn new(enabled: bool, waker: Waker) -> Self {
-        let (engine, count) = build_engine(false);
+        let (engine, popup, count) = build_engine(false);
         let shield = Self {
+            disabled_sites: RefCell::new(HashSet::new()),
             engine: RefCell::new(engine),
+            popup: RefCell::new(popup),
             pending: RefCell::new(None),
             waker,
             enabled: AtomicBool::new(enabled),
@@ -208,6 +427,14 @@ impl AdblockShield {
             shield.spawn_load();
         }
         shield
+    }
+
+    /// No community lists cached yet, or the newest one is older than [`LIST_MAX_AGE`].
+    pub fn lists_stale() -> bool {
+        !has_cached_lists()
+            || newest_list_mtime()
+                .and_then(|t| t.elapsed().ok())
+                .is_none_or(|age| age > LIST_MAX_AGE)
     }
 
     pub fn cache_dir() -> PathBuf {
@@ -224,12 +451,102 @@ impl AdblockShield {
         self.enabled.store(enabled, Ordering::Relaxed);
     }
 
+    /// Replace the set of sites with shields turned off.
+    pub fn set_disabled_sites(&self, sites: impl IntoIterator<Item = String>) {
+        *self.disabled_sites.borrow_mut() = sites.into_iter().map(|s| s.to_ascii_lowercase()).collect();
+    }
+
+    /// Shields are off for this page's site (the host or one of its parent domains).
+    pub fn site_disabled(&self, url: &str) -> bool {
+        let sites = self.disabled_sites.borrow();
+        if sites.is_empty() {
+            return false;
+        }
+        let Some(mut host) = web_host(url) else {
+            return false;
+        };
+        loop {
+            if sites.contains(&host) {
+                return true;
+            }
+            match host.split_once('.') {
+                Some((_, rest)) if rest.contains('.') => host = rest.to_string(),
+                _ => return false,
+            }
+        }
+    }
+
+    /// Blocking is on globally and not turned off for the page at `url`.
+    fn active_for(&self, url: &str) -> bool {
+        self.is_enabled() && !self.site_disabled(url)
+    }
+
+    /// `a` and `b` belong to different sites (registrable domains).
+    pub fn cross_site(&self, a: &str, b: &str) -> bool {
+        web_host(a).is_some()
+            && web_host(b).is_some()
+            && Request::new(a, b, "document", "GET").is_ok_and(|r| r.is_third_party)
+    }
+
+    /// `$csp=sandbox` rules for a document or subframe at `url` shown on `source`.
+    pub fn sandbox_policy(&self, url: &str, source: &str, frame: bool) -> Option<SandboxPolicy> {
+        if !self.active_for(source) || web_host(url).is_none() {
+            return None;
+        }
+        let kind = if frame { "subdocument" } else { "document" };
+        let req = Request::new(url, source, kind, "GET").ok()?;
+        let csp = self.engine.borrow().get_csp_directives(&req)?;
+        parse_sandbox(&csp)
+    }
+
     pub fn total_blocked(&self) -> u64 {
         self.total_blocked.load(Ordering::Relaxed)
     }
 
     pub fn rule_count(&self) -> u64 {
         self.rule_count.load(Ordering::Relaxed)
+    }
+
+    /// Page-initiated top-level navigation (or one redirect hop of it) from `origin` to
+    /// `target`. Only cross-site targets are ever flagged. `Loose` matches domain-level block
+    /// rules only (never path patterns), so a generic `/ads/` rule can't hit a real page.
+    pub fn check_navigation(&self, target: &str, origin: &str) -> RedirectHit {
+        if !self.active_for(origin) || web_host(target).is_none() || web_host(origin).is_none() {
+            return RedirectHit::None;
+        }
+        let Ok(req) = Request::new(target, origin, "document", "GET") else {
+            return RedirectHit::None;
+        };
+        if !req.is_third_party {
+            return RedirectHit::None;
+        }
+        if self.popup.borrow().check_network_request(&req).should_block() {
+            return RedirectHit::Strict;
+        }
+        let Some(root) = site_root(target) else {
+            return RedirectHit::None;
+        };
+        match Request::new(&root, origin, "document", "GET") {
+            Ok(root_req) if self.engine.borrow().check_network_request(&root_req).should_block() => {
+                RedirectHit::Loose
+            }
+            _ => RedirectHit::None,
+        }
+    }
+
+    /// A script-opened window (`target`) matches a `$popup` rule. The opener is checked as
+    /// both the top-level page and the frame that called `window.open`: an ad iframe on
+    /// `site.com` opening its own domain looks first-party from the frame alone.
+    pub fn check_popup(&self, target: &str, openers: &[&str]) -> bool {
+        if web_host(target).is_none() || !openers.first().is_some_and(|o| self.active_for(o)) {
+            return false;
+        }
+        let popup = self.popup.borrow();
+        openers.iter().any(|opener| {
+            web_host(opener).is_some()
+                && Request::new(target, opener, "document", "GET")
+                    .is_ok_and(|req| popup.check_network_request(&req).should_block())
+        })
     }
 
     /// Evaluates a WebView2 network request before it reaches the network.
@@ -240,7 +557,7 @@ impl AdblockShield {
         resource_type: &str,
         method: &str,
     ) -> Verdict {
-        if !self.is_enabled() {
+        if !self.active_for(source_url) {
             return Verdict::Allow;
         }
         // WebView2 reports iframes as "document" too. The top-level navigation is the
@@ -270,7 +587,7 @@ impl AdblockShield {
 
     /// `$removeparam`: the same URL without tracking parameters, if any rule strips some.
     pub fn strip_tracking_params(&self, url: &str) -> Option<String> {
-        if !self.is_enabled() || web_host(url).is_none() {
+        if !self.active_for(url) || web_host(url).is_none() {
             return None;
         }
         let req = Request::new(url, url, "document", "GET").ok()?;
@@ -280,8 +597,10 @@ impl AdblockShield {
 
     /// Cosmetic rules and scriptlets for a top-level page, or `None` when there is nothing
     /// to do for it (non-web URL, blocking off, or no rules and generic hiding disabled).
-    pub fn cosmetic_page(&self, url: &str) -> Option<CosmeticPage> {
-        if !self.is_enabled() {
+    /// With `frame`, the script is for an embedded frame of that host (it runs only inside
+    /// frames, never generic hiding), otherwise for the top-level page (top frame only).
+    pub fn cosmetic_page(&self, url: &str, frame: bool) -> Option<CosmeticPage> {
+        if !self.active_for(url) {
             return None;
         }
         let host = web_host(url)?;
@@ -289,7 +608,7 @@ impl AdblockShield {
         if res.hide_selectors.is_empty()
             && res.procedural_actions.is_empty()
             && res.injected_script.is_empty()
-            && res.generichide
+            && (res.generichide || frame)
         {
             return None;
         }
@@ -300,7 +619,8 @@ impl AdblockShield {
         let proc: Vec<&String> = res.procedural_actions.iter().collect();
         let data = serde_json::json!({
             "h": host,
-            "g": res.generichide,
+            "g": res.generichide || frame,
+            "f": frame,
             "hide": hide,
             "proc": proc,
         });
@@ -309,7 +629,7 @@ impl AdblockShield {
         if !res.injected_script.is_empty() {
             // Scriptlets share `scriptletGlobals` (uBO convention) and run in the page's world.
             script.push_str(&format!(
-                "(function(){{'use strict';if(window.top!==window||location.hostname!=={host_json})return;\
+                "(function(){{'use strict';if((window.top!==window)!=={frame}||location.hostname!=={host_json})return;\
                  const scriptletGlobals={{}};\n{}\n}})();\n",
                 res.injected_script
             ));
@@ -339,8 +659,9 @@ impl AdblockShield {
     /// Recompiles built-in rules plus all cached `.txt` lists in the background.
     pub fn reload_from_disk(&self) {
         // Free the old (large) engine right away so two full engines are never resident.
-        let (small, n) = build_engine(false);
+        let (small, small_popup, n) = build_engine(false);
         *self.engine.borrow_mut() = small;
+        *self.popup.borrow_mut() = small_popup;
         self.rule_count.store(n, Ordering::Relaxed);
         self.spawn_load();
     }
@@ -355,15 +676,20 @@ impl AdblockShield {
         let _ = std::thread::Builder::new()
             .name("adblock-load".into())
             .spawn(move || {
-                let (bytes, count) = read_snapshot().unwrap_or_else(|| {
-                    let (engine, count) = build_engine(true);
-                    let bytes = engine.serialize();
-                    write_snapshot(&bytes, count);
-                    (bytes, count)
+                let snap = read_snapshot().unwrap_or_else(|| {
+                    let (engine, popup, count) = build_engine(true);
+                    let snap = Snapshot {
+                        main: engine.serialize(),
+                        popup: popup.serialize(),
+                        count,
+                    };
+                    write_snapshot(&snap);
+                    snap
                 });
                 let _ = tx.send(Loaded {
-                    bytes,
-                    count,
+                    bytes: snap.main,
+                    popup_bytes: snap.popup,
+                    count: snap.count,
                     resources: load_resources(),
                 });
                 waker.wake();
@@ -382,6 +708,8 @@ impl AdblockShield {
             if engine.deserialize(&loaded.bytes).is_ok() {
                 engine.use_resources(loaded.resources);
                 self.rule_count.store(loaded.count, Ordering::Relaxed);
+                // The popup rules belong to the same compile; a failure only loses them.
+                let _ = self.popup.borrow_mut().deserialize(&loaded.popup_bytes);
             }
             drop(engine);
             *self.pending.borrow_mut() = None;
@@ -466,12 +794,12 @@ mod tests {
     }
 
     fn shield_with(rules: &str, resources: Vec<Resource>) -> AdblockShield {
-        let mut filter_set = FilterSet::new(false);
-        filter_set.add_filter_list(rules.to_string(), parse_options());
-        let mut engine = Engine::new_with_filter_set(filter_set);
+        let (mut engine, popup) = compile([rules]);
         engine.use_resources(resources);
         AdblockShield {
+            disabled_sites: RefCell::new(HashSet::new()),
             engine: RefCell::new(engine),
+            popup: RefCell::new(popup),
             pending: RefCell::new(None),
             waker: Waker(0),
             enabled: AtomicBool::new(true),
@@ -532,6 +860,130 @@ mod tests {
     }
 
     #[test]
+    fn popup_rules_are_split_out_of_the_main_list() {
+        let split = |l| split_popup_rule(l);
+        assert_eq!(split("||a.example^"), None);
+        assert_eq!(split("##.popup"), None);
+        assert_eq!(
+            split("||a.example^$popup,third-party"),
+            Some((None, Some("||a.example^$document,third-party".into())))
+        );
+        assert_eq!(
+            split("||a.example^$script,~popup"),
+            Some((Some("||a.example^$script".into()), None))
+        );
+        assert_eq!(
+            split("||a.example^$popup,script"),
+            Some((
+                Some("||a.example^$script".into()),
+                Some("||a.example^$document".into())
+            ))
+        );
+        assert_eq!(
+            split("@@||a.example^$popup,domain=b.example"),
+            Some((None, Some("@@||a.example^$document,domain=b.example".into())))
+        );
+        // Options that would change the meaning are never approximated.
+        assert_eq!(split("*$popup,denyallow=good.example,domain=b.example"), Some((None, None)));
+    }
+
+    #[test]
+    fn popup_rules_block_popups_and_keep_exceptions_isolated() {
+        let shield = shield_with(
+            "||ad.example^$popup,third-party\n||scam.example^$popup\n@@||scam.example^$popup,domain=trusted.example\n\
+             ||both.example^$script,~popup\n@@||ad.example/lib.js$script",
+            Vec::new(),
+        );
+        let page = "https://site.example/watch";
+        assert!(shield.check_popup("https://ad.example/p", &[page]));
+        // An unrelated script exception must not whitelist the popup.
+        assert!(shield.check_popup("https://ad.example/lib.js", &[page]));
+        // Either the top page or the frame can make the rule apply; exceptions win.
+        assert!(shield.check_popup("https://scam.example/", &[page]));
+        assert!(!shield.check_popup("https://scam.example/", &["https://trusted.example/"]));
+        assert!(!shield.check_popup("https://fine.example/", &[page]));
+        // `~popup` rules survive in the main engine instead of being dropped.
+        assert_eq!(
+            shield.check("https://both.example/x.js", page, "script", "GET"),
+            Verdict::Block
+        );
+    }
+
+    #[test]
+    fn sandbox_directives_are_parsed() {
+        assert_eq!(
+            parse_sandbox("sandbox allow-forms allow-same-origin allow-scripts"),
+            Some(SandboxPolicy { no_popups: true, no_top_nav: true })
+        );
+        assert_eq!(
+            parse_sandbox("default-src 'self'; sandbox allow-popups allow-top-navigation-by-user-activation"),
+            Some(SandboxPolicy { no_popups: false, no_top_nav: false })
+        );
+        // Several policies combine: the strictest wins.
+        assert_eq!(
+            parse_sandbox("sandbox allow-popups allow-top-navigation,sandbox"),
+            Some(SandboxPolicy { no_popups: true, no_top_nav: true })
+        );
+        assert_eq!(parse_sandbox("default-src 'self'"), None);
+
+        let shield = shield_with(
+            "||player.example^$csp=sandbox allow-forms allow-same-origin allow-scripts",
+            Vec::new(),
+        );
+        assert_eq!(
+            shield.sandbox_policy("https://player.example/embed", "https://site.example/", true),
+            Some(SandboxPolicy { no_popups: true, no_top_nav: true })
+        );
+        assert_eq!(
+            shield.sandbox_policy("https://other.example/embed", "https://site.example/", true),
+            None
+        );
+    }
+
+    #[test]
+    fn trusted_sites_skip_every_check() {
+        let shield = shield_with("||redir.example^$popup\n||ads.example^", Vec::new());
+        let page = "https://sub.stream.example/ep1";
+        assert!(shield.check_popup("https://redir.example/", &[page]));
+        assert_eq!(shield.check_navigation("https://redir.example/", page), RedirectHit::Strict);
+        shield.set_disabled_sites(["stream.example".to_string()]);
+        assert!(shield.site_disabled(page));
+        assert!(!shield.site_disabled("https://notstream.example/"));
+        assert!(!shield.check_popup("https://redir.example/", &[page]));
+        assert_eq!(shield.check_navigation("https://redir.example/", page), RedirectHit::None);
+        assert_eq!(
+            shield.check("https://ads.example/x.js", page, "script", "GET"),
+            Verdict::Allow
+        );
+    }
+
+    #[test]
+    fn frames_get_their_own_cosmetic_script() {
+        let shield = shield_with("player.example##.overlay", Vec::new());
+        let top = shield.cosmetic_page("https://player.example/embed", false).unwrap();
+        let frame = shield.cosmetic_page("https://player.example/embed", true).unwrap();
+        assert!(top.script.contains("\"f\":false"), "{}", top.script);
+        assert!(frame.script.contains("\"f\":true") && frame.script.contains("\"g\":true"));
+        // A frame with nothing to hide or run gets no script at all.
+        assert!(shield.cosmetic_page("https://quiet.example/", true).is_none());
+    }
+
+    #[test]
+    fn redirect_checks_are_cross_site_and_domain_level() {
+        let shield = shield_with(
+            "||redir.example^$popup\n||adnet.example^\n/banner/*\n",
+            Vec::new(),
+        );
+        let origin = "https://stream.example/ep1";
+        assert_eq!(shield.check_navigation("https://redir.example/go", origin), RedirectHit::Strict);
+        assert_eq!(shield.check_navigation("https://adnet.example/c?x=1", origin), RedirectHit::Loose);
+        // Path patterns never match a real page, and same-site moves are never flagged.
+        assert_eq!(shield.check_navigation("https://news.example/banner/x", origin), RedirectHit::None);
+        assert_eq!(shield.check_navigation("https://www.stream.example/", origin), RedirectHit::None);
+        assert_eq!(shield.check_navigation("https://redir.example/go", "terse://newtab"), RedirectHit::None);
+    }
+
+    #[test]
     fn strips_tracking_params_from_navigations() {
         let shield = shield_with("*$removeparam=fbclid", Vec::new());
         assert_eq!(
@@ -551,7 +1003,7 @@ mod tests {
                 "function setConstant(a, b) { window[a] = b; }",
             )],
         );
-        let page = shield.cosmetic_page("https://site.example/news").unwrap();
+        let page = shield.cosmetic_page("https://site.example/news", false).unwrap();
         assert!(page.script.contains("\".banner\""), "{}", page.script);
         assert!(page.script.contains("setConstant(\"adsOn\", \"false\")"), "{}", page.script);
         assert!(page.script.contains("has-text"), "{}", page.script);
@@ -563,7 +1015,7 @@ mod tests {
         );
         assert_eq!(hidden, vec![".sponsored".to_string()]);
         // Internal pages never get cosmetic filtering.
-        assert!(shield.cosmetic_page("about:blank").is_none());
+        assert!(shield.cosmetic_page("about:blank", false).is_none());
     }
 
     #[test]
@@ -580,7 +1032,7 @@ mod tests {
             shield.check("https://ads.example.net/gpt.js", "https://site.example/", "script", "GET"),
             Verdict::Redirect { .. }
         ));
-        let page = shield.cosmetic_page("https://site.example/").unwrap();
+        let page = shield.cosmetic_page("https://site.example/", false).unwrap();
         assert!(page.script.contains("setConstantFn") || page.script.contains("setConstant"));
         assert!(page.script.contains("safeSelf"), "dependencies are included");
     }

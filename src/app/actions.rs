@@ -22,6 +22,10 @@ pub enum AppAction {
     Stop,
     OpenSettings,
     ToggleAdblock,
+    /// Open the popup / follow the redirect the shield just blocked.
+    AllowBlocked,
+    /// Turn shields off (or back on) for the current site.
+    ToggleSiteTrust,
     UpdateFilterLists,
     SetSearchEngine(SearchEngine),
     SetRestoreSession(bool),

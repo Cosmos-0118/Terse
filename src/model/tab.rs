@@ -23,16 +23,170 @@ impl Page {
     }
 }
 
+/// Loading milestone reported by the web engine.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Default)]
+pub enum LoadStage {
+    #[default]
+    Idle,
+    /// Navigation requested / awaiting response (TTFB).
+    Starting,
+    /// Response bytes arrived and new document is committing.
+    ContentLoading,
+    /// HTML parsed and DOM is ready.
+    DomReady,
+    /// Load completed; bar sweeps smoothly to 100% and fades out.
+    Finishing,
+    /// Load stopped/cancelled; bar fades out smoothly from its current width.
+    Stopping,
+}
+
+/// Per-tab smooth loading bar state (frame-rate-independent exponential easing).
+#[derive(Debug, Clone, Copy, Default)]
+pub struct LoadProgress {
+    pub stage: LoadStage,
+    /// Rendered fill fraction in `0.0..=1.0`.
+    pub value: f32,
+    /// Rendered opacity in `0.0..=1.0`.
+    pub opacity: f32,
+    /// Seconds elapsed since this navigation started (drives the active shimmer phase).
+    pub elapsed: f32,
+}
+
+impl LoadProgress {
+    pub fn start(&mut self) {
+        // Avoid jerking back to 0 when `NavigationStarting` arrives right after `navigate()`.
+        if self.stage == LoadStage::Starting && self.elapsed < 0.5 {
+            self.opacity = 1.0;
+            return;
+        }
+        self.stage = LoadStage::Starting;
+        self.value = 0.03;
+        self.opacity = 1.0;
+        self.elapsed = 0.0;
+    }
+
+    pub fn content_loading(&mut self) {
+        if self.stage == LoadStage::Idle {
+            self.value = self.value.max(0.12);
+            self.opacity = 1.0;
+            self.elapsed = 0.0;
+        }
+        if self.stage < LoadStage::ContentLoading {
+            self.stage = LoadStage::ContentLoading;
+        }
+    }
+
+    pub fn dom_ready(&mut self) {
+        if self.stage != LoadStage::Idle && self.stage < LoadStage::DomReady {
+            self.stage = LoadStage::DomReady;
+        }
+    }
+
+    pub fn finish(&mut self) {
+        if !matches!(self.stage, LoadStage::Idle | LoadStage::Stopping) {
+            self.stage = LoadStage::Finishing;
+        }
+    }
+
+    pub fn stop(&mut self) {
+        if self.stage != LoadStage::Idle {
+            self.stage = LoadStage::Stopping;
+        }
+    }
+
+    pub fn reset(&mut self) {
+        *self = Self::default();
+    }
+
+    pub fn is_visible(&self) -> bool {
+        self.stage != LoadStage::Idle && self.opacity > 0.004 && self.value > 0.0
+    }
+
+    pub fn is_active(&self) -> bool {
+        matches!(
+            self.stage,
+            LoadStage::Starting | LoadStage::ContentLoading | LoadStage::DomReady
+        )
+    }
+
+    /// Advance the bar by `dt` seconds. Returns `true` while still animating.
+    pub fn advance(&mut self, dt: f32) -> bool {
+        let dt = dt.clamp(0.0, 0.05);
+        let ease = |cur: f32, target: f32, rate: f32| -> f32 {
+            cur + (target - cur) * (1.0 - (-rate * dt).exp())
+        };
+        match self.stage {
+            LoadStage::Idle => false,
+            LoadStage::Starting => {
+                self.elapsed += dt;
+                self.opacity = ease(self.opacity, 1.0, 18.0);
+                if self.value < 0.24 {
+                    self.value = ease(self.value, 0.26, 4.8);
+                } else {
+                    self.value = ease(self.value, 0.42, 0.45);
+                }
+                true
+            }
+            LoadStage::ContentLoading => {
+                self.elapsed += dt;
+                self.opacity = ease(self.opacity, 1.0, 18.0);
+                if self.value < 0.64 {
+                    self.value = ease(self.value, 0.68, 5.5);
+                } else {
+                    self.value = ease(self.value, 0.84, 0.55);
+                }
+                true
+            }
+            LoadStage::DomReady => {
+                self.elapsed += dt;
+                self.opacity = ease(self.opacity, 1.0, 18.0);
+                if self.value < 0.88 {
+                    self.value = ease(self.value, 0.90, 7.5);
+                } else {
+                    self.value = ease(self.value, 0.96, 0.6);
+                }
+                true
+            }
+            LoadStage::Finishing => {
+                self.elapsed += dt;
+                self.value = ease(self.value, 1.0, 16.0);
+                if self.value >= 0.994 {
+                    self.value = 1.0;
+                }
+                if self.value >= 0.96 {
+                    self.opacity = ease(self.opacity, 0.0, 11.0);
+                    if self.opacity <= 0.008 {
+                        self.reset();
+                        return false;
+                    }
+                }
+                true
+            }
+            LoadStage::Stopping => {
+                self.opacity = ease(self.opacity, 0.0, 14.0);
+                if self.opacity <= 0.008 {
+                    self.reset();
+                    return false;
+                }
+                true
+            }
+        }
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct Tab {
     pub id: u64,
     pub url: String,
     pub title: String,
     pub loading: bool,
+    pub load: LoadProgress,
     pub can_go_back: bool,
     pub can_go_forward: bool,
     pub favicon_url: Option<String>,
     pub blocked: u64,
+    /// Opened by a page with `window.open`; stays a web page even while it is `about:blank`.
+    pub popup: bool,
 }
 
 impl Tab {
@@ -42,16 +196,20 @@ impl Tab {
             url: url.to_string(),
             title: String::new(),
             loading: false,
+            load: LoadProgress::default(),
             can_go_back: false,
             can_go_forward: false,
             favicon_url: None,
             blocked: 0,
+            popup: false,
         };
         tab.title = tab.fallback_title();
         tab
     }
-
     pub fn page(&self) -> Page {
+        if self.popup && self.url == "about:blank" {
+            return Page::Web;
+        }
         Page::of(&self.url)
     }
 
@@ -81,5 +239,45 @@ mod tests {
         assert_eq!(Page::of(NEW_TAB_URL), Page::NewTab);
         assert_eq!(Page::of(SETTINGS_URL), Page::Settings);
         assert_eq!(Page::of("https://example.com"), Page::Web);
+    }
+
+    #[test]
+    fn load_progress_reaches_completion_and_idles() {
+        let mut p = LoadProgress::default();
+        assert!(!p.is_visible());
+
+        p.start();
+        assert!(p.is_visible());
+        assert!(p.is_active());
+        let v0 = p.value;
+        for _ in 0..10 {
+            assert!(p.advance(0.016));
+        }
+        assert!(p.value > v0);
+
+        // Duplicate start right away does not jump backward.
+        let v_before_dup = p.value;
+        p.start();
+        assert!(p.value >= v_before_dup);
+
+        p.content_loading();
+        for _ in 0..15 {
+            assert!(p.advance(0.016));
+        }
+        assert!(p.value > 0.45);
+
+        p.dom_ready();
+        for _ in 0..15 {
+            assert!(p.advance(0.016));
+        }
+        assert!(p.value > 0.75);
+
+        p.finish();
+        let mut steps = 0;
+        while p.advance(0.016) && steps < 120 {
+            steps += 1;
+        }
+        assert_eq!(p.stage, LoadStage::Idle);
+        assert!(!p.is_visible());
     }
 }

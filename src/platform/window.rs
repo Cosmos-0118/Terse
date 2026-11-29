@@ -2,15 +2,18 @@
 //! Painting is done by `ui` on Direct2D; the address bar is `edit_box`.
 
 use std::cell::RefCell;
-use std::time::Instant;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Condvar, Mutex};
+use std::thread::{self, JoinHandle};
+use std::time::{Duration, Instant};
 
 use tokio::runtime::Handle;
 use windows::Win32::Foundation::{COLORREF, HINSTANCE, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
-use windows::Win32::Graphics::Dwm::DwmExtendFrameIntoClientArea;
+use windows::Win32::Graphics::Dwm::{DwmExtendFrameIntoClientArea, DwmFlush};
 use windows::Win32::Graphics::Gdi::{
-    BeginPaint, CreateSolidBrush, DeleteObject, EndPaint, GetMonitorInfoW,
+    BeginPaint, CreateSolidBrush, DeleteObject, EndPaint, GetMonitorInfoW, HBRUSH, HDC, HFONT,
     InvalidateRect, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromWindow, PAINTSTRUCT,
-    ScreenToClient, SetBkColor, SetTextColor, HBRUSH, HDC, HFONT,
+    ScreenToClient, SetBkColor, SetTextColor, ValidateRect,
 };
 use windows::Win32::UI::Controls::{EM_SETSEL, MARGINS, WM_MOUSELEAVE};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
@@ -32,14 +35,129 @@ use crate::ui::chrome::tabstrip;
 use crate::ui::{Ui, theme};
 use super::edit_box::{create_edit, make_font, mods};
 use super::wake::{
-    WM_APP_EDIT_BLUR, WM_APP_EDIT_ENTER, WM_APP_EDIT_ESC, WM_APP_KEY, WM_APP_WAKE,
+    WM_APP_ANIM, WM_APP_EDIT_BLUR, WM_APP_EDIT_ENTER, WM_APP_EDIT_ESC, WM_APP_KEY, WM_APP_WAKE,
 };
 
-const TIMER_ANIM: usize = 1;
 const TIMER_WAKE: usize = 2;
 /// Resize-border thickness and corner size in DIPs.
 const BORDER: f32 = 5.0;
 const CORNER: f32 = 14.0;
+
+struct PacerState {
+    active: bool,
+    shutdown: bool,
+}
+
+/// Drives continuous animations in lockstep with DWM vblank (native 60/120/144/240Hz) on a
+/// parked background thread (0% CPU when idle). Posts `WM_APP_ANIM` so animation frames are
+/// never starved by WebView2 COM traffic the way low-priority `WM_TIMER`/`WM_PAINT` are, and
+/// never blocks the UI thread on vblank.
+struct AnimPacer {
+    active: bool,
+    state: Arc<(Mutex<PacerState>, Condvar)>,
+    pending: Arc<AtomicBool>,
+    thread: Option<JoinHandle<()>>,
+}
+
+impl AnimPacer {
+    fn new(hwnd: HWND) -> Self {
+        let state = Arc::new((
+            Mutex::new(PacerState {
+                active: false,
+                shutdown: false,
+            }),
+            Condvar::new(),
+        ));
+        let pending = Arc::new(AtomicBool::new(false));
+        let hwnd_raw = hwnd.0 as isize;
+        let st_ref = Arc::clone(&state);
+        let pend_ref = Arc::clone(&pending);
+        let thread = thread::Builder::new()
+            .name("terse-vsync".into())
+            .spawn(move || {
+                let (lock, cv) = &*st_ref;
+                loop {
+                    {
+                        let mut st = lock.lock().unwrap_or_else(|e| e.into_inner());
+                        while !st.active && !st.shutdown {
+                            st = cv.wait(st).unwrap_or_else(|e| e.into_inner());
+                        }
+                        if st.shutdown {
+                            break;
+                        }
+                    }
+                    let t0 = Instant::now();
+                    let ok = unsafe { DwmFlush().is_ok() };
+                    // Guard against headless / RDP / display-off where DwmFlush returns immediately.
+                    if !ok || t0.elapsed() < Duration::from_millis(2) {
+                        thread::sleep(Duration::from_millis(16));
+                    }
+                    let still_active = {
+                        let st = lock.lock().unwrap_or_else(|e| e.into_inner());
+                        st.active && !st.shutdown
+                    };
+                    if still_active && !pend_ref.swap(true, Ordering::AcqRel) {
+                        unsafe {
+                            let _ = PostMessageW(
+                                Some(HWND(hwnd_raw as *mut _)),
+                                WM_APP_ANIM,
+                                WPARAM(0),
+                                LPARAM(0),
+                            );
+                        }
+                    }
+                }
+            })
+            .ok();
+        Self {
+            active: false,
+            state,
+            pending,
+            thread,
+        }
+    }
+
+    fn is_active(&self) -> bool {
+        self.active
+    }
+
+    fn set_active(&mut self, active: bool) {
+        if self.active == active {
+            return;
+        }
+        self.active = active;
+        let (lock, cv) = &*self.state;
+        let mut st = lock.lock().unwrap_or_else(|e| e.into_inner());
+        st.active = active;
+        if active {
+            cv.notify_one();
+        }
+    }
+
+    fn ack_tick(&self) {
+        self.pending.store(false, Ordering::Release);
+    }
+
+    fn stop(&mut self) {
+        self.active = false;
+        let (lock, cv) = &*self.state;
+        {
+            let mut st = lock.lock().unwrap_or_else(|e| e.into_inner());
+            st.active = false;
+            st.shutdown = true;
+            cv.notify_one();
+        }
+        if let Some(handle) = self.thread.take() {
+            let _ = handle.join();
+        }
+    }
+}
+
+impl Drop for AnimPacer {
+    fn drop(&mut self) {
+        self.stop();
+    }
+}
 
 struct Shell {
     hwnd: HWND,
@@ -49,15 +167,14 @@ struct Shell {
     edit_font: HFONT,
     edit_brush: HBRUSH,
     tracking: bool,
-    /// `TIMER_ANIM` is currently running (avoids re-arming it on every frame).
-    anim_timer: bool,
+    minimized: bool,
+    pacer: AnimPacer,
     /// When the pending `TIMER_WAKE` fires; an earlier-or-equal pending timer is kept as is.
     wake_deadline: Option<Instant>,
     last_edit_rect: RECT,
     /// Window placement before entering full screen: (rect, was maximized).
     pre_fullscreen: Option<(RECT, bool)>,
 }
-
 thread_local! {
     static SHELL: RefCell<Option<Shell>> = const { RefCell::new(None) };
 }
@@ -196,7 +313,8 @@ pub fn run(rt: Handle) -> i32 {
             edit_font,
             edit_brush: CreateSolidBrush(COLORREF(theme::FIELD_HOVER.colorref())),
             tracking: false,
-            anim_timer: false,
+            minimized: false,
+            pacer: AnimPacer::new(hwnd),
             wake_deadline: None,
             last_edit_rect: RECT::default(),
             pre_fullscreen: None,
@@ -246,15 +364,8 @@ impl Shell {
         self.ui.end_frame();
 
         let busy = self.sync_edit() | self.apply_cmds() | had_input;
+        self.pacer.set_active(self.ui.animating && !self.minimized);
         unsafe {
-            if self.ui.animating != self.anim_timer {
-                if self.ui.animating {
-                    SetTimer(Some(self.hwnd), TIMER_ANIM, 33, None);
-                } else {
-                    let _ = KillTimer(Some(self.hwnd), TIMER_ANIM);
-                }
-                self.anim_timer = self.ui.animating;
-            }
             if let Some(d) = self.ui.wake_after {
                 let now = Instant::now();
                 let deadline = now + d;
@@ -559,8 +670,11 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             WM_SIZE => {
                 with_shell(|s| {
                     if wp.0 as u32 == SIZE_MINIMIZED {
+                        s.minimized = true;
+                        s.pacer.set_active(false);
                         s.app.set_minimized(true);
                     } else {
+                        s.minimized = false;
                         s.app.set_minimized(false);
                         s.ui.g.resize();
                         // Repaint (and re-place the web view) before returning so resizing
@@ -701,8 +815,30 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             }
             WM_APP_WAKE => {
                 super::wake::ack_wake();
-                with_shell(|s| s.app.apply_background_work());
-                invalidate(hwnd);
+                let need_paint = with_shell(|s| {
+                    s.app.apply_background_work();
+                    s.app.poll_events();
+                    let cmds = s.sync_edit() | s.apply_cmds();
+                    // While vblank pacing is active, visual updates (e.g. blocked-ad counter bursts)
+                    // coalesce cleanly onto the next vsync frame instead of causing mid-frame repaints.
+                    !s.pacer.is_active() || cmds
+                })
+                .unwrap_or(true);
+                if need_paint {
+                    invalidate(hwnd);
+                }
+                LRESULT(0)
+            }
+            WM_APP_ANIM => {
+                with_shell(|s| {
+                    s.pacer.ack_tick();
+                    if !s.minimized && s.pacer.is_active() {
+                        // Validate before painting so any invalidation triggered inside `paint()`
+                        // (e.g. `busy`) is preserved while preventing a duplicate `WM_PAINT`.
+                        let _ = ValidateRect(Some(hwnd), None);
+                        s.paint();
+                    }
+                });
                 LRESULT(0)
             }
             WM_TIMER => {
@@ -718,7 +854,10 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                 LRESULT(0)
             }
             WM_DESTROY => {
-                with_shell(|s| s.app.save_session());
+                with_shell(|s| {
+                    s.pacer.stop();
+                    s.app.save_session();
+                });
                 PostQuitMessage(0);
                 LRESULT(0)
             }
