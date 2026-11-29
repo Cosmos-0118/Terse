@@ -328,7 +328,8 @@
         var checkOverlay = function () {
             var f = document.activeElement;
             var now = isOverlayFrame(f);
-            overlayFrame = now ? f : overlayFrame;
+            // Popups from any big frame are refused, but only a floating one is removed later.
+            overlayFrame = now ? (floating(f) ? f : null) : overlayFrame;
             tlog('focus check active=' + desc(f) + ' => overlay=' + now);
             if (now !== overlayOpen) {
                 overlayOpen = now;
@@ -393,7 +394,9 @@
                 var run = function () {
                     if (!el.isConnected || el.__zapped) { return; }
                     var frame = el.tagName === 'IFRAME';
-                    var bad = frame ? ((isOverlayFrame(el) && !framedByUser(el)) || suspiciousFrame(el)) : isGlass(el);
+                    // A big frame is only an ad layer when it floats above the page; an embedded
+                    // player inside an absolutely positioned wrapper is part of the page.
+                    var bad = frame ? ((isOverlayFrame(el) && floating(el) && !framedByUser(el)) || suspiciousFrame(el)) : isGlass(el);
                     if (!bad && el.__held) {
                         var hr = el.getBoundingClientRect();
                         if ((hr.width > 0 && hr.height > 0) || ms >= 1500) {

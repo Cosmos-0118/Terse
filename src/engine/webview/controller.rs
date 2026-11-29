@@ -43,10 +43,15 @@ pub(super) const FILTER_URIS: [PCWSTR; 2] = [w!("http://*"), w!("https://*")];
 /// shared-worker requests through the filter; older ones only see document-initiated requests.
 pub(super) fn set_request_filters(webview: &ICoreWebView2, enabled: bool) {
     let all_sources = webview.cast::<ICoreWebView2_22>().ok();
+    crate::engine::telemetry::log(
+        0,
+        "SHIELD-FILTERS",
+        format_args!("enabled={enabled} has_icorewebview2_22={}", all_sources.is_some()),
+    );
     for uri in FILTER_URIS {
         for ctx in FILTER_CONTEXTS {
             unsafe {
-                let _ = match (&all_sources, enabled) {
+                let wide = match (&all_sources, enabled) {
                     (Some(wv), true) => wv.AddWebResourceRequestedFilterWithRequestSourceKinds(
                         uri,
                         ctx,
@@ -60,6 +65,24 @@ pub(super) fn set_request_filters(webview: &ICoreWebView2, enabled: bool) {
                     (None, true) => webview.AddWebResourceRequestedFilter(uri, ctx),
                     (None, false) => webview.RemoveWebResourceRequestedFilter(uri, ctx),
                 };
+                // Some runtimes reject the all-sources form; fall back to the classic filter so
+                // blocking never silently turns off.
+                let result = match (&wide, enabled) {
+                    (Err(_), true) => webview.AddWebResourceRequestedFilter(uri, ctx),
+                    (Err(_), false) => webview.RemoveWebResourceRequestedFilter(uri, ctx),
+                    _ => Ok(()),
+                };
+                if wide.is_err() || result.is_err() {
+                    crate::engine::telemetry::log(
+                        0,
+                        "SHIELD-FILTERS",
+                        format_args!(
+                            "filter {} ctx={} wide={wide:?} fallback={result:?}",
+                            uri.display(),
+                            ctx.0
+                        ),
+                    );
+                }
             }
         }
     }

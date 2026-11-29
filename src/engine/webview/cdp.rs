@@ -1,9 +1,19 @@
-//! Telemetry-only tap on the Chrome DevTools Protocol: every request (with the script that
-//! started it), frame, popup, dialog, download, lifecycle and console event of a tab, including
-//! those inside cross-process ad iframes (auto-attached as child sessions). Nothing here changes
-//! behaviour; it only runs while `telemetry::enabled()`.
+//! Chrome DevTools Protocol tap, with two jobs:
+//!
+//! - Network blocking: every web request of a tab, including those of cross-process iframes and
+//!   workers (auto-attached as child sessions), is paused with `Fetch.requestPaused` and answered
+//!   from the ad shield. This works at the browser level, so it does not depend on WebView2's own
+//!   `WebResourceRequested` event (which some runtimes never raise).
+//! - Telemetry (only while `telemetry::enabled()`): every request (with the script that started
+//!   it), frame, popup, dialog, download, lifecycle and console event.
 
-use serde_json::Value;
+use std::cell::RefCell;
+use std::collections::{HashMap, HashSet};
+use std::rc::Rc;
+
+use base64::Engine as _;
+use base64::engine::general_purpose::STANDARD as BASE64;
+use serde_json::{Value, json};
 use webview2_com::Microsoft::Web::WebView2::Win32::{
     ICoreWebView2, ICoreWebView2_11, ICoreWebView2DevToolsProtocolEventReceivedEventArgs2,
 };
@@ -13,9 +23,36 @@ use webview2_com::{
 };
 use windows_core::{HSTRING, Interface, PCWSTR, PWSTR};
 
+use super::{EventTx, WebEvent};
+use crate::engine::adblock::{AdblockShield, Verdict};
 use crate::engine::telemetry;
 
-const EVENTS: [&str; 30] = [
+/// What the network blocker needs for one tab.
+pub(super) struct NetShield {
+    pub shield: Rc<AdblockShield>,
+    /// URL of the page the tab is showing (what requests are judged against).
+    pub source: Rc<RefCell<String>>,
+    pub tx: EventTx,
+    /// Frame ids of sub-frames, so their documents are filtered but the page itself never is.
+    subframes: RefCell<HashSet<String>>,
+}
+
+impl NetShield {
+    pub fn new(shield: Rc<AdblockShield>, source: Rc<RefCell<String>>, tx: EventTx) -> Self {
+        Self { shield, source, tx, subframes: RefCell::new(HashSet::new()) }
+    }
+}
+
+thread_local! {
+    static NET: RefCell<HashMap<u64, Rc<NetShield>>> = RefCell::new(HashMap::new());
+}
+
+fn net_for(tab: u64) -> Option<Rc<NetShield>> {
+    NET.with(|n| n.borrow().get(&tab).cloned())
+}
+
+const EVENTS: [&str; 31] = [
+    "Fetch.requestPaused",
     "Target.attachedToTarget",
     "Target.detachedFromTarget",
     "Target.targetCreated",
@@ -48,6 +85,20 @@ const EVENTS: [&str; 30] = [
     "Page.interstitialShown",
 ];
 
+/// The only events the blocker itself needs.
+const NET_EVENTS: [&str; 5] = [
+    "Target.attachedToTarget",
+    "Target.detachedFromTarget",
+    "Page.frameAttached",
+    "Page.frameDetached",
+    "Fetch.requestPaused",
+];
+
+const FETCH_ENABLE: (&str, &str) = (
+    "Fetch.enable",
+    r#"{"patterns":[{"urlPattern":"http://*"},{"urlPattern":"https://*"}]}"#,
+);
+
 /// Domains switched on for the page and for every auto-attached frame session.
 const FRAME_ENABLE: [(&str, &str); 5] = [
     ("Network.enable", "{}"),
@@ -57,8 +108,10 @@ const FRAME_ENABLE: [(&str, &str); 5] = [
     ("Log.enable", "{}"),
 ];
 
+/// New frames and workers start paused so the blocker is in place before their first request;
+/// each is resumed with `Runtime.runIfWaitingForDebugger` once set up.
 const AUTO_ATTACH: &str =
-    r#"{"autoAttach":true,"waitForDebuggerOnStart":false,"flatten":true}"#;
+    r#"{"autoAttach":true,"waitForDebuggerOnStart":true,"flatten":true}"#;
 
 fn call(wv: &ICoreWebView2, session: &str, tab: u64, method: &'static str, params: &str) {
     let m = HSTRING::from(method);
@@ -85,11 +138,11 @@ fn call(wv: &ICoreWebView2, session: &str, tab: u64, method: &'static str, param
 }
 
 /// Starts the tap for one tab's WebView.
-pub(super) fn attach(webview: &ICoreWebView2, tab: u64) {
-    if !telemetry::enabled() {
-        return;
-    }
-    for name in EVENTS {
+pub(super) fn attach(webview: &ICoreWebView2, tab: u64, net: NetShield) {
+    let tap = telemetry::enabled() && std::env::var_os("TERSE_NO_CDP").is_none();
+    NET.with(|n| n.borrow_mut().insert(tab, Rc::new(net)));
+    let names: &[&str] = if tap { &EVENTS } else { &NET_EVENTS };
+    for &name in names {
         let Ok(receiver) = (unsafe {
             let n = HSTRING::from(name);
             webview.GetDevToolsProtocolEventReceiver(PCWSTR(n.as_ptr()))
@@ -114,7 +167,7 @@ pub(super) fn attach(webview: &ICoreWebView2, tab: u64) {
                     }
                 }
                 if let Ok(v) = serde_json::from_str::<Value>(&json) {
-                    on_event(&wv, tab, name, &session, &v);
+                    on_event(&wv, tab, name, &session, &v, tap);
                 }
                 Ok(())
             },
@@ -124,10 +177,131 @@ pub(super) fn attach(webview: &ICoreWebView2, tab: u64) {
             let _ = receiver.add_DevToolsProtocolEventReceived(&handler, &mut token);
         }
     }
-    call(webview, "", tab, "Target.setDiscoverTargets", r#"{"discover":true}"#);
+    if tap {
+        call(webview, "", tab, "Target.setDiscoverTargets", r#"{"discover":true}"#);
+    }
     call(webview, "", tab, "Target.setAutoAttach", AUTO_ATTACH);
-    for (method, params) in FRAME_ENABLE {
-        call(webview, "", tab, method, params);
+    enable_domains(webview, "", tab, tap);
+}
+
+/// Switches on the domains a session needs: the blocker's own, plus the tap's when telemetry is on.
+fn enable_domains(wv: &ICoreWebView2, session: &str, tab: u64, tap: bool) {
+    call(wv, session, tab, FETCH_ENABLE.0, FETCH_ENABLE.1);
+    if tap {
+        for (method, params) in FRAME_ENABLE {
+            call(wv, session, tab, method, params);
+        }
+    } else {
+        call(wv, session, tab, "Page.enable", "{}");
+    }
+}
+
+/// CDP resource type to the names the filter engine knows.
+fn engine_type(cdp: &str) -> &'static str {
+    match cdp {
+        "Stylesheet" => "stylesheet",
+        "Image" => "image",
+        "Media" => "media",
+        "Font" => "font",
+        "Script" => "script",
+        "XHR" | "Fetch" | "EventSource" | "Prefetch" => "xmlhttprequest",
+        "Ping" | "CSPViolationReport" => "ping",
+        "WebSocket" => "websocket",
+        "Document" => "subdocument",
+        _ => "other",
+    }
+}
+
+/// Answers one paused request: pass it on, fail it, or fulfil it with a neutered stand-in.
+fn on_request_paused(wv: &ICoreWebView2, tab: u64, session: &str, v: &Value) {
+    let rid = st(v, "/requestId");
+    if rid.is_empty() {
+        return;
+    }
+    let proceed = |wv: &ICoreWebView2| {
+        call(wv, session, tab, "Fetch.continueRequest", &json!({ "requestId": rid }).to_string());
+    };
+    let Some(net) = net_for(tab) else { return proceed(wv) };
+    let url = st(v, "/request/url");
+    let rtype = st(v, "/resourceType");
+    // The page itself, and any other top-level document, is never blocked. (It must not be held
+    // either: WebView2 completes script registrations only while that request is running.)
+    if rtype == "Preflight"
+        || (rtype == "Document" && !net.subframes.borrow().contains(st(v, "/frameId")))
+    {
+        return proceed(wv);
+    }
+    let page = net.source.borrow().clone();
+    if page.is_empty() {
+        return proceed(wv);
+    }
+    let method = match st(v, "/request/method") {
+        "" => "GET",
+        m => m,
+    };
+    let verdict = net.shield.check(url, &page, engine_type(rtype), method);
+    if telemetry::enabled() {
+        static EVENTS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+        let n = EVENTS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        if n < 30 || n % 200 == 0 {
+            telemetry::log(
+                tab,
+                "SHIELD-EVT",
+                format_args!(
+                    "n={n} rules={} verdict={} type={rtype} url={:?} page={page:?}",
+                    net.shield.rule_count(),
+                    match &verdict {
+                        Verdict::Allow => "allow",
+                        Verdict::Block => "block",
+                        Verdict::Redirect { .. } => "redirect",
+                    },
+                    cut(url, 200)
+                ),
+            );
+        }
+    }
+    match verdict {
+        Verdict::Allow => proceed(wv),
+        Verdict::Block => {
+            telemetry::log(
+                tab,
+                "SHIELD-BLOCK",
+                format_args!("{method} type={rtype} url={:?} page={page:?}", cut(url, 300)),
+            );
+            let _ = net.tx.send(WebEvent::AdBlocked(tab));
+            call(
+                wv,
+                session,
+                tab,
+                "Fetch.failRequest",
+                &json!({ "requestId": rid, "errorReason": "BlockedByClient" }).to_string(),
+            );
+        }
+        Verdict::Redirect { mime, body } => {
+            telemetry::log(
+                tab,
+                "SHIELD-BLOCK",
+                format_args!("{method} type={rtype} surrogate={mime} url={:?}", cut(url, 300)),
+            );
+            let _ = net.tx.send(WebEvent::AdBlocked(tab));
+            call(
+                wv,
+                session,
+                tab,
+                "Fetch.fulfillRequest",
+                &json!({
+                    "requestId": rid,
+                    "responseCode": 200,
+                    "responseHeaders": [
+                        { "name": "Content-Type", "value": mime },
+                        { "name": "Access-Control-Allow-Origin", "value": "*" },
+                        { "name": "Cache-Control", "value": "no-store" }
+                    ],
+                    "body": BASE64.encode(body),
+                })
+                .to_string(),
+            );
+        }
     }
 }
 
@@ -175,8 +349,25 @@ fn stack(v: &Value) -> String {
     if out.is_empty() { "-".into() } else { out.join(" <- ") }
 }
 
-fn on_event(wv: &ICoreWebView2, tab: u64, name: &str, session: &str, v: &Value) {
+fn on_event(wv: &ICoreWebView2, tab: u64, name: &str, session: &str, v: &Value, tap: bool) {
     let ses = if session.is_empty() { "main" } else { &session[..session.len().min(6)] };
+    match name {
+        "Fetch.requestPaused" => {
+            on_request_paused(wv, tab, session, v);
+            return;
+        }
+        "Page.frameAttached" => {
+            if let Some(net) = net_for(tab) {
+                net.subframes.borrow_mut().insert(st(v, "/frameId").to_string());
+            }
+        }
+        "Page.frameDetached" => {
+            if let Some(net) = net_for(tab) {
+                net.subframes.borrow_mut().remove(st(v, "/frameId"));
+            }
+        }
+        _ => {}
+    }
     match name {
         "Target.attachedToTarget" => {
             let kind = st(v, "/targetInfo/type");
@@ -194,15 +385,25 @@ fn on_event(wv: &ICoreWebView2, tab: u64, name: &str, session: &str, v: &Value) 
             if sid.is_empty() {
                 return;
             }
+            if kind == "iframe" {
+                if let Some(net) = net_for(tab) {
+                    net.subframes.borrow_mut().insert(st(v, "/targetInfo/targetId").to_string());
+                }
+            }
+            // The target starts paused; set it up, then let it run.
             match kind {
                 "iframe" | "page" => {
                     call(wv, sid, tab, "Target.setAutoAttach", AUTO_ATTACH);
-                    for (method, params) in FRAME_ENABLE {
-                        call(wv, sid, tab, method, params);
+                    enable_domains(wv, sid, tab, tap);
+                }
+                _ => {
+                    call(wv, sid, tab, FETCH_ENABLE.0, FETCH_ENABLE.1);
+                    if tap {
+                        call(wv, sid, tab, "Network.enable", "{}");
                     }
                 }
-                _ => call(wv, sid, tab, "Network.enable", "{}"),
             }
+            call(wv, sid, tab, "Runtime.runIfWaitingForDebugger", "{}");
         }
         "Target.detachedFromTarget" => {
             telemetry::log(tab, "CDP-DETACH", format_args!("session={}", cut(st(v, "/sessionId"), 6)));

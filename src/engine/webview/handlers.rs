@@ -433,7 +433,7 @@ impl ControllerCtx {
                 let source = Rc::clone(&source);
                 let cosmetic = Rc::clone(&cosmetic);
                 let tx = self.tx.clone();
-                let _ = webview.add_WebResourceRequested(
+                let added = webview.add_WebResourceRequested(
                     &WebResourceRequestedEventHandler::create(Box::new(move |_, args| {
                         let Some(args) = args else { return Ok(()) };
                         let Ok(req) = args.Request() else {
@@ -463,12 +463,31 @@ impl ControllerCtx {
                         } else {
                             String::from("GET")
                         };
-                        let response = match shield.check(
-                            &uri,
-                            &src,
-                            resource_type(kind),
-                            &method,
-                        ) {
+                        let verdict = shield.check(&uri, &src, resource_type(kind), &method);
+                        if telemetry::enabled() {
+                            static EVENTS: std::sync::atomic::AtomicUsize =
+                                std::sync::atomic::AtomicUsize::new(0);
+                            let n = EVENTS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                            if n < 40 || n % 100 == 0 {
+                                telemetry::log(
+                                    tab,
+                                    "SHIELD-EVT",
+                                    format_args!(
+                                        "n={n} rules={} blocked_total={} verdict={} type={} url={uri:?} page={:?}",
+                                        shield.rule_count(),
+                                        shield.total_blocked(),
+                                        match &verdict {
+                                            Verdict::Allow => "allow",
+                                            Verdict::Block => "block",
+                                            Verdict::Redirect { .. } => "redirect",
+                                        },
+                                        resource_type(kind),
+                                        *src
+                                    ),
+                                );
+                            }
+                        }
+                        let response = match verdict {
                             Verdict::Allow => return Ok(()),
                             Verdict::Redirect { mime, body } => surrogate_response(&env, &mime, &body),
                             Verdict::Block => None,
@@ -492,6 +511,7 @@ impl ControllerCtx {
                     })),
                     &mut token,
                 );
+                telemetry::log(tab, "SHIELD-HANDLER", format_args!("registered={added:?}"));
             }
 
             {
@@ -948,7 +968,11 @@ impl ControllerCtx {
                 },
             );
             guards::register_extra_guards(webview, &self.shield, &nav, &source, &self.tx, tab);
-            super::cdp::attach(webview, tab);
+            super::cdp::attach(
+                webview,
+                tab,
+                super::cdp::NetShield::new(Rc::clone(&self.shield), Rc::clone(&source), self.tx.clone()),
+            );
 
             {
                 let tx = self.tx.clone();
