@@ -87,6 +87,7 @@ impl TerseApp {
     pub fn new(hwnd: isize, rt: Handle) -> Self {
         let waker = Waker(hwnd);
         let settings = AppSettings::load();
+        crate::engine::telemetry::set_enabled(settings.telemetry);
         let shield = Rc::new(AdblockShield::new(settings.adblock_enabled, waker));
         let webview = WebViewHost::new(hwnd, Rc::clone(&shield), waker);
         let session = Session::load();
@@ -170,6 +171,7 @@ impl TerseApp {
         self.minimized = minimized;
         if minimized {
             self.webview.show_only(None);
+            self.webview.trim_hidden();
         }
     }
 
@@ -456,6 +458,12 @@ impl TerseApp {
                 self.settings.restore_session = on;
                 self.settings.save();
             }
+            AppAction::SetTelemetry(on) => {
+                self.settings.telemetry = on;
+                self.settings.save();
+                crate::engine::telemetry::set_enabled(on);
+                self.webview.set_telemetry(on);
+            }
             AppAction::SetShowRecentSites(on) => {
                 self.settings.show_recent_sites = on;
                 self.settings.save();
@@ -677,8 +685,16 @@ impl TerseApp {
             }
             _ => self.webview.show_only(None),
         }
-        self.webview.maintain();
-        ui.request_frame_after(Duration::from_secs(60));
+        let (discarded, next) = self.webview.maintain(self.active);
+        for id in discarded {
+            if let Some(t) = self.tab_mut(id) {
+                t.loading = false;
+                t.load.reset();
+            }
+        }
+        ui.request_frame_after(
+            next.map_or(Duration::from_secs(60), |d| d.max(Duration::from_secs(1))),
+        );
 
         for action in actions {
             self.handle_action(action);

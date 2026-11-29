@@ -93,6 +93,8 @@ impl SearchEngine {
 pub struct AppSettings {
     pub search_engine: SearchEngine,
     pub adblock_enabled: bool,
+    /// Write diagnostics to `telemetry.log`. Off by default; when off nothing is collected.
+    pub telemetry: bool,
     pub restore_session: bool,
     /// Show the most visited sites on the New Tab page.
     pub show_recent_sites: bool,
@@ -107,6 +109,7 @@ impl Default for AppSettings {
         Self {
             search_engine: SearchEngine::Google,
             adblock_enabled: true,
+            telemetry: false,
             restore_session: true,
             show_recent_sites: false,
             shortcuts: Vec::new(),

@@ -35,11 +35,20 @@ pub(super) struct NetShield {
     pub tx: EventTx,
     /// Frame ids of sub-frames, so their documents are filtered but the page itself never is.
     subframes: RefCell<HashSet<String>>,
+    /// Attached child sessions (frames, workers) and whether each is a frame, so the tap's
+    /// domains can be switched on or off for them at runtime.
+    sessions: RefCell<HashMap<String, bool>>,
 }
 
 impl NetShield {
     pub fn new(shield: Rc<AdblockShield>, source: Rc<RefCell<String>>, tx: EventTx) -> Self {
-        Self { shield, source, tx, subframes: RefCell::new(HashSet::new()) }
+        Self {
+            shield,
+            source,
+            tx,
+            subframes: RefCell::new(HashSet::new()),
+            sessions: RefCell::new(HashMap::new()),
+        }
     }
 }
 
@@ -99,13 +108,19 @@ const FETCH_ENABLE: (&str, &str) = (
     r#"{"patterns":[{"urlPattern":"http://*"},{"urlPattern":"https://*"}]}"#,
 );
 
-/// Domains switched on for the page and for every auto-attached frame session.
-const FRAME_ENABLE: [(&str, &str); 5] = [
+/// Extra domains the telemetry tap needs on the page and on every auto-attached frame session.
+const TAP_ON: [(&str, &str); 4] = [
     ("Network.enable", "{}"),
-    ("Page.enable", "{}"),
     ("Page.setLifecycleEventsEnabled", r#"{"enabled":true}"#),
     ("Runtime.enable", "{}"),
     ("Log.enable", "{}"),
+];
+
+const TAP_OFF: [(&str, &str); 4] = [
+    ("Network.disable", "{}"),
+    ("Page.setLifecycleEventsEnabled", r#"{"enabled":false}"#),
+    ("Runtime.disable", "{}"),
+    ("Log.disable", "{}"),
 ];
 
 /// New frames and workers start paused so the blocker is in place before their first request;
@@ -139,9 +154,12 @@ fn call(wv: &ICoreWebView2, session: &str, tab: u64, method: &'static str, param
 
 /// Starts the tap for one tab's WebView.
 pub(super) fn attach(webview: &ICoreWebView2, tab: u64, net: NetShield) {
-    let tap = telemetry::enabled() && std::env::var_os("TERSE_NO_CDP").is_none();
+    let tap_allowed = std::env::var_os("TERSE_NO_CDP").is_none();
+    let tap = telemetry::enabled() && tap_allowed;
     NET.with(|n| n.borrow_mut().insert(tab, Rc::new(net)));
-    let names: &[&str] = if tap { &EVENTS } else { &NET_EVENTS };
+    // The tap's events only arrive while its domains are on, so subscribing is free; the
+    // handler drops them before parsing whenever telemetry is off.
+    let names: &[&str] = if tap_allowed { &EVENTS } else { &NET_EVENTS };
     for &name in names {
         let Ok(receiver) = (unsafe {
             let n = HSTRING::from(name);
@@ -154,6 +172,10 @@ pub(super) fn attach(webview: &ICoreWebView2, tab: u64, net: NetShield) {
                 let (Some(wv), Some(args)) = (sender, args) else {
                     return Ok(());
                 };
+                let tap = telemetry::enabled();
+                if !tap && !NET_EVENTS.contains(&name) {
+                    return Ok(());
+                }
                 let mut json = PWSTR::null();
                 if unsafe { args.ParameterObjectAsJson(&mut json) }.is_err() {
                     return Ok(());
@@ -187,12 +209,36 @@ pub(super) fn attach(webview: &ICoreWebView2, tab: u64, net: NetShield) {
 /// Switches on the domains a session needs: the blocker's own, plus the tap's when telemetry is on.
 fn enable_domains(wv: &ICoreWebView2, session: &str, tab: u64, tap: bool) {
     call(wv, session, tab, FETCH_ENABLE.0, FETCH_ENABLE.1);
+    call(wv, session, tab, "Page.enable", "{}");
     if tap {
-        for (method, params) in FRAME_ENABLE {
+        for (method, params) in TAP_ON {
             call(wv, session, tab, method, params);
         }
-    } else {
-        call(wv, session, tab, "Page.enable", "{}");
+    }
+}
+
+/// Switches the telemetry tap on or off for a tab that is already attached, including its
+/// frame and worker sessions. The blocker's own domains stay on.
+pub(super) fn set_tap(webview: &ICoreWebView2, tab: u64, on: bool) {
+    if std::env::var_os("TERSE_NO_CDP").is_some() {
+        return;
+    }
+    let Some(net) = net_for(tab) else { return };
+    let discover = if on { r#"{"discover":true}"# } else { r#"{"discover":false}"# };
+    call(webview, "", tab, "Target.setDiscoverTargets", discover);
+    tap_domains(webview, "", tab, true, on);
+    for (sid, frame) in net.sessions.borrow().iter() {
+        tap_domains(webview, sid, tab, *frame, on);
+    }
+}
+
+fn tap_domains(wv: &ICoreWebView2, session: &str, tab: u64, frame: bool, on: bool) {
+    if !frame {
+        call(wv, session, tab, if on { "Network.enable" } else { "Network.disable" }, "{}");
+        return;
+    }
+    for (method, params) in if on { TAP_ON } else { TAP_OFF } {
+        call(wv, session, tab, method, params);
     }
 }
 
@@ -385,6 +431,9 @@ fn on_event(wv: &ICoreWebView2, tab: u64, name: &str, session: &str, v: &Value, 
             if sid.is_empty() {
                 return;
             }
+            if let Some(net) = net_for(tab) {
+                net.sessions.borrow_mut().insert(sid.to_string(), matches!(kind, "iframe" | "page"));
+            }
             if kind == "iframe" {
                 if let Some(net) = net_for(tab) {
                     net.subframes.borrow_mut().insert(st(v, "/targetInfo/targetId").to_string());
@@ -406,6 +455,9 @@ fn on_event(wv: &ICoreWebView2, tab: u64, name: &str, session: &str, v: &Value, 
             call(wv, sid, tab, "Runtime.runIfWaitingForDebugger", "{}");
         }
         "Target.detachedFromTarget" => {
+            if let Some(net) = net_for(tab) {
+                net.sessions.borrow_mut().remove(st(v, "/sessionId"));
+            }
             telemetry::log(tab, "CDP-DETACH", format_args!("session={}", cut(st(v, "/sessionId"), 6)));
         }
         "Target.targetCreated" | "Target.targetInfoChanged" | "Target.targetDestroyed" => {

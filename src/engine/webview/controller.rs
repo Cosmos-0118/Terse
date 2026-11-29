@@ -13,6 +13,7 @@ use webview2_com::Microsoft::Web::WebView2::Win32::{
     ICoreWebView2_19, ICoreWebView2_22, ICoreWebView2Controller,
     ICoreWebView2Environment,
 };
+use webview2_com::ExecuteScriptCompletedHandler;
 use windows::Win32::Foundation::RECT;
 use windows_core::{HSTRING, Interface, PCWSTR, w};
 use std::time::{Duration, Instant};
@@ -21,10 +22,15 @@ use super::handlers::FILTER_CONTEXTS;
 use crate::engine::adblock::SandboxPolicy;
 
 /// Hidden tabs are suspended (timers/scripts frozen, memory trimmed) after this long.
-pub(super) const SUSPEND_AFTER: Duration = Duration::from_secs(300);
+pub(super) const SUSPEND_AFTER: Duration = Duration::from_secs(60);
+/// Hidden tabs are discarded (web view closed, page reloaded when selected again) after this long.
+pub(super) const DISCARD_AFTER: Duration = Duration::from_secs(300);
+/// At most this many tabs keep a live web view; the least recently shown hidden ones are
+/// discarded first.
+pub(super) const MAX_LIVE_TABS: usize = 5;
 /// Hidden tabs keep their normal memory target this long so switching back is instant
 /// (decoded images, compositor tiles and script caches stay warm), then drop to LOW.
-pub(super) const DEMOTE_AFTER: Duration = Duration::from_secs(45);
+pub(super) const DEMOTE_AFTER: Duration = Duration::from_secs(10);
 
 /// Colour shown before a page paints (matches `ui::theme::PAGE`) so navigations don't
 /// flash white.
@@ -111,6 +117,9 @@ pub(super) struct TabNav {
     pub(super) last_popup_ok: RefCell<Option<(Instant, String)>>,
     /// This tab is a window the page opened with `window.open` (hosted so `window.opener` works).
     pub(super) popup_child: Cell<bool>,
+    /// Address and scroll offset to restore once the tab's page has loaded again (the tab was
+    /// discarded while hidden).
+    pub(super) restore_scroll: RefCell<Option<(String, f64)>>,
     /// A real web page has loaded here (an empty popup that never gets one is closed).
     pub(super) committed_web: Cell<bool>,
     /// When the navigation chain in flight started.
@@ -180,6 +189,56 @@ pub(super) struct Shared {
     pub(super) queued: Vec<u64>,
     /// Counter for tab ids of windows opened by pages (offset by [`POPUP_ID_BASE`]).
     pub(super) next_popup: u64,
+    /// Where hidden tabs were scrolled to (address, offset), kept past a discard so the page
+    /// can be put back where it was left.
+    pub(super) scroll: HashMap<u64, (String, f64)>,
+}
+
+/// Page script run when a tab is hidden: its address and vertical scroll offset.
+pub(super) const SCROLL_PROBE: &str =
+    "JSON.stringify([location.href, Math.round(window.scrollY || 0)])";
+
+/// Parses the result of [`SCROLL_PROBE`] (a JSON string holding a JSON array).
+pub(super) fn parse_scroll(json: &str) -> Option<(String, f64)> {
+    let inner: String = serde_json::from_str(json).ok()?;
+    serde_json::from_str(&inner).ok()
+}
+
+/// The address without its fragment or trailing slash, to tell whether a discarded tab is
+/// being reopened on the same page.
+pub(super) fn page_key(url: &str) -> &str {
+    url.split('#').next().unwrap_or(url).trim_end_matches('/')
+}
+
+/// Scrolls back to `y` on the page at `url`, retrying while the page grows, and gives up as
+/// soon as the user scrolls or presses a key.
+pub(super) fn restore_script(url: &str, y: f64) -> String {
+    let url = serde_json::to_string(url).unwrap_or_default();
+    format!(
+        "(function(u,y){{var n=function(s){{return String(s).split('#')[0].replace(/\\/$/,'')}};\
+         if(n(location.href)!==n(u))return;var t=0,stop=false;\
+         ['wheel','keydown','touchstart','mousedown'].forEach(function(e){{\
+         addEventListener(e,function(){{stop=true}},{{once:true,passive:true,capture:true}})}});\
+         (function go(){{if(stop)return;scrollTo(0,y);\
+         if(Math.abs(window.scrollY-y)>2&&t++<20)setTimeout(go,150)}})()}})({url},{y})"
+    )
+}
+
+/// Runs `script` in the page and hands its JSON result to `done`.
+pub(super) fn run_script(webview: &ICoreWebView2, script: &str, done: impl FnOnce(String) + 'static) {
+    let mut done = Some(done);
+    let handler = ExecuteScriptCompletedHandler::create(Box::new(move |res, json| {
+        if res.is_ok()
+            && let Some(done) = done.take()
+        {
+            done(json);
+        }
+        Ok(())
+    }));
+    let script = HSTRING::from(script);
+    unsafe {
+        let _ = webview.ExecuteScript(PCWSTR(script.as_ptr()), &handler);
+    }
 }
 
 /// Popup tabs get ids from here up, so they never collide with the app's own tab ids.
@@ -224,5 +283,30 @@ pub(super) fn set_memory_level(live: &Live, normal: bool) {
                 COREWEBVIEW2_MEMORY_USAGE_TARGET_LEVEL_LOW
             });
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn scroll_probe_result_parses() {
+        // ExecuteScript returns the JSON encoding of the script's string result.
+        let json = serde_json::to_string(r#"["https://a.test/x#y",1234]"#).unwrap();
+        assert_eq!(parse_scroll(&json), Some(("https://a.test/x#y".to_string(), 1234.0)));
+        assert_eq!(parse_scroll("null"), None);
+    }
+
+    #[test]
+    fn same_page_ignores_fragment_and_trailing_slash() {
+        assert_eq!(page_key("https://a.test/p/#top"), page_key("https://a.test/p"));
+        assert_ne!(page_key("https://a.test/p"), page_key("https://a.test/q"));
+    }
+
+    #[test]
+    fn restore_script_embeds_escaped_url_and_offset() {
+        let js = restore_script("https://a.test/?q=\"x\"", 812.0);
+        assert!(js.contains(r#"("https://a.test/?q=\"x\"",812)"#), "{js}");
     }
 }

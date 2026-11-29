@@ -29,6 +29,7 @@ pub enum AppAction {
     UpdateFilterLists,
     SetSearchEngine(SearchEngine),
     SetRestoreSession(bool),
+    SetTelemetry(bool),
     HideTopSite(String),
     SetShowRecentSites(bool),
     /// Settings: ask for a site to pin, typed into the address bar.

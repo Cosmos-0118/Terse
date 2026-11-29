@@ -66,7 +66,7 @@ impl Section {
     fn blurb(self) -> &'static str {
         match self {
             Section::Search => "Used for searches typed in the address bar and on the New Tab page.",
-            Section::Privacy => "Block ads and trackers, and keep filter lists up to date.",
+            Section::Privacy => "Block ads and trackers, keep filter lists up to date, and control diagnostics.",
             Section::Startup => "Choose what Terse shows when it starts.",
             Section::NewTab => "Choose the sites shown on the New Tab page.",
             Section::Shortcuts => "Shortcuts that work everywhere in Terse.",
@@ -371,6 +371,33 @@ fn privacy_section(ui: &mut Ui, c: &mut Col, data: &SettingsData<'_>, actions: &
         actions.push(AppAction::UpdateFilterLists);
     }
     c.y += ROW_H * 2.0;
+
+    group_label(ui, c, "Diagnostics");
+    let card_y = c.y;
+    card(ui, c, ROW_H);
+    row_text(
+        ui,
+        c.x + PAD_X,
+        text_r,
+        card_y,
+        ROW_H,
+        "Write a diagnostics log",
+        if s.telemetry {
+            "Logging blocking decisions to telemetry.log"
+        } else {
+            "Off. Nothing is logged or collected"
+        },
+        theme::TEXT_DIM,
+    );
+    if toggle(
+        ui,
+        id_of("telemetry-toggle"),
+        pt(c.right() - PAD_X - 36.0, card_y + (ROW_H - 20.0) / 2.0),
+        s.telemetry,
+    ) {
+        actions.push(AppAction::SetTelemetry(!s.telemetry));
+    }
+    c.y += ROW_H;
 }
 
 fn startup_section(ui: &mut Ui, c: &mut Col, data: &SettingsData<'_>, actions: &mut Vec<AppAction>) {

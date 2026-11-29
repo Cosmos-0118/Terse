@@ -720,6 +720,10 @@ impl ControllerCtx {
                                 nav.committed_web.set(true);
                             }
                         }
+                        let restore = nav.restore_scroll.borrow_mut().take();
+                        if let (Some(wv), Some((url, y))) = (sender.as_ref(), restore) {
+                            super::controller::run_script(wv, &super::controller::restore_script(&url, y), |_| {});
+                        }
                         let (back, fwd) = nav_flags(sender.as_ref());
                         let _ = tx.send(WebEvent::NavState {
                             tab,

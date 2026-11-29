@@ -1,14 +1,20 @@
-//! Temporary diagnostics: one line per guard decision, written to `telemetry.log` in the
-//! repository root (debug builds), or to `TERSE_TELEMETRY_FILE` in any build. Set
-//! `TERSE_TELEMETRY=0` to turn it off. On every start the previous log is kept as
-//! `telemetry-<unix time>.log` (the newest 8 are retained) and a fresh `telemetry.log` begins.
+//! Opt-in diagnostics: one line per guard decision, written to `telemetry.log`. Off by default;
+//! the Settings switch (`AppSettings::telemetry`) turns it on and off at runtime.
+//!
+//! While off, nothing is formatted, written or collected: no log file is open, the page guard
+//! script is registered without its logging half, and the DevTools tap's extra domains are
+//! disabled. The log lives in the data directory (the repository root in debug builds);
+//! `TERSE_TELEMETRY_FILE` overrides the path. Each time telemetry is switched on the previous log
+//! is kept as `telemetry-<unix time>.log` (the newest 8 are retained) and a fresh
+//! `telemetry.log` begins.
 //!
 //! Line format: `+<ms since start> tab=<id> <KIND> <details>`.
 
 use std::fs::File;
 use std::io::Write;
 use std::path::PathBuf;
-use std::sync::{Mutex, OnceLock};
+use std::sync::Mutex;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 struct Sink {
@@ -16,35 +22,51 @@ struct Sink {
     start: Instant,
 }
 
-static SINK: OnceLock<Option<Mutex<Sink>>> = OnceLock::new();
+static ON: AtomicBool = AtomicBool::new(false);
+static SINK: Mutex<Option<Sink>> = Mutex::new(None);
 
-fn sink() -> Option<&'static Mutex<Sink>> {
-    SINK.get_or_init(|| {
-        if std::env::var("TERSE_TELEMETRY").is_ok_and(|v| v == "0") {
-            return None;
-        }
-        let path = std::env::var_os("TERSE_TELEMETRY_FILE").map(PathBuf::from).or_else(|| {
-            cfg!(debug_assertions)
-                .then(|| PathBuf::from(concat!(env!("CARGO_MANIFEST_DIR"), "/telemetry.log")))
-        })?;
-        archive_previous(&path);
-        let mut file = File::create(path).ok()?;
-        let epoch = SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_secs());
-        let _ = writeln!(file, "# terse telemetry, started at unix time {epoch}");
-        Some(Mutex::new(Sink { file, start: Instant::now() }))
-    })
-    .as_ref()
+fn log_path() -> PathBuf {
+    if let Some(path) = std::env::var_os("TERSE_TELEMETRY_FILE") {
+        return PathBuf::from(path);
+    }
+    if cfg!(debug_assertions) {
+        return PathBuf::from(concat!(env!("CARGO_MANIFEST_DIR"), "/telemetry.log"));
+    }
+    crate::model::storage::data_dir().join("telemetry.log")
+}
+
+/// Switches telemetry on or off. Off closes the log file and stops all collection.
+pub fn set_enabled(on: bool) {
+    let mut sink = SINK.lock().unwrap_or_else(|e| e.into_inner());
+    if !on {
+        ON.store(false, Ordering::Relaxed);
+        *sink = None;
+        return;
+    }
+    if sink.is_some() {
+        return;
+    }
+    let path = log_path();
+    archive_previous(&path);
+    let Ok(mut file) = File::create(path) else { return };
+    let epoch = SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_secs());
+    let _ = writeln!(file, "# terse telemetry, started at unix time {epoch}");
+    *sink = Some(Sink { file, start: Instant::now() });
+    ON.store(true, Ordering::Relaxed);
 }
 
 /// True when records are being written (lets callers skip building expensive details).
 pub fn enabled() -> bool {
-    sink().is_some()
+    ON.load(Ordering::Relaxed)
 }
 
 /// Appends one record. Details are only formatted when telemetry is on.
 pub fn log(tab: u64, kind: &str, details: std::fmt::Arguments) {
-    let Some(sink) = sink() else { return };
-    let Ok(mut sink) = sink.lock() else { return };
+    if !enabled() {
+        return;
+    }
+    let Ok(mut guard) = SINK.lock() else { return };
+    let Some(sink) = guard.as_mut() else { return };
     let ms = sink.start.elapsed().as_millis();
     let _ = writeln!(sink.file, "+{ms} tab={tab} {kind} {details}");
 }

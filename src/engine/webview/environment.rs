@@ -36,8 +36,17 @@ impl WebViewHost {
         let user_data_dir = crate::model::storage::data_dir().join("WebView2Profile");
         let _ = std::fs::create_dir_all(&user_data_dir);
         let user_data = HSTRING::from(user_data_dir.as_os_str());
-        let options: ICoreWebView2EnvironmentOptions =
-            CoreWebView2EnvironmentOptions::default().into();
+        let env_options = CoreWebView2EnvironmentOptions::default();
+        // Drop background subsystems a plain browser shell doesn't use (speculative prerender,
+        // on-device ML model downloads, Cast discovery). Back/forward cache and autoplay stay
+        // at Chromium defaults so page behaviour matches Chrome/Edge.
+        unsafe {
+            env_options.set_additional_browser_arguments(
+                "--disable-features=Prerender2,OptimizationGuideModelDownloading,MediaRouter,DialMediaRouteProvider"
+                    .to_string(),
+            );
+        }
+        let options: ICoreWebView2EnvironmentOptions = env_options.into();
 
         let shared = Rc::clone(&self.shared);
         let ctx = self.ctx();

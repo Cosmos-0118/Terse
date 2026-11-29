@@ -13,7 +13,7 @@ use std::rc::Rc;
 use std::cell::RefCell;
 use std::collections::HashMap;
 use std::sync::mpsc::{self, Receiver, Sender};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use webview2_com::Microsoft::Web::WebView2::Win32::{
     COREWEBVIEW2_MOVE_FOCUS_REASON_PROGRAMMATIC, ICoreWebView2_3, ICoreWebView2_8,
@@ -119,6 +119,7 @@ impl WebViewHost {
                 slots: HashMap::new(),
                 queued: Vec::new(),
                 next_popup: 0,
+                scroll: HashMap::new(),
             })),
             tx,
             rx,
@@ -161,6 +162,13 @@ impl WebViewHost {
                 }
                 return;
             }
+            let nav = Rc::new(TabNav::default());
+            // Reopening a discarded tab on the page it showed: scroll back to where it was.
+            if let Some((saved, y)) = sh.scroll.remove(&tab)
+                && page_key(&saved) == page_key(url)
+            {
+                *nav.restore_scroll.borrow_mut() = Some((saved, y));
+            }
             sh.slots.insert(
                 tab,
                 Slot {
@@ -172,7 +180,7 @@ impl WebViewHost {
                     demoted: false,
                     suspended: false,
                     source: Rc::new(RefCell::new(url.to_string())),
-                    nav: Rc::new(TabNav::default()),
+                    nav,
                 },
             );
         }
@@ -287,7 +295,9 @@ impl WebViewHost {
 
     /// Show exactly one tab (or none). Hidden tabs drop to a low memory target.
     pub fn show_only(&mut self, tab: Option<u64>) {
+        let shared = Rc::clone(&self.shared);
         let mut sh = self.shared.borrow_mut();
+        let mut shown = None;
         for (&id, slot) in sh.slots.iter_mut() {
             let visible = Some(id) == tab;
             if slot.visible == visible {
@@ -299,12 +309,34 @@ impl WebViewHost {
                 slot.hidden_since = None;
                 slot.demoted = false;
                 slot.suspended = false;
+                shown = Some(id);
             } else {
                 slot.hidden_since = Some(Instant::now());
+                // Remember where the page was scrolled, in case the tab gets discarded.
+                if let Some(live) = &slot.live
+                    && slot.nav.committed_web.get()
+                {
+                    let shared = Rc::clone(&shared);
+                    run_script(&live.webview, SCROLL_PROBE, move |json| {
+                        let mut sh = shared.borrow_mut();
+                        match parse_scroll(&json) {
+                            Some((url, y)) if y > 0.0 => {
+                                sh.scroll.insert(id, (url, y));
+                            }
+                            _ => {
+                                sh.scroll.remove(&id);
+                            }
+                        }
+                    });
+                }
             }
             if let Some(live) = &slot.live {
                 apply_visibility(live, visible);
             }
+        }
+        // A tab that is on screen again has a live page; any saved offset is stale.
+        if let Some(id) = shown {
+            sh.scroll.remove(&id);
         }
     }
 
@@ -334,54 +366,123 @@ impl WebViewHost {
         }
     }
 
-    /// Suspend tabs that have been hidden for a while (never ones playing audio).
-    pub fn maintain(&mut self) {
-        let now = Instant::now();
+    /// Apply the telemetry switch to every open tab: the page guard script is re-registered
+    /// (its logging half is only present while on; it takes effect on the next page load) and
+    /// the DevTools tap's extra domains are switched on or off. New tabs follow the switch.
+    pub fn set_telemetry(&self, on: bool) {
+        for (&tab, slot) in self.shared.borrow().slots.iter() {
+            if let Some(live) = &slot.live {
+                if slot.nav.guard_on.get() {
+                    guards::set_guard_script(&live.webview, &slot.nav, true);
+                }
+                cdp::set_tap(&live.webview, tab, on);
+            }
+        }
+    }
+
+    /// Lower the memory target of every hidden tab right away (the window was minimized).
+    pub fn trim_hidden(&mut self) {
         let mut sh = self.shared.borrow_mut();
-        for (&tab, slot) in sh.slots.iter_mut() {
-            if slot.visible || slot.suspended {
+        for slot in sh.slots.values_mut() {
+            if slot.visible || slot.demoted {
                 continue;
             }
-            let Some(since) = slot.hidden_since else { continue };
-            let hidden_for = now.duration_since(since);
-            if !slot.demoted
-                && hidden_for >= DEMOTE_AFTER
-                && let Some(live) = &slot.live
+            if let Some(live) = &slot.live
+                && !playing_audio(live)
             {
                 set_memory_level(live, false);
                 slot.demoted = true;
             }
-            if hidden_for < SUSPEND_AFTER {
-                continue;
-            }
-            let Some(live) = &slot.live else { continue };
-            unsafe {
-                if let Ok(wv8) = live.webview.cast::<ICoreWebView2_8>() {
-                    let mut playing = BOOL(0);
-                    if wv8.IsDocumentPlayingAudio(&mut playing).is_ok() && playing.as_bool() {
+        }
+    }
+
+    /// Demote, suspend and discard tabs that have been hidden for a while (never `keep`, popups
+    /// whose opener may still reference them, or ones playing audio). Discarded tabs lose their
+    /// web view and are returned so the shell can mark them unloaded; selecting one reloads it.
+    /// The second value is when `maintain` next has work to do.
+    pub fn maintain(&mut self, keep: u64) -> (Vec<u64>, Option<Duration>) {
+        let now = Instant::now();
+        let mut discard = Vec::new();
+        let mut next: Option<Duration> = None;
+        {
+            let mut sh = self.shared.borrow_mut();
+            let mut live_count = sh.slots.values().filter(|s| s.live.is_some()).count();
+            // Oldest-hidden first, so the cap evicts the least recently used tabs.
+            let mut order: Vec<u64> = sh
+                .slots
+                .iter()
+                .filter(|&(&id, s)| id != keep && !s.visible && s.live.is_some())
+                .map(|(&id, _)| id)
+                .collect();
+            order.sort_by_key(|id| sh.slots[id].hidden_since);
+            for tab in order {
+                let slot = sh.slots.get_mut(&tab).expect("slot listed above");
+                let Some(since) = slot.hidden_since else { continue };
+                let hidden_for = now.duration_since(since);
+                let Some(live) = &slot.live else { continue };
+                let over_cap = live_count > MAX_LIVE_TABS;
+                if (over_cap || hidden_for >= DISCARD_AFTER) && !slot.nav.popup_child.get() {
+                    if playing_audio(live) {
                         slot.hidden_since = Some(now);
+                    } else {
+                        live_count -= 1;
+                        discard.push(tab);
                         continue;
                     }
                 }
-                let Ok(wv3) = live.webview.cast::<ICoreWebView2_3>() else {
-                    continue;
-                };
-                slot.suspended = true;
-                let shared = Rc::clone(&self.shared);
-                let handler = TrySuspendCompletedHandler::create(Box::new(move |_, ok| {
-                    if !ok
-                        && let Ok(mut sh) = shared.try_borrow_mut()
-                        && let Some(s) = sh.slots.get_mut(&tab)
-                    {
-                        s.suspended = false;
-                        s.hidden_since = Some(Instant::now());
+                if !slot.demoted {
+                    if hidden_for >= DEMOTE_AFTER {
+                        set_memory_level(live, false);
+                        slot.demoted = true;
+                    } else {
+                        next = soonest(next, DEMOTE_AFTER - hidden_for);
                     }
-                    Ok(())
-                }));
-                let _ = wv3.TrySuspend(&handler);
+                }
+                if !slot.suspended {
+                    if hidden_for < SUSPEND_AFTER {
+                        next = soonest(next, SUSPEND_AFTER - hidden_for);
+                    } else if playing_audio(live) {
+                        slot.hidden_since = Some(now);
+                    } else if let Ok(wv3) = live.webview.cast::<ICoreWebView2_3>() {
+                        slot.suspended = true;
+                        let shared = Rc::clone(&self.shared);
+                        let handler = TrySuspendCompletedHandler::create(Box::new(move |_, ok| {
+                            if !ok
+                                && let Ok(mut sh) = shared.try_borrow_mut()
+                                && let Some(s) = sh.slots.get_mut(&tab)
+                            {
+                                s.suspended = false;
+                                s.hidden_since = Some(Instant::now());
+                            }
+                            Ok(())
+                        }));
+                        unsafe {
+                            let _ = wv3.TrySuspend(&handler);
+                        }
+                    }
+                }
+                if !slot.nav.popup_child.get() && hidden_for < DISCARD_AFTER {
+                    next = soonest(next, DISCARD_AFTER - hidden_for);
+                }
             }
         }
+        for &tab in &discard {
+            self.close(tab);
+        }
+        (discard, next)
     }
+}
+
+fn soonest(cur: Option<Duration>, d: Duration) -> Option<Duration> {
+    Some(cur.map_or(d, |c| c.min(d)))
+}
+
+fn playing_audio(live: &Live) -> bool {
+    let Ok(wv8) = live.webview.cast::<ICoreWebView2_8>() else {
+        return false;
+    };
+    let mut playing = BOOL(0);
+    unsafe { wv8.IsDocumentPlayingAudio(&mut playing).is_ok() && playing.as_bool() }
 }
 
 impl Drop for WebViewHost {
