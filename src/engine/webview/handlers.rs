@@ -20,7 +20,7 @@ use webview2_com::Microsoft::Web::WebView2::Win32::{
     COREWEBVIEW2_WEB_RESOURCE_CONTEXT_MEDIA, COREWEBVIEW2_WEB_RESOURCE_CONTEXT_SCRIPT,
     COREWEBVIEW2_WEB_RESOURCE_CONTEXT_STYLESHEET,
     COREWEBVIEW2_WEB_RESOURCE_CONTEXT_XML_HTTP_REQUEST, ICoreWebView2, ICoreWebView2_2,
-    ICoreWebView2_15, ICoreWebView2Controller, ICoreWebView2Environment,
+    ICoreWebView2_8, ICoreWebView2_15, ICoreWebView2Controller, ICoreWebView2Environment,
     ICoreWebView2WebResourceResponse, COREWEBVIEW2_NAVIGATION_KIND_NEW_DOCUMENT,
     ICoreWebView2Deferral, ICoreWebView2NavigationStartingEventArgs,
     ICoreWebView2NavigationStartingEventArgs3, ICoreWebView2NewWindowRequestedEventArgs,
@@ -30,10 +30,12 @@ use webview2_com::{
     AcceleratorKeyPressedEventHandler, AddScriptToExecuteOnDocumentCreatedCompletedHandler,
     ContainsFullScreenElementChangedEventHandler, ContentLoadingEventHandler,
     DOMContentLoadedEventHandler, DocumentTitleChangedEventHandler, FaviconChangedEventHandler,
-    GetFaviconCompletedHandler,
+    GetFaviconCompletedHandler, IsDocumentPlayingAudioChangedEventHandler,
+    IsMutedChangedEventHandler,
     NavigationCompletedEventHandler, NavigationStartingEventHandler,
     NewWindowRequestedEventHandler, SourceChangedEventHandler, WebMessageReceivedEventHandler,
-    WebResourceRequestedEventHandler, WindowCloseRequestedEventHandler, take_pwstr,
+    WebResourceRequestedEventHandler, WindowCloseRequestedEventHandler,
+    ZoomFactorChangedEventHandler, take_pwstr,
 };
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     GetKeyState, VK_CONTROL, VK_MENU, VK_SHIFT,
@@ -1129,8 +1131,58 @@ impl ControllerCtx {
                 );
             }
 
+            if let Ok(wv8) = webview.cast::<ICoreWebView2_8>() {
+                fn emit_audio(tab: u64, wv8: &ICoreWebView2_8, tx: &super::EventTx) {
+                    let mut playing = BOOL(0);
+                    let mut muted = BOOL(0);
+                    unsafe {
+                        let _ = wv8.IsDocumentPlayingAudio(&mut playing);
+                        let _ = wv8.IsMuted(&mut muted);
+                    }
+                    let _ = tx.send(WebEvent::AudioState {
+                        tab,
+                        playing: playing.as_bool(),
+                        muted: muted.as_bool(),
+                    });
+                }
+                let tx_play = self.tx.clone();
+                let wv8_play = wv8.clone();
+                let _ = wv8.add_IsDocumentPlayingAudioChanged(
+                    &IsDocumentPlayingAudioChangedEventHandler::create(Box::new(move |_, _| {
+                        emit_audio(tab, &wv8_play, &tx_play);
+                        Ok(())
+                    })),
+                    &mut token,
+                );
+                let tx_mute = self.tx.clone();
+                let wv8_mute = wv8.clone();
+                let _ = wv8.add_IsMutedChanged(
+                    &IsMutedChangedEventHandler::create(Box::new(move |_, _| {
+                        emit_audio(tab, &wv8_mute, &tx_mute);
+                        Ok(())
+                    })),
+                    &mut token,
+                );
+            }
+
             // Browser shortcuts pressed while the page has focus.
             forward_shortcuts(controller, self.tx.clone());
+
+            {
+                let tx = self.tx.clone();
+                let _ = controller.add_ZoomFactorChanged(
+                    &ZoomFactorChangedEventHandler::create(Box::new(move |sender, _| {
+                        if let Some(ctrl) = sender {
+                            let mut factor = 1.0f64;
+                            if ctrl.ZoomFactor(&mut factor).is_ok() {
+                                let _ = tx.send(WebEvent::ZoomChanged(tab, factor));
+                            }
+                        }
+                        Ok(())
+                    })),
+                    &mut token,
+                );
+            }
 
             // Clicking into the page must clear the address bar's focus ring.
             {

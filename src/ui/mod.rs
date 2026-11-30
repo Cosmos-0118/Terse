@@ -36,6 +36,14 @@ pub struct Resp {
     pub middle_clicked: bool,
 }
 
+/// Hover tooltip requested by a widget during the current frame.
+#[derive(Clone)]
+pub struct Tooltip {
+    pub id: u64,
+    pub text: String,
+    pub anchor: Rect,
+}
+
 pub struct Ui {
     pub g: Gfx,
     pub input: Input,
@@ -49,6 +57,8 @@ pub struct Ui {
     pub wake_after: Option<Duration>,
     /// Strip areas that are *not* window-drag area (tabs, buttons), refilled every frame.
     pub caption_blockers: Vec<Rect>,
+    /// Hover tooltip for the widget under the pointer, refilled every frame.
+    pub tooltip: Option<Tooltip>,
     /// Characters typed this frame while the page (not the address bar) had focus; backspace
     /// is `\u{8}` and Escape `\u{1b}`. Cleared by [`Ui::end_frame`].
     pub typed: String,
@@ -82,6 +92,7 @@ impl Ui {
             animating: false,
             wake_after: None,
             caption_blockers: Vec::new(),
+            tooltip: None,
             typed: String::new(),
             active: None,
             anims: HashMap::new(),
@@ -99,6 +110,7 @@ impl Ui {
         self.animating = false;
         self.wake_after = None;
         self.caption_blockers.clear();
+        self.tooltip = None;
         self.frame += 1;
         if self.anims.len() > ANIM_PRUNE_LEN {
             let frame = self.frame;
@@ -126,6 +138,18 @@ impl Ui {
     /// Ask for continuous display-refresh frames (spinners, progress bars, drags).
     pub fn request_animation(&mut self) {
         self.animating = true;
+    }
+
+    /// Register a hover tooltip anchored to `rect` when the pointer rests inside it.
+    pub fn tooltip(&mut self, id: u64, rect: Rect, text: impl Into<String>) {
+        let i = self.input;
+        if i.mouse_in && !i.down && self.active.is_none() && rect.contains(i.mouse) {
+            self.tooltip = Some(Tooltip {
+                id,
+                text: text.into(),
+                anchor: rect,
+            });
+        }
     }
     pub fn interact(&mut self, id: u64, rect: Rect) -> Resp {
         let i = self.input;

@@ -221,6 +221,7 @@ const SHORTCUTS: &[(&str, &[Shortcut])] = &[
             ("Next tab", &[&["Ctrl", "Tab"]]),
             ("Previous tab", &[&["Ctrl", "Shift", "Tab"]]),
             ("Go to tab 1–9", &[&["Ctrl", "1–9"]]),
+            ("Mute / unmute tab", &[&["Ctrl", "M"]]),
         ],
     ),
     (
@@ -230,6 +231,8 @@ const SHORTCUTS: &[(&str, &[Shortcut])] = &[
             ("Back", &[&["Alt", "←"]]),
             ("Forward", &[&["Alt", "→"]]),
             ("Reload", &[&["Ctrl", "R"], &["F5"]]),
+            ("Hard reload", &[&["Ctrl", "Shift", "R"]]),
+            ("Copy current URL", &[&["Ctrl", "Shift", "C"]]),
         ],
     ),
     (
@@ -237,6 +240,7 @@ const SHORTCUTS: &[(&str, &[Shortcut])] = &[
         &[
             ("Find in page", &[&["Ctrl", "F"]]),
             ("Zoom in / out", &[&["Ctrl", "+"], &["Ctrl", "−"]]),
+            ("Reset zoom", &[&["Ctrl", "0"]]),
             ("Full screen", &[&["F11"]]),
         ],
     ),
@@ -476,9 +480,6 @@ fn search_section(
         }
         let l = c.x + PAD_X + 44.0;
         row_text(ui, l, c.right() - PAD_X - 40.0, y, ROW_H, e.name(), e.domain(), theme::text_dim());
-        if on {
-            title_badge(ui, l, y, ROW_H, e.name(), true, "Default", theme::accent());
-        }
     }
 }
 

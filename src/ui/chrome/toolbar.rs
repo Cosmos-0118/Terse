@@ -43,6 +43,8 @@ pub struct ToolbarData<'a> {
     pub site_trusted: bool,
     /// A popup (`true`) or redirect (`false`) was just blocked and can still be allowed.
     pub notice: Option<bool>,
+    /// Brief status pill in the toolbar (e.g. "Copied URL").
+    pub toast: Option<&'a str>,
     pub search_engine: SearchEngine,
     pub downloads: DownloadSummary,
     /// A download finished recently and the user hasn't opened `terse://downloads` yet.
@@ -64,36 +66,52 @@ pub fn render(
     let btn_at = |left: f32, w: f32| Rect::xywh(left, cy - BTN / 2.0, w, BTN);
     let mut x = full.l + PAD;
 
-    if icon_button(ui, id_of("tb-back"), btn_at(x, BTN), tab.can_go_back, |g, c, col| {
+    let back_rect = btn_at(x, BTN);
+    let back = icon_button(ui, id_of("tb-back"), back_rect, tab.can_go_back, |g, c, col| {
         icons::arrow_left(g, c, 14.0, col)
-    })
-    .clicked
-    {
+    });
+    ui.tooltip(id_of("tb-back"), back_rect, "Back (Alt+←)");
+    if back.clicked {
         actions.push(AppAction::Back);
+    } else if back.middle_clicked {
+        actions.push(AppAction::BackInNewTab);
     }
     x += BTN + BTN_GAP;
-    if icon_button(ui, id_of("tb-fwd"), btn_at(x, BTN), tab.can_go_forward, |g, c, col| {
+    let fwd_rect = btn_at(x, BTN);
+    let fwd = icon_button(ui, id_of("tb-fwd"), fwd_rect, tab.can_go_forward, |g, c, col| {
         icons::arrow_right(g, c, 14.0, col)
-    })
-    .clicked
-    {
+    });
+    ui.tooltip(id_of("tb-fwd"), fwd_rect, "Forward (Alt+→)");
+    if fwd.clicked {
         actions.push(AppAction::Forward);
+    } else if fwd.middle_clicked {
+        actions.push(AppAction::ForwardInNewTab);
     }
     x += BTN + BTN_GAP;
     let loading = tab.loading && is_web;
-    let reload = icon_button(ui, id_of("tb-reload"), btn_at(x, BTN), is_web, |g, c, col| {
+    let reload_rect = btn_at(x, BTN);
+    let reload = icon_button(ui, id_of("tb-reload"), reload_rect, is_web, |g, c, col| {
         if loading {
             icons::close(g, c, 11.0, col);
         } else {
             icons::reload(g, c, 15.0, col);
         }
     });
+    ui.tooltip(
+        id_of("tb-reload"),
+        reload_rect,
+        if loading { "Stop" } else { "Reload (Ctrl+R)" },
+    );
     if reload.clicked {
         actions.push(if loading {
             AppAction::Stop
         } else {
             AppAction::Reload
         });
+    } else if reload.middle_clicked
+        || (!is_web && ui.input.mid_released && ui.input.mouse_in && reload_rect.contains(ui.input.mouse))
+    {
+        actions.push(AppAction::DuplicateTab);
     }
     x += BTN + GAP;
 
@@ -103,13 +121,28 @@ pub fn render(
     let dl_left = gear_left - BTN_GAP - BTN;
     let shield_w = shield_width(tab.blocked);
     let shield_left = dl_left - BTN_GAP - shield_w;
-    let pill = data.notice.filter(|_| full.w() >= 760.0);
+    let toast = data.toast.filter(|_| full.w() >= 520.0);
+    let toast_w = toast.map_or(0.0, |msg| ui.g.measure(msg, 12.0, false) + 34.0);
+    let pill = if toast.is_none() {
+        data.notice.filter(|_| full.w() >= 760.0)
+    } else {
+        None
+    };
     let pill_left = shield_left - GAP - PILL_W;
-    let field_r = if pill.is_some() { pill_left - GAP } else { shield_left - GAP };
+    let toast_left = shield_left - GAP - toast_w;
+    let field_r = if toast.is_some() {
+        toast_left - GAP
+    } else if pill.is_some() {
+        pill_left - GAP
+    } else {
+        shield_left - GAP
+    };
     let field = Rect::ltrb(x, cy - FIELD_H / 2.0, field_r.max(x + 120.0), cy + FIELD_H / 2.0);
     address_field(ui, field, omni, &data, actions);
 
-    if let Some(popup) = pill {
+    if let Some(msg) = toast {
+        toast_pill(ui, Rect::xywh(toast_left, cy - PILL_H / 2.0, toast_w, PILL_H), msg);
+    } else if let Some(popup) = pill {
         notice_pill(ui, Rect::xywh(pill_left, cy - PILL_H / 2.0, PILL_W, PILL_H), popup, actions);
     }
     shield_button(
@@ -128,13 +161,15 @@ pub fn render(
         tab.page() == Page::Downloads,
         actions,
     );
-    if icon_button(ui, id_of("tb-gear"), btn_at(gear_left, BTN), true, |g, c, col| {
+    let gear_rect = btn_at(gear_left, BTN);
+    if icon_button(ui, id_of("tb-gear"), gear_rect, true, |g, c, col| {
         icons::gear(g, c, 16.0, col)
     })
     .clicked
     {
         actions.push(AppAction::OpenSettings);
     }
+    ui.tooltip(id_of("tb-gear"), gear_rect, "Settings (Ctrl+,)");
     // Bottom hairline + smooth milestone-driven loading progress bar.
     let bottom = full.b - 0.5;
     ui.g.line(pt(full.l, bottom), pt(full.r, bottom), theme::frame(), 1.0);
@@ -179,16 +214,28 @@ fn address_field(
 ) {
     let tab = data.tab;
     let page = tab.page();
+    let editing = omni.editing;
+    let show_zoom = page == Page::Web && !editing && tab.is_zoomed() && rect.w() >= 180.0;
+    let zoom_layout = show_zoom.then(|| {
+        let label = format!("{}%", tab.zoom_percent());
+        let w = (ui.g.measure(&label, 11.5, false) + 14.0).max(40.0);
+        let h = 22.0;
+        let r = Rect::xywh(rect.r - 6.0 - w, rect.center().y - h / 2.0, w, h);
+        (label, r)
+    });
+    let zoom_id = id_of("tb-zoom");
+    let zoom_resp = zoom_layout.as_ref().map(|(_, r)| ui.interact(zoom_id, *r));
+
     let id = id_of("tb-omnibox");
     let resp = ui.interact(id, rect);
-    let editing = omni.editing;
-    let h = ui.anim(id, (resp.hovered || editing) as u8 as f32, 0.14);
+    let zoom_hovered = zoom_resp.is_some_and(|r| r.hovered);
+    let h = ui.anim(id, ((resp.hovered && !zoom_hovered) || editing) as u8 as f32, 0.14);
 
     ui.g.fill_rect(rect, FIELD_H / 2.0, theme::field().lerp(theme::field_hover(), h));
     if editing {
         ui.g.stroke_rect(rect, FIELD_H / 2.0, theme::accent(), 1.5);
     }
-    if resp.clicked && !editing {
+    if resp.clicked && !editing && !zoom_hovered {
         actions.push(AppAction::BeginEdit);
     }
 
@@ -218,7 +265,10 @@ fn address_field(
         _ => icons::search(&mut ui.g, icon_c, 14.0, theme::text_dim()),
     }
 
-    let text_rect = Rect::ltrb(text_left, rect.t, rect.r - 14.0, rect.b);
+    let text_right = zoom_layout
+        .as_ref()
+        .map_or(rect.r - 14.0, |(_, r)| r.l - 8.0);
+    let text_rect = Rect::ltrb(text_left, rect.t, text_right, rect.b);
     omni.text_rect = Rect::ltrb(
         text_left,
         rect.center().y - EDIT_H / 2.0,
@@ -241,6 +291,19 @@ fn address_field(
             ui.g.text_ex(text_rect, &shown, TEXT_SIZE, theme::text(), Align::Left, false, true);
         }
     }
+    if let (Some((label, zrect)), Some(zresp)) = (zoom_layout, zoom_resp) {
+        let (zh, zp) = ui.hover_press(zoom_id, &zresp);
+        ui.g.fill_rect(zrect, zrect.h() / 2.0, theme::chip().lerp(theme::chip_hover(), zh));
+        if zp > 0.0 {
+            ui.g.fill_rect(zrect, zrect.h() / 2.0, wash(1.0, zp));
+        }
+        let col = theme::text_dim().lerp(theme::text(), zh);
+        ui.g.text_ex(zrect, &label, 11.5, col, Align::Center, false, true);
+        ui.tooltip(zoom_id, zrect, "Reset zoom (Ctrl+0)");
+        if zresp.clicked {
+            actions.push(AppAction::ResetZoom);
+        }
+    }
 }
 
 fn shield_width(blocked: u64) -> f32 {
@@ -253,6 +316,15 @@ fn shield_width(blocked: u64) -> f32 {
 
 const PILL_W: f32 = 296.0;
 const PILL_H: f32 = 28.0;
+
+/// Brief confirmation pill (e.g. "Copied URL") in the toolbar.
+fn toast_pill(ui: &mut Ui, rect: Rect, msg: &str) {
+    ui.g.fill_rect(rect, rect.h() / 2.0, theme::chip());
+    ui.g.stroke_rect(rect, rect.h() / 2.0, theme::border(), 1.0);
+    icons::check(&mut ui.g, pt(rect.l + 14.0, rect.center().y), 11.0, theme::accent());
+    let text = Rect::ltrb(rect.l + 24.0, rect.t, rect.r - 10.0, rect.b);
+    ui.g.text_ex(text, msg, 12.0, theme::text(), Align::Left, false, true);
+}
 
 /// "Blocked redirect · Allow once · Trust site": the way back from a false positive.
 fn notice_pill(ui: &mut Ui, rect: Rect, popup: bool, actions: &mut Vec<AppAction>) {
@@ -304,6 +376,16 @@ fn shield_button(
             AppAction::ToggleAdblock
         });
     }
+    let tip = if trusted {
+        "Shields paused for this site".to_string()
+    } else if on && blocked > 0 {
+        format!("Shields up · {blocked} blocked")
+    } else if on {
+        "Shields up".to_string()
+    } else {
+        "Shields down".to_string()
+    };
+    ui.tooltip(id, rect, tip);
 }
 fn downloads_button(
     ui: &mut Ui,
@@ -315,6 +397,7 @@ fn downloads_button(
 ) {
     let id = id_of("tb-downloads");
     let resp = ui.interact(id, rect);
+    ui.tooltip(id, rect, "Downloads (Ctrl+J)");
     let (h, p) = ui.hover_press(id, &resp);
     if on_page {
         ui.g.fill_rect(rect, BTN / 2.0, theme::selected());

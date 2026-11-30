@@ -130,43 +130,17 @@ pub fn render(
         let cy = line_y;
         let show_close = active_tab || hovered || tab_w >= 110.0;
         let compact = tab_w < 64.0;
-        let icon_c = if compact && !show_close {
+        let has_audio = tab.page() == Page::Web && (tab.playing_audio || tab.muted);
+        let has_close = show_close && !(compact && !active_tab);
+        let icon_c = if compact && !has_close {
             pt(rect.center().x, cy)
         } else {
             pt(rect.l + 20.0, cy)
         };
 
-        // Icon: spinner while loading, else favicon, else a placeholder.
-        if tab.loading && tab.page() == Page::Web {
-            icons::spinner(&mut ui.g, icon_c, 14.0, theme::accent(), ui.time);
-            ui.request_animation();
-        } else {
-            match tab.page() {
-                Page::NewTab => icons::app_icon(&mut ui.g, Rect::center_size(icon_c, 16.0, 16.0)),
-                Page::Settings => icons::gear(&mut ui.g, icon_c, 14.0, theme::text_dim()),
-                Page::History => icons::clock(&mut ui.g, icon_c, 14.0, theme::text_dim()),
-                Page::Downloads => icons::download(&mut ui.g, icon_c, 14.0, theme::text_dim()),
-                Page::Editor => icons::pencil(&mut ui.g, icon_c, 14.0, theme::text_dim()),
-                Page::Web => {
-                    let icon = tab.favicon_url.as_deref().and_then(|u| favicons.get(u).map(|i| (u, i)));
-                    match icon {
-                        Some((url, icon)) => ui.g.image(
-                            url,
-                            icon.w,
-                            icon.h,
-                            &icon.rgba,
-                            Rect::center_size(icon_c, 16.0, 16.0),
-                        ),
-                        None => icons::letter_badge(&mut ui.g, icon_c, 16.0, &tab.fallback_title()),
-                    }
-                }
-            }
-        }
-
         // Close button (registered before the tab so it wins presses over it).
         let close_rect = Rect::center_size(pt(rect.r - 18.0, cy), 20.0, 20.0);
         let mut close_clicked = false;
-        let has_close = show_close && !(compact && !active_tab);
         if has_close {
             let cid = id_of(("tab-close", tab.id));
             let close = ui.interact(cid, close_rect);
@@ -179,27 +153,112 @@ pub fn render(
             close_clicked = close.clicked;
         }
 
+        // Audio / mute button (registered before the tab so clicking mutes without selecting).
+        let mut mute_clicked = false;
+        let audio_in_icon_slot = compact && has_audio;
+        let mute_rect = if has_audio {
+            if audio_in_icon_slot {
+                Some(Rect::center_size(icon_c, 20.0, 20.0))
+            } else {
+                let mx = if has_close { close_rect.l - 11.0 } else { rect.r - 18.0 };
+                Some(Rect::center_size(pt(mx, cy), 20.0, 20.0))
+            }
+        } else {
+            None
+        };
+        if let Some(mrect) = mute_rect {
+            let mid = id_of(("tab-mute", tab.id));
+            let mute = ui.interact(mid, mrect);
+            let (mh, mp) = ui.hover_press(mid, &mute);
+            if mh > 0.0 {
+                ui.g.fill_circle(mrect.center(), 10.0, wash(mh, mp * 1.6));
+            }
+            let base = if tab.muted { theme::text_dim() } else { theme::accent() };
+            let col = base.lerp(theme::text(), mh * 0.45);
+            if tab.muted {
+                icons::volume_muted(&mut ui.g, mrect.center(), 12.0, col);
+            } else {
+                icons::volume_on(&mut ui.g, mrect.center(), 12.0, col);
+            }
+            mute_clicked = mute.clicked;
+        }
+
+        // Icon: spinner while loading, else favicon, else a placeholder.
+        if !audio_in_icon_slot {
+            if tab.loading && tab.page() == Page::Web {
+                icons::spinner(&mut ui.g, icon_c, 14.0, theme::accent(), ui.time);
+                ui.request_animation();
+            } else {
+                match tab.page() {
+                    Page::NewTab => icons::app_icon(&mut ui.g, Rect::center_size(icon_c, 16.0, 16.0)),
+                    Page::Settings => icons::gear(&mut ui.g, icon_c, 14.0, theme::text_dim()),
+                    Page::History => icons::clock(&mut ui.g, icon_c, 14.0, theme::text_dim()),
+                    Page::Downloads => icons::download(&mut ui.g, icon_c, 14.0, theme::text_dim()),
+                    Page::Editor => icons::pencil(&mut ui.g, icon_c, 14.0, theme::text_dim()),
+                    Page::Web => {
+                        let icon = tab.favicon_url.as_deref().and_then(|u| favicons.get(u).map(|i| (u, i)));
+                        match icon {
+                            Some((url, icon)) => ui.g.image(
+                                url,
+                                icon.w,
+                                icon.h,
+                                &icon.rgba,
+                                Rect::center_size(icon_c, 16.0, 16.0),
+                            ),
+                            None => icons::letter_badge(&mut ui.g, icon_c, 16.0, &tab.fallback_title()),
+                        }
+                    }
+                }
+            }
+        }
+
         // Title, truncated with an ellipsis.
         let text_left = icon_c.x + 14.0;
-        let text_right = if has_close {
+        let text_right = if let Some(mrect) = mute_rect.filter(|_| !audio_in_icon_slot) {
+            mrect.l - 3.0
+        } else if has_close {
             close_rect.l - 4.0
         } else {
             rect.r - 10.0
         };
-        if !compact && text_right - text_left > 8.0 {
+        let title = tab.display_title();
+        let avail_text_w = (text_right - text_left).max(0.0);
+        let truncated = compact || ui.g.measure(title, 12.5, false) > avail_text_w;
+        if !compact && avail_text_w > 8.0 {
             let col = if active_tab {
                 theme::text()
             } else {
                 theme::text_dim().lerp(theme::text(), h)
             };
             let r = Rect::ltrb(text_left, cy - 12.0, text_right, cy + 12.0);
-            ui.g.text_ex(r, tab.display_title(), 12.5, col, Align::Left, false, true);
+            ui.g.text_ex(r, title, 12.5, col, Align::Left, false, true);
+        }
+        if truncated {
+            ui.tooltip(tab_id, rect, title);
+        }
+        if let Some(mrect) = mute_rect {
+            let label = match (tab.muted, active_tab) {
+                (true, true) => "Unmute tab (Ctrl+M)",
+                (true, false) => "Unmute tab",
+                (false, true) => "Mute tab (Ctrl+M)",
+                (false, false) => "Mute tab",
+            };
+            ui.tooltip(id_of(("tab-mute", tab.id)), mrect, label);
+        }
+        if has_close {
+            ui.tooltip(
+                id_of(("tab-close", tab.id)),
+                close_rect,
+                if active_tab { "Close tab (Ctrl+W)" } else { "Close tab" },
+            );
         }
 
         // Interaction.
         let resp = ui.interact(tab_id, rect);
         if close_clicked || resp.middle_clicked {
             actions.push(AppAction::CloseTab(tab.id));
+        } else if mute_clicked {
+            actions.push(AppAction::ToggleMuteTab(tab.id));
         } else if resp.just_pressed {
             if !active_tab {
                 actions.push(AppAction::SelectTab(tab.id));
@@ -229,6 +288,7 @@ pub fn render(
     {
         actions.push(AppAction::NewTab);
     }
+    ui.tooltip(id_of("new-tab"), plus_rect, "New tab (Ctrl+T)");
     ui.caption_blockers.push(plus_rect);
 
     // Window caption buttons.
@@ -266,6 +326,16 @@ pub fn render(
                 _ => AppAction::CloseWindow,
             });
         }
+        ui.tooltip(
+            id,
+            rect,
+            match i {
+                0 => "Minimize",
+                1 if maximized => "Restore",
+                1 => "Maximize",
+                _ => "Close",
+            },
+        );
         ui.caption_blockers.push(rect);
     }
 }

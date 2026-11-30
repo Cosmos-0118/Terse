@@ -37,6 +37,7 @@ use crate::model::shortcuts;
 use crate::ui::chrome::tabstrip;
 use crate::ui::{Ui, theme};
 use super::edit_box::{create_edit, ctl_color_edit, make_font, mods, set_edit_bg};
+use super::tooltip::TooltipPopup;
 use super::wake::{
     WM_APP_ANIM, WM_APP_EDIT_BLUR, WM_APP_EDIT_ENTER, WM_APP_EDIT_ESC, WM_APP_KEY, WM_APP_WAKE,
 };
@@ -168,6 +169,7 @@ struct Shell {
     app: TerseApp,
     edit: HWND,
     edit_font: HFONT,
+    tooltip: TooltipPopup,
     tracking: bool,
     minimized: bool,
     pacer: AnimPacer,
@@ -324,6 +326,7 @@ pub fn run(rt: Handle) -> i32 {
             return 2;
         };
         let (edit, edit_font) = create_edit(hwnd, hinst, dpi);
+        let tooltip = TooltipPopup::new(hwnd, hinst, dpi);
         let app = TerseApp::new(hwnd.0 as isize, rt);
         let shell = Shell {
             hwnd,
@@ -331,6 +334,7 @@ pub fn run(rt: Handle) -> i32 {
             app,
             edit,
             edit_font,
+            tooltip,
             tracking: false,
             minimized: false,
             pacer: AnimPacer::new(hwnd),
@@ -401,6 +405,14 @@ impl Shell {
         drop(_p);
         // Only now move / show / hide the native web views: the new frame is already presented.
         self.app.sync_webviews(&mut self.ui);
+        if self.minimized || self.app.omni.editing {
+            self.tooltip.hide();
+        } else if let Some(delay) =
+            self.tooltip
+                .sync(self.hwnd, self.ui.tooltip.as_ref(), self.scale())
+        {
+            self.ui.request_frame_after(delay);
+        }
         let i = self.ui.input;
         // Clicks may change app state after the frame was drawn, so repaint once more. Wheel
         // and hover are already reflected in the frame that consumed them.
@@ -667,6 +679,7 @@ impl Shell {
                 );
             }
             self.ui.g.set_dpi(dpi);
+            self.tooltip.set_dpi(dpi);
             let new_font = make_font(dpi);
             SendMessageW(self.edit, WM_SETFONT, Some(WPARAM(new_font.0 as usize)), Some(LPARAM(1)));
             let _ = DeleteObject(self.edit_font.into());
@@ -720,6 +733,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             }
             WM_SIZE => {
                 with_shell(|s| {
+                    s.tooltip.hide();
                     if wp.0 as u32 == SIZE_MINIMIZED {
                         s.minimized = true;
                         s.pacer.set_active(false);
@@ -768,10 +782,21 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                 });
                 DefWindowProcW(hwnd, msg, wp, lp)
             }
+            WM_MOVE => {
+                with_shell(|s| s.tooltip.hide());
+                DefWindowProcW(hwnd, msg, wp, lp)
+            }
+            WM_ACTIVATE => {
+                if (wp.0 & 0xFFFF) as u32 == WA_INACTIVE {
+                    with_shell(|s| s.tooltip.hide());
+                }
+                DefWindowProcW(hwnd, msg, wp, lp)
+            }
             WM_MOUSELEAVE => {
                 with_shell(|s| {
                     s.tracking = false;
                     s.ui.input.mouse_in = false;
+                    s.tooltip.hide();
                     invalidate(hwnd);
                 });
                 LRESULT(0)
@@ -781,6 +806,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                 let _ = SetFocus(Some(hwnd));
                 SetCapture(hwnd);
                 with_shell(|s| {
+                    s.tooltip.hide();
                     s.set_mouse(lp);
                     s.ui.input.down = true;
                     s.ui.input.pressed = true;
@@ -806,6 +832,48 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                 });
                 LRESULT(0)
             }
+            WM_XBUTTONDOWN => {
+                let xbtn = ((wp.0 >> 16) & 0xFFFF) as u16;
+                let action = match xbtn {
+                    XBUTTON1 => Some(AppAction::Back),
+                    XBUTTON2 => Some(AppAction::Forward),
+                    _ => None,
+                };
+                if let Some(a) = action {
+                    with_shell(|s| {
+                        s.app.handle_action(a);
+                        s.apply_cmds();
+                        invalidate(hwnd);
+                    });
+                    LRESULT(1)
+                } else {
+                    DefWindowProcW(hwnd, msg, wp, lp)
+                }
+            }
+            WM_APPCOMMAND => {
+                const APPCOMMAND_BROWSER_BACKWARD: u32 = 1;
+                const APPCOMMAND_BROWSER_FORWARD: u32 = 2;
+                const APPCOMMAND_BROWSER_REFRESH: u32 = 3;
+                const APPCOMMAND_BROWSER_STOP: u32 = 4;
+                let cmd = ((lp.0 >> 16) & 0x0FFF) as u32;
+                let action = match cmd {
+                    APPCOMMAND_BROWSER_BACKWARD => Some(AppAction::Back),
+                    APPCOMMAND_BROWSER_FORWARD => Some(AppAction::Forward),
+                    APPCOMMAND_BROWSER_REFRESH => Some(AppAction::Reload),
+                    APPCOMMAND_BROWSER_STOP => Some(AppAction::Stop),
+                    _ => None,
+                };
+                if let Some(a) = action {
+                    with_shell(|s| {
+                        s.app.handle_action(a);
+                        s.apply_cmds();
+                        invalidate(hwnd);
+                    });
+                    LRESULT(1)
+                } else {
+                    DefWindowProcW(hwnd, msg, wp, lp)
+                }
+            }
             WM_MOUSEWHEEL => {
                 let delta = ((wp.0 >> 16) & 0xFFFF) as u16 as i16 as f32;
                 with_shell(|s| {
@@ -815,6 +883,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                 LRESULT(0)
             }
             WM_KEYDOWN | WM_SYSKEYDOWN => {
+                with_shell(|s| s.tooltip.hide());
                 let (ctrl, shift, alt) = mods();
                 let handled = with_shell(|s| s.run_shortcut(wp.0 as u32, ctrl, shift, alt)).unwrap_or(false);
                 if handled {

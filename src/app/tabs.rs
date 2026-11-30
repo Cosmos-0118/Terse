@@ -126,6 +126,21 @@ impl TerseApp {
             url
         };
         let id = self.active;
+        let new_page = Page::of(&url);
+        if let Some(tab) = self.tab_mut(id) {
+            let prev_page = tab.page();
+            if tab.url != url && (prev_page != Page::Web || new_page != Page::Web) {
+                let prev = tab.url.clone();
+                tab.back_stack.push(prev);
+            }
+            tab.fwd_stack.clear();
+        }
+        self.load_url_in_active(url);
+    }
+
+    /// Loads `url` into the active tab without touching its native back/forward stacks.
+    fn load_url_in_active(&mut self, url: String) {
+        let id = self.active;
         let page = Page::of(&url);
         let Some(tab) = self.tab_mut(id) else { return };
         tab.url = url.clone();
@@ -135,14 +150,103 @@ impl TerseApp {
             tab.loading = true;
             tab.load.start();
             tab.title = tab.fallback_title();
+            tab.sync_nav_flags();
             self.init_error = None;
             self.webview.navigate(id, &url);
             self.webview.focus(id);
         } else {
+            let back_stack = std::mem::take(&mut tab.back_stack);
+            let fwd_stack = std::mem::take(&mut tab.fwd_stack);
             *tab = Tab::new(id, &url);
+            tab.back_stack = back_stack;
+            tab.fwd_stack = fwd_stack;
+            tab.sync_nav_flags();
             self.webview.close(id);
         }
         self.session_dirty = true;
+    }
+
+    pub(super) fn go_back(&mut self) {
+        let id = self.active;
+        let use_web = self
+            .tabs
+            .iter()
+            .find(|t| t.id == id)
+            .is_some_and(|t| t.page() == Page::Web && t.web_can_go_back);
+        if use_web {
+            self.webview.go_back(id);
+            return;
+        }
+        let target = self.tab_mut(id).and_then(|t| {
+            let prev = t.back_stack.pop()?;
+            let cur = t.url.clone();
+            t.fwd_stack.push(cur);
+            Some(prev)
+        });
+        if let Some(url) = target {
+            self.load_url_in_active(url);
+        }
+    }
+
+    pub(super) fn go_forward(&mut self) {
+        let id = self.active;
+        let use_web = self
+            .tabs
+            .iter()
+            .find(|t| t.id == id)
+            .is_some_and(|t| t.page() == Page::Web && t.web_can_go_forward);
+        if use_web {
+            self.webview.go_forward(id);
+            return;
+        }
+        let target = self.tab_mut(id).and_then(|t| {
+            let next = t.fwd_stack.pop()?;
+            let cur = t.url.clone();
+            t.back_stack.push(cur);
+            Some(next)
+        });
+        if let Some(url) = target {
+            self.load_url_in_active(url);
+        }
+    }
+
+    pub(super) fn back_in_new_tab(&mut self) {
+        let id = self.active;
+        let Some(tab) = self.tabs.iter().find(|t| t.id == id) else {
+            return;
+        };
+        if tab.page() == Page::Web && tab.web_can_go_back {
+            self.webview.open_history_entry_in_new_tab(id, -1);
+        } else if let Some(url) = tab.back_stack.last().cloned() {
+            let at = self.active_index() + 1;
+            self.open_tab(&url, at);
+        }
+    }
+
+    pub(super) fn forward_in_new_tab(&mut self) {
+        let id = self.active;
+        let Some(tab) = self.tabs.iter().find(|t| t.id == id) else {
+            return;
+        };
+        if tab.page() == Page::Web && tab.web_can_go_forward {
+            self.webview.open_history_entry_in_new_tab(id, 1);
+        } else if let Some(url) = tab.fwd_stack.last().cloned() {
+            let at = self.active_index() + 1;
+            self.open_tab(&url, at);
+        }
+    }
+
+    pub(super) fn duplicate_active_tab(&mut self) {
+        let Some(url) = self
+            .tabs
+            .iter()
+            .find(|t| t.id == self.active)
+            .map(|t| t.url.clone())
+        else {
+            return;
+        };
+        let at = self.active_index() + 1;
+        self.open_tab(&url, at);
     }
 
     /// Show an internal page (settings, history, ...): reuse its tab if it is already open.

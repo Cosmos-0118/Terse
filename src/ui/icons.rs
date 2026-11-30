@@ -351,6 +351,45 @@ pub fn check(g: &mut Gfx, c: Pt, s: f32, col: Color) {
     );
 }
 
+/// Speaker with sound waves (tab playing audio).
+pub fn volume_on(g: &mut Gfx, c: Pt, s: f32, col: Color) {
+    let u = s / 16.0;
+    let p = |x: f32, y: f32| pt(c.x + x * u, c.y + y * u);
+    g.polygon_fill(
+        &[
+            p(-6.5, -2.2),
+            p(-3.4, -2.2),
+            p(0.2, -5.2),
+            p(0.2, 5.2),
+            p(-3.4, 2.2),
+            p(-6.5, 2.2),
+        ],
+        col,
+    );
+    let wave_c = p(0.8, 0.0);
+    g.polyline(&arc(wave_c, 2.6 * u, -0.75, 0.75, 10), col, 1.35);
+    g.polyline(&arc(wave_c, 5.2 * u, -0.82, 0.82, 12), col, 1.35);
+}
+
+/// Speaker with a slash (tab muted).
+pub fn volume_muted(g: &mut Gfx, c: Pt, s: f32, col: Color) {
+    let u = s / 16.0;
+    let p = |x: f32, y: f32| pt(c.x + x * u, c.y + y * u);
+    g.polygon_fill(
+        &[
+            p(-6.5, -2.2),
+            p(-3.4, -2.2),
+            p(0.2, -5.2),
+            p(0.2, 5.2),
+            p(-3.4, 2.2),
+            p(-6.5, 2.2),
+        ],
+        col,
+    );
+    g.line(p(2.4, -2.4), p(6.6, 2.4), col, 1.45);
+    g.line(p(6.6, -2.4), p(2.4, 2.4), col, 1.45);
+}
+
 /// File icon tailored to a download category.
 pub fn file_category(g: &mut Gfx, c: Pt, s: f32, col: Color, cat: crate::model::downloads::FileCategory) {
     use crate::model::downloads::FileCategory;

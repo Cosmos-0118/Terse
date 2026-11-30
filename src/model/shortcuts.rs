@@ -12,9 +12,13 @@ pub enum Shortcut {
     SelectTab(usize),
     LastTab,
     Reload,
+    HardReload,
+    CopyUrl,
     Back,
     Forward,
     ToggleFullscreen,
+    ToggleMute,
+    ResetZoom,
     OpenSettings,
     OpenHistory,
     OpenDownloads,
@@ -27,7 +31,9 @@ pub fn from_virtual_key(vk: u32, ctrl: bool, shift: bool, alt: bool) -> Option<S
     const VK_TAB: u32 = 0x09;
     const VK_PRIOR: u32 = 0x21; // Page Up
     const VK_NEXT: u32 = 0x22; // Page Down
+    const VK_NUMPAD0: u32 = 0x60;
     const VK_F4: u32 = 0x73;
+    const VK_F5: u32 = 0x74;
     const VK_F6: u32 = 0x75;
     const VK_F11: u32 = 0x7A;
     const VK_OEM_COMMA: u32 = 0xBC;
@@ -45,6 +51,8 @@ pub fn from_virtual_key(vk: u32, ctrl: bool, shift: bool, alt: bool) -> Option<S
         _ if !ctrl => None,
         _ if letter(b'T') && shift => Some(Shortcut::ReopenClosedTab),
         _ if letter(b'T') => Some(Shortcut::NewTab),
+        _ if (letter(b'R') && shift) || (vk == VK_F5 && !shift) => Some(Shortcut::HardReload),
+        _ if letter(b'C') && shift => Some(Shortcut::CopyUrl),
         // Ctrl+Shift+<these> belong to web apps (editors, DevTools), so only match unshifted.
         _ if (letter(b'W') || vk == VK_F4) && !shift => Some(Shortcut::CloseTab),
         _ if (letter(b'L') || letter(b'K') || letter(b'E')) && !shift => {
@@ -55,12 +63,14 @@ pub fn from_virtual_key(vk: u32, ctrl: bool, shift: bool, alt: bool) -> Option<S
         _ if vk == VK_NEXT && !shift => Some(Shortcut::NextTab),
         _ if vk == VK_PRIOR && !shift => Some(Shortcut::PrevTab),
         _ if vk == VK_OEM_COMMA && !shift => Some(Shortcut::OpenSettings),
+        _ if letter(b'M') && !shift => Some(Shortcut::ToggleMute),
         _ if letter(b'H') && !shift => Some(Shortcut::OpenHistory),
         _ if letter(b'J') && !shift => Some(Shortcut::OpenDownloads),
         _ if (b'1' as u32..=b'8' as u32).contains(&vk) && !shift => {
             Some(Shortcut::SelectTab((vk - b'1' as u32) as usize))
         }
         _ if vk == b'9' as u32 && !shift => Some(Shortcut::LastTab),
+        _ if (vk == b'0' as u32 || vk == VK_NUMPAD0) && !shift => Some(Shortcut::ResetZoom),
         _ => None,
     }
 }
@@ -117,6 +127,30 @@ mod tests {
         assert_eq!(
             from_virtual_key(b'J' as u32, true, false, false),
             Some(Shortcut::OpenDownloads)
+        );
+        assert_eq!(
+            from_virtual_key(b'M' as u32, true, false, false),
+            Some(Shortcut::ToggleMute)
+        );
+        assert_eq!(
+            from_virtual_key(b'0' as u32, true, false, false),
+            Some(Shortcut::ResetZoom)
+        );
+        assert_eq!(
+            from_virtual_key(0x60, true, false, false),
+            Some(Shortcut::ResetZoom)
+        );
+        assert_eq!(
+            from_virtual_key(b'R' as u32, true, true, false),
+            Some(Shortcut::HardReload)
+        );
+        assert_eq!(
+            from_virtual_key(0x74, true, false, false),
+            Some(Shortcut::HardReload)
+        );
+        assert_eq!(
+            from_virtual_key(b'C' as u32, true, true, false),
+            Some(Shortcut::CopyUrl)
         );
         assert_eq!(from_virtual_key(b'T' as u32, false, false, false), None);
         assert_eq!(from_virtual_key(b'C' as u32, true, false, false), None);

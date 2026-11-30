@@ -5,5 +5,6 @@ pub mod clock;
 pub mod edit_box;
 pub mod filedialog;
 pub mod gfx;
+pub mod tooltip;
 pub mod wake;
 pub mod window;

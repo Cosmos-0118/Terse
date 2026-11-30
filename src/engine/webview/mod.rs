@@ -76,6 +76,12 @@ pub enum WebEvent {
         url: String,
     },
     Fullscreen(bool),
+    AudioState {
+        tab: u64,
+        playing: bool,
+        muted: bool,
+    },
+    ZoomChanged(u64, f64),
     CloseRequested(u64),
     Shortcut(Shortcut),
     /// The page took keyboard focus (e.g. the user clicked into it).
@@ -340,6 +346,13 @@ impl WebViewHost {
         });
     }
 
+    pub fn open_history_entry_in_new_tab(&self, tab: u64, delta: isize) {
+        let tx = self.tx.clone();
+        self.with_live(tab, |l| {
+            cdp::open_history_entry_in_new_tab(&l.webview, delta, tx);
+        });
+    }
+
     pub fn reload(&self, tab: u64) {
         self.mark_host_nav(tab);
         self.with_live(tab, |l| unsafe {
@@ -347,9 +360,32 @@ impl WebViewHost {
         });
     }
 
+    pub fn hard_reload(&self, tab: u64) {
+        self.mark_host_nav(tab);
+        self.with_live(tab, |l| {
+            cdp::hard_reload(&l.webview);
+        });
+    }
+
     pub fn stop(&self, tab: u64) {
         self.with_live(tab, |l| unsafe {
             let _ = l.webview.Stop();
+        });
+    }
+
+    pub fn set_muted(&self, tab: u64, muted: bool) {
+        self.with_live(tab, |l| {
+            if let Ok(wv8) = l.webview.cast::<ICoreWebView2_8>() {
+                unsafe {
+                    let _ = wv8.SetIsMuted(muted);
+                }
+            }
+        });
+    }
+
+    pub fn set_zoom(&self, tab: u64, factor: f64) {
+        self.with_live(tab, |l| unsafe {
+            let _ = l.controller.SetZoomFactor(factor);
         });
     }
 

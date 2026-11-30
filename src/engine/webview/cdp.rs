@@ -833,6 +833,49 @@ fn on_event(wv: &ICoreWebView2, tab: u64, name: &str, session: &str, v: &Value, 
         }
     }
 }
+/// Reloads a web view ignoring the HTTP cache via CDP `Page.reload`.
+pub(super) fn hard_reload(webview: &ICoreWebView2) {
+    let m = HSTRING::from("Page.reload");
+    let p = HSTRING::from(r#"{"ignoreCache":true}"#);
+    let done = CallDevToolsProtocolMethodCompletedHandler::create(Box::new(|_, _| Ok(())));
+    unsafe {
+        if webview
+            .CallDevToolsProtocolMethod(PCWSTR(m.as_ptr()), PCWSTR(p.as_ptr()), &done)
+            .is_err()
+        {
+            let _ = webview.Reload();
+        }
+    }
+}
+
+/// Queries the tab's Chromium navigation history via CDP and opens the entry at
+/// `currentIndex + delta` (e.g. `-1` for Back, `+1` for Forward) in a new tab.
+pub(super) fn open_history_entry_in_new_tab(webview: &ICoreWebView2, delta: isize, tx: EventTx) {
+    let m = HSTRING::from("Page.getNavigationHistory");
+    let p = HSTRING::from("{}");
+    let done = CallDevToolsProtocolMethodCompletedHandler::create(Box::new(move |res, out| {
+        if res.is_ok()
+            && let Ok(v) = serde_json::from_str::<Value>(&out)
+            && let Some(cur) = v.get("currentIndex").and_then(Value::as_i64)
+            && let Ok(target) = usize::try_from(cur + delta as i64)
+            && let Some(url) = v
+                .get("entries")
+                .and_then(Value::as_array)
+                .and_then(|arr| arr.get(target))
+                .and_then(|e| e.get("url"))
+                .and_then(Value::as_str)
+            && !url.is_empty()
+            && url != "about:blank"
+        {
+            let _ = tx.send(WebEvent::OpenInNewTab(url.to_string()));
+        }
+        Ok(())
+    }));
+    unsafe {
+        let _ = webview.CallDevToolsProtocolMethod(PCWSTR(m.as_ptr()), PCWSTR(p.as_ptr()), &done);
+    }
+}
+
 /// Targets owned by Chromium/Edge itself (PDF viewer extension, MimeHandlerView guest, internal
 /// pages) rather than web content. Attaching CDP `Fetch` / `AutoAttach` to them breaks rendering.
 fn is_internal_target(kind: &str, url: &str) -> bool {

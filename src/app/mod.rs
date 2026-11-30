@@ -41,6 +41,8 @@ pub const RESIZE_MARGIN: f32 = 4.0;
 
 /// How long the "Blocked ... Allow once" chip stays in the toolbar.
 const NOTICE_TTL: std::time::Duration = std::time::Duration::from_secs(12);
+/// How long transient toolbar toasts (e.g. "Copied URL") stay visible.
+const TOAST_TTL: std::time::Duration = std::time::Duration::from_secs(2);
 
 /// The most recent popup or redirect the shield cancelled, so it can be allowed.
 struct Notice {
@@ -67,6 +69,7 @@ struct PendingSync {
 pub struct TerseApp {
     rt: Handle,
     notice: Option<Notice>,
+    toast: Option<(String, Instant)>,
     shield: Rc<AdblockShield>,
     pub webview: WebViewHost,
     favicons: FaviconCache,
@@ -169,6 +172,7 @@ impl TerseApp {
         shield.set_disabled_sites(settings.shield_off_sites.clone());
         let mut app = Self {
             notice: None,
+            toast: None,
             favicons: FaviconCache::new(rt.clone(), waker),
             rt,
             shield,
@@ -341,8 +345,12 @@ impl TerseApp {
                             }
                             t.loading = loading;
                         }
-                        t.can_go_back = can_go_back;
-                        t.can_go_forward = can_go_forward;
+                        t.web_can_go_back = can_go_back;
+                        t.web_can_go_forward = can_go_forward;
+                        if loading == Some(true) && !can_go_forward {
+                            t.fwd_stack.clear();
+                        }
+                        t.sync_nav_flags();
                     }
                 }
                 WebEvent::ContentLoading(id) => {
@@ -396,6 +404,17 @@ impl TerseApp {
                     self.open_popup_tab(tab, opener, &url);
                 }
                 WebEvent::Fullscreen(on) => self.set_fullscreen(on),
+                WebEvent::AudioState { tab, playing, muted } => {
+                    if let Some(t) = self.tab_mut(tab) {
+                        t.playing_audio = playing;
+                        t.muted = muted;
+                    }
+                }
+                WebEvent::ZoomChanged(id, factor) => {
+                    if let Some(t) = self.tab_mut(id) {
+                        t.zoom = factor;
+                    }
+                }
                 WebEvent::CloseRequested(id) => self.close_tab(id),
                 WebEvent::Shortcut(s) => self.handle_shortcut(s),
                 ev @ (WebEvent::StartPageReady
@@ -568,9 +587,38 @@ impl TerseApp {
                 }
                 self.webview.reload(self.active);
             }
-            Shortcut::Back => self.webview.go_back(self.active),
-            Shortcut::Forward => self.webview.go_forward(self.active),
+            Shortcut::HardReload => {
+                if let Some(t) = self.tab_mut(self.active) {
+                    match t.page() {
+                        Page::Web => {
+                            t.loading = true;
+                            t.load.start();
+                            self.webview.hard_reload(self.active);
+                        }
+                        Page::NewTab | Page::Editor if self.start_theme.is_some() => {
+                            self.webview.start_page_reload();
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            Shortcut::CopyUrl => {
+                let url = self
+                    .tabs
+                    .iter()
+                    .find(|t| t.id == self.active)
+                    .filter(|t| t.page() != Page::NewTab && !t.url.is_empty())
+                    .map(|t| t.url.clone());
+                if let Some(url) = url {
+                    crate::platform::clipboard::set_text(self.waker.0, &url);
+                    self.toast = Some(("Copied URL".into(), Instant::now()));
+                }
+            }
+            Shortcut::Back => self.go_back(),
+            Shortcut::Forward => self.go_forward(),
             Shortcut::ToggleFullscreen => self.set_fullscreen(!self.fullscreen),
+            Shortcut::ToggleMute => self.toggle_mute_tab(self.active),
+            Shortcut::ResetZoom => self.reset_zoom(),
             Shortcut::OpenSettings => self.open_settings(),
             Shortcut::ResetCustomization => self.reset_customization(),
             Shortcut::OpenHistory => self.open_internal(HISTORY_URL),
@@ -579,6 +627,27 @@ impl TerseApp {
                 self.open_internal(DOWNLOADS_URL);
             }
         }
+    }
+
+    fn toggle_mute_tab(&mut self, id: u64) {
+        let Some(tab) = self.tab_mut(id) else { return };
+        if tab.page() != Page::Web {
+            return;
+        }
+        let muted = !tab.muted;
+        tab.muted = muted;
+        self.webview.set_muted(id, muted);
+    }
+
+    fn reset_zoom(&mut self) {
+        let Some(tab) = self.tab_mut(self.active) else {
+            return;
+        };
+        if tab.page() != Page::Web {
+            return;
+        }
+        tab.zoom = 1.0;
+        self.webview.set_zoom(self.active, 1.0);
     }
     /// Activates the chosen theme in the chrome and tells pages which colour scheme to prefer.
     fn apply_theme(&mut self) {
@@ -593,6 +662,7 @@ impl TerseApp {
             AppAction::NewTab => self.handle_shortcut(Shortcut::NewTab),
             AppAction::CloseTab(id) => self.close_tab(id),
             AppAction::SelectTab(id) => self.select(id),
+            AppAction::ToggleMuteTab(id) => self.toggle_mute_tab(id),
             AppAction::MoveTab { id, to } => self.move_tab(id, to),
             AppAction::Submit(text) => {
                 if std::mem::take(&mut self.adding_shortcut) {
@@ -605,8 +675,11 @@ impl TerseApp {
                 }
             }
             AppAction::Open(url) => self.navigate_active(url),
-            AppAction::Back => self.webview.go_back(self.active),
-            AppAction::Forward => self.webview.go_forward(self.active),
+            AppAction::Back => self.go_back(),
+            AppAction::Forward => self.go_forward(),
+            AppAction::BackInNewTab => self.back_in_new_tab(),
+            AppAction::ForwardInNewTab => self.forward_in_new_tab(),
+            AppAction::DuplicateTab => self.duplicate_active_tab(),
             AppAction::Reload => {
                 if let Some(t) = self.tab_mut(self.active)
                     && t.page() == Page::Web
@@ -623,6 +696,7 @@ impl TerseApp {
                 }
                 self.webview.stop(self.active);
             }
+            AppAction::ResetZoom => self.reset_zoom(),
             AppAction::OpenSettings => self.open_settings(),
             AppAction::OpenHistory => self.open_internal(HISTORY_URL),
             AppAction::OpenDownloads => {
@@ -963,6 +1037,9 @@ impl TerseApp {
             if let Some(t) = self.tab_mut(id) {
                 t.loading = false;
                 t.load.reset();
+                t.playing_audio = false;
+                t.muted = false;
+                t.zoom = 1.0;
             }
         }
         ui.request_frame_after(
@@ -1056,6 +1133,17 @@ impl TerseApp {
                 }
                 None => false,
             };
+            let toast = match &self.toast {
+                Some((_, at)) if at.elapsed() < TOAST_TTL => {
+                    ui.request_frame_after(TOAST_TTL.saturating_sub(at.elapsed()));
+                    self.toast.as_ref().map(|(msg, _)| msg.as_str())
+                }
+                Some(_) => {
+                    self.toast = None;
+                    None
+                }
+                None => None,
+            };
             toolbar::render(
                 ui,
                 bar,
@@ -1069,6 +1157,7 @@ impl TerseApp {
                         .as_ref()
                         .filter(|n| n.tab == active_id && n.at.elapsed() < NOTICE_TTL)
                         .map(|n| n.popup),
+                    toast,
                     search_engine: self.settings.search_engine,
                     downloads: dl_summary,
                     download_done_badge,

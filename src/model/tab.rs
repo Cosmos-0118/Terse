@@ -202,10 +202,18 @@ pub struct Tab {
     pub load: LoadProgress,
     pub can_go_back: bool,
     pub can_go_forward: bool,
+    pub web_can_go_back: bool,
+    pub web_can_go_forward: bool,
+    /// Native-page navigation history across transitions to/from internal pages.
+    pub back_stack: Vec<String>,
+    pub fwd_stack: Vec<String>,
     pub favicon_url: Option<String>,
     pub blocked: u64,
     /// Opened by a page with `window.open`; stays a web page even while it is `about:blank`.
     pub popup: bool,
+    pub playing_audio: bool,
+    pub muted: bool,
+    pub zoom: f64,
 }
 
 impl Tab {
@@ -218,9 +226,16 @@ impl Tab {
             load: LoadProgress::default(),
             can_go_back: false,
             can_go_forward: false,
+            web_can_go_back: false,
+            web_can_go_forward: false,
+            back_stack: Vec::new(),
+            fwd_stack: Vec::new(),
             favicon_url: None,
             blocked: 0,
             popup: false,
+            playing_audio: false,
+            muted: false,
+            zoom: 1.0,
         };
         tab.title = tab.fallback_title();
         tab
@@ -249,6 +264,20 @@ impl Tab {
         } else {
             &self.title
         }
+    }
+
+    pub fn zoom_percent(&self) -> u32 {
+        (self.zoom * 100.0).round() as u32
+    }
+
+    pub fn is_zoomed(&self) -> bool {
+        self.zoom_percent() != 100
+    }
+
+    pub fn sync_nav_flags(&mut self) {
+        let web = self.page() == Page::Web;
+        self.can_go_back = (web && self.web_can_go_back) || !self.back_stack.is_empty();
+        self.can_go_forward = (web && self.web_can_go_forward) || !self.fwd_stack.is_empty();
     }
 }
 
@@ -306,5 +335,26 @@ mod tests {
         }
         assert_eq!(p.stage, LoadStage::Idle);
         assert!(!p.is_visible());
+    }
+
+    #[test]
+    fn zoom_and_nav_flags_behave() {
+        let mut t = Tab::new(1, "https://example.com");
+        assert!(!t.is_zoomed());
+        assert_eq!(t.zoom_percent(), 100);
+        t.zoom = 1.25;
+        assert!(t.is_zoomed());
+        assert_eq!(t.zoom_percent(), 125);
+
+        t.back_stack.push(NEW_TAB_URL.into());
+        t.sync_nav_flags();
+        assert!(t.can_go_back);
+        assert!(!t.can_go_forward);
+
+        t.back_stack.clear();
+        t.web_can_go_forward = true;
+        t.sync_nav_flags();
+        assert!(!t.can_go_back);
+        assert!(t.can_go_forward);
     }
 }
