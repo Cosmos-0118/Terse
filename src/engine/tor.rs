@@ -51,7 +51,7 @@ pub enum TorState {
     Failed(String),
 }
 
-/// The phase of Tor startup shown as one row of the connecting checklist.
+/// The phase of Tor startup (download, unpack, connect) the session is in.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub enum TorStep {
     Download,
@@ -106,7 +106,7 @@ pub struct TorSession {
     pub fetched: bool,
     /// Overall progress (0..=1) across download, unpack and bootstrap; kept on failure.
     pub progress: f32,
-    /// When this session started (for the elapsed-time readout).
+    /// When this session started (keys the progress bar's animation).
     pub started: Instant,
     /// When Tor reached `Ready`.
     pub ready_at: Option<Instant>,

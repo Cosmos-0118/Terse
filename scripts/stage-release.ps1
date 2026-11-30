@@ -25,8 +25,8 @@ if (-not (Test-Path $exe -PathType Leaf)) {
 }
 Copy-Item $exe -Destination (Join-Path $outDir 'terse.exe') -Force
 
-# Optional files: shipped when the repository has them.
-foreach ($name in 'LICENSE', 'README.md') {
+# License, third-party notices, and README shipped alongside terse.exe.
+foreach ($name in 'LICENSE', 'THIRD_PARTY_NOTICES.md', 'README.md') {
     $src = Join-Path $repoRoot $name
     if (Test-Path $src -PathType Leaf) {
         Copy-Item $src -Destination (Join-Path $outDir $name) -Force

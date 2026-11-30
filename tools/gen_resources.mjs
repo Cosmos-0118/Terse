@@ -1,10 +1,13 @@
-// Builds assets/filters/resources.json (adblock-rust `Resource` list) from a uBlock Origin checkout:
-// `$redirect` surrogates (web_accessible_resources) and `##+js()` scriptlets.
+// Optional local helper: builds an adblock-rust `resources.json` from a local uBlock Origin
+// checkout (`$redirect` surrogates and `##+js()` scriptlets).
+//
+// NOTE: uBlock Origin is licensed under GPL-3.0. Do NOT commit the generated `resources.json`
+// into this MPL-2.0 repository. By default, Terse uses built-in MPL-2.0 no-op surrogates and
+// downloads Brave's MPL-2.0 `resources.json` on demand. Advanced users who want local uBO
+// scriptlets can generate a file into `%LOCALAPPDATA%\terse\Terse\data\adblock\resources.json`:
 //
 //   git clone --depth 1 https://github.com/gorhill/uBlock.git <ubo-dir>
-//   node tools/gen_resources.mjs <ubo-dir> assets/filters/resources.json
-//
-// Brave's own dist/resources.json only carries Brave-specific scriptlets, so uBO's are generated here.
+//   node tools/gen_resources.mjs <ubo-dir> "%LOCALAPPDATA%\terse\Terse\data\adblock\resources.json"
 
 import { readFileSync, writeFileSync } from 'node:fs';
 import { join, resolve } from 'node:path';

@@ -399,7 +399,7 @@ pub fn run(rt: Handle, launch: LaunchConfig) -> i32 {
         RegisterClassExW(&wc);
 
         let initial_title = if launch.tor {
-            w!("Terse (Tor)")
+            w!("Terse (Incognito with Tor)")
         } else if launch.incognito {
             w!("Terse (Incognito)")
         } else {

@@ -455,6 +455,16 @@ impl TerseApp {
                     }
                 }
                 WebEvent::PageFocused => {}
+                WebEvent::BrowsingDataCleared(res) => {
+                    self.history_ui.clear_data_finished(res.is_ok());
+                    match res {
+                        Ok(()) => self.show_toast("Browsing data cleared"),
+                        Err(msg) => {
+                            tracing::warn!("{msg}");
+                            self.show_toast(msg);
+                        }
+                    }
+                }
                 WebEvent::InitFailed(msg) => {
                     tracing::warn!("{msg}");
                     self.init_error = Some(msg);
@@ -1455,6 +1465,14 @@ impl TerseApp {
                     self.history_dirty = true;
                 }
             }
+            AppAction::ClearBrowsingData { cookies, cache, since } => {
+                if self.incognito {
+                    self.history_ui.clear_data_finished(false);
+                } else if let Err(msg) = self.webview.clear_browsing_data(cookies, cache, since) {
+                    self.history_ui.clear_data_finished(false);
+                    self.show_toast(msg);
+                }
+            }
             AppAction::ClearBlockLog => self.blocklog.clear(),
             AppAction::FocusPage => {
                 self.adding_shortcut = false;
@@ -2235,14 +2253,14 @@ impl TerseApp {
         // Window title follows the active tab (avoid per-frame formatting when unchanged).
         let t = &self.tabs[self.active_index()];
         let suffix = if self.tor_mode {
-            " - Terse (Tor)"
+            " - Terse (Incognito with Tor)"
         } else if self.incognito {
             " - Terse (Incognito)"
         } else {
             " - Terse"
         };
         let home_title = if self.tor_mode {
-            "Terse (Tor)"
+            "Terse (Incognito with Tor)"
         } else if self.incognito {
             "Terse (Incognito)"
         } else {

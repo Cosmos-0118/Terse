@@ -1097,7 +1097,10 @@ fn activity_log(
     actions: &mut Vec<AppAction>,
 ) {
     let log = data.log;
-
+    if log.is_empty() {
+        log_empty(ui, c, data, actions);
+        return;
+    }
     // Heading, with the session total on the right.
     let head = group(ui, c, "This session", "");
     let total = match data.blocked_total {
@@ -1170,11 +1173,7 @@ fn activity_log(
     ui.g.line(pt(table.l + 1.0, ly), pt(table.r - 1.0, ly), edge(), 1.0);
 
     if shown.is_empty() {
-        let (title, note) = if !data.settings.adblock_enabled && log.is_empty() {
-            ("Blocking is off", "Turn on Block ads and trackers to start.")
-        } else if log.is_empty() {
-            ("Nothing blocked yet", "Ads, trackers and popups appear here as pages load.")
-        } else if !needle.is_empty() {
+        let (title, note) = if !needle.is_empty() {
             ("No matches", "Nothing in the log matches your search.")
         } else {
             ("Nothing of this kind", "Choose another filter.")
@@ -1313,6 +1312,40 @@ fn diagnostics_section(
     blocked_log_link(ui, c, state, data);
 }
 
+/// Placeholder for an empty log: a shield, one line on what shows up here, and a way to turn
+/// blocking on when it is off. The table, filters and footer wait until there is something to show.
+fn log_empty(ui: &mut Ui, c: &mut Col, data: &SettingsData<'_>, actions: &mut Vec<AppAction>) {
+    let on = data.settings.adblock_enabled;
+    let (title, note) = if !on {
+        ("Blocking is off", "Turn it on to block ads, trackers and popups.")
+    } else if data.blocked_total > 0 {
+        ("Log cleared", "New blocked requests will show up here.")
+    } else {
+        ("Nothing blocked yet", "Ads, trackers and popups will show up here as pages load.")
+    };
+
+    let cx = c.x + c.w / 2.0;
+    let mut y = c.y + 56.0;
+    let badge = pt(cx, y + 28.0);
+    ui.g.fill_circle(badge, 28.0, theme::text().mul_alpha(0.05));
+    ui.g.stroke_circle(badge, 28.0, edge(), 1.0);
+    icons::shield(&mut ui.g, badge, 26.0, theme::text_dim(), false);
+    y += 56.0 + 20.0;
+    ui.g.text_ex(Rect::xywh(c.x, y, c.w, 22.0), title, 15.0, theme::text(), Align::Center, true, true);
+    y += 26.0;
+    ui.g.text_ex(Rect::xywh(c.x, y, c.w, 20.0), note, 13.0, theme::text_dim(), Align::Center, false, true);
+    y += 20.0;
+    if !on {
+        let label = "Turn on blocking";
+        let w = (ui.g.measure(label, 13.0, true) + 28.0).max(72.0).round();
+        let (b, hit) = btn(ui, id_of("log-enable"), cx + w / 2.0, y + 20.0 + BTN_H / 2.0, label, Btn::Primary, true);
+        if hit {
+            actions.push(AppAction::ToggleAdblock);
+        }
+        y = b.b;
+    }
+    c.y = y + 56.0;
+}
 /// A card that opens the Blocked requests section, with the size of this session's log.
 fn blocked_log_link(ui: &mut Ui, c: &mut Col, state: &mut SettingsState, data: &SettingsData<'_>) {
     group(ui, c, "Blocked requests", "");
@@ -1641,12 +1674,13 @@ fn shortcuts_section(ui: &mut Ui, c: &mut Col) {
 
 fn about_section(ui: &mut Ui, c: &mut Col) {
     let head = 88.0;
-    let info: [(&str, &str); 3] = [
+    let info: [(&str, &str); 4] = [
         ("Rendering engine", "Microsoft Edge WebView2"),
         ("Ad blocking", "adblock-rust"),
         ("Interface", "Native Win32 · Direct2D"),
+        ("License", "MPL-2.0"),
     ];
-    let card = list_card(ui, c, &[head, ROW_H_SM, ROW_H_SM, ROW_H_SM], false);
+    let card = list_card(ui, c, &[head, ROW_H_SM, ROW_H_SM, ROW_H_SM, ROW_H_SM], false);
 
     let top = card.rows[0];
     let logo = Rect::xywh(c.x + PAD_X, top + (head - 48.0) / 2.0, 48.0, 48.0);
@@ -1662,6 +1696,26 @@ fn about_section(ui: &mut Ui, c: &mut Col) {
         let half = c.x + c.w * 0.45;
         ui.g.text_ex(Rect::ltrb(c.x + PAD_X, y, half, y + ROW_H_SM), k, 14.0, theme::text(), Align::Left, false, true);
         ui.g.text_ex(Rect::ltrb(half, y, tr, y + ROW_H_SM), v, 13.0, theme::text_dim(), Align::Right, false, true);
+    }
+
+    group(ui, c, "Notices & trademarks", "");
+    let notices = [
+        (
+            "Microsoft Edge WebView2",
+            "WebView2 Runtime is proprietary Microsoft software. Terse is not affiliated with or endorsed by Microsoft.",
+        ),
+        (
+            "Tor network",
+            "Tor is a trademark of The Tor Project, Inc. Terse is not affiliated with or endorsed by The Tor Project.",
+        ),
+        (
+            "Open-source notices",
+            "Terse is licensed under MPL-2.0. See LICENSE and THIRD_PARTY_NOTICES.md for full license details.",
+        ),
+    ];
+    let ncard = list_card(ui, c, &[ROW_H; 3], false);
+    for ((title, desc), &y) in notices.iter().zip(&ncard.rows) {
+        row_text(ui, c.x + PAD_X, tr, y, ROW_H, title, desc, theme::text_dim());
     }
 }
 

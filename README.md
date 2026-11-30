@@ -57,3 +57,11 @@ Needs the [Rust toolchain](https://rustup.rs/) (stable, MSVC) and Visual Studio 
 ```
 
 See [CONTRIBUTING.md](CONTRIBUTING.md) for the source layout and how releases are made.
+
+## License & notices
+
+Copyright (c) 2026 Dhanush S. Terse is licensed under the [Mozilla Public License Version 2.0](LICENSE).
+
+- **Microsoft Edge WebView2:** Terse renders pages using the Microsoft Edge WebView2 Runtime, which is proprietary Microsoft software governed by Microsoft's own license terms and excluded from Terse's MPL-2.0 license. Microsoft, Windows, Microsoft Edge, and WebView2 are trademarks of Microsoft Corporation. Terse is not affiliated with or endorsed by Microsoft.
+- **Tor network:** Optional *Incognito with Tor* windows download the official Tor Expert Bundle directly from `archive.torproject.org` on demand (Tor is not bundled in `terse.exe` or the installer). "Tor" is a trademark of The Tor Project, Inc. (<https://www.torproject.org/>). Terse is not affiliated with or endorsed by The Tor Project, and routing traffic over the Tor network in Terse does not provide the full anti-fingerprinting protections of Tor Browser.
+- **Third-party software & filter lists:** See [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md) for bundled Rust crate licenses and on-demand adblock resources/filter lists.

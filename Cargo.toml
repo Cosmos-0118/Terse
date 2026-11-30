@@ -2,6 +2,8 @@
 name = "terse"
 version = "0.1.0"
 edition = "2024"
+authors = ["Dhanush S"]
+license = "MPL-2.0"
 description = "Terse — a clean, lightweight web browser built on a native Win32/Direct2D shell and WebView2."
 repository = "https://github.com/Cosmos-0118/Terse"
 

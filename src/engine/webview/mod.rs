@@ -17,9 +17,11 @@ use std::sync::mpsc::{self, Receiver, Sender};
 use std::time::{Duration, Instant};
 
 use webview2_com::Microsoft::Web::WebView2::Win32::{
-    COREWEBVIEW2_MOVE_FOCUS_REASON_PROGRAMMATIC, ICoreWebView2_3, ICoreWebView2_8,
+    COREWEBVIEW2_BROWSING_DATA_KINDS, COREWEBVIEW2_BROWSING_DATA_KINDS_ALL_SITE,
+    COREWEBVIEW2_BROWSING_DATA_KINDS_DISK_CACHE, COREWEBVIEW2_MOVE_FOCUS_REASON_PROGRAMMATIC,
+    ICoreWebView2, ICoreWebView2_3, ICoreWebView2_8, ICoreWebView2_13, ICoreWebView2Profile2,
 };
-use webview2_com::TrySuspendCompletedHandler;
+use webview2_com::{ClearBrowsingDataCompletedHandler, TrySuspendCompletedHandler};
 use windows::Win32::Foundation::{CloseHandle, WAIT_OBJECT_0};
 use windows::Win32::System::Threading::{OpenProcess, PROCESS_SYNCHRONIZE, WaitForSingleObject};
 use windows::Win32::UI::WindowsAndMessaging::{
@@ -127,6 +129,8 @@ pub enum WebEvent {
         reason: Option<String>,
         path: Option<String>,
     },
+    /// `clear_browsing_data` finished: `Err` carries a message for the user.
+    BrowsingDataCleared(Result<(), String>),
 }
 
 mod cdp;
@@ -583,6 +587,63 @@ impl WebViewHost {
                 controller::apply_autofill(&settings);
             }
         }
+    }
+
+    /// Clear cookies and site storage and/or the HTTP disk cache from the shared profile,
+    /// optionally only what was stored since `since` (Unix seconds). Finishes asynchronously
+    /// with [`WebEvent::BrowsingDataCleared`]; an `Err` here means it never started.
+    pub fn clear_browsing_data(&self, cookies: bool, cache: bool, since: Option<u64>) -> Result<(), String> {
+        let mut kinds = COREWEBVIEW2_BROWSING_DATA_KINDS(0);
+        if cookies {
+            kinds.0 |= COREWEBVIEW2_BROWSING_DATA_KINDS_ALL_SITE.0;
+        }
+        if cache {
+            kinds.0 |= COREWEBVIEW2_BROWSING_DATA_KINDS_DISK_CACHE.0;
+        }
+        if kinds.0 == 0 {
+            return Err("Nothing selected to clear.".into());
+        }
+        let profile = self
+            .any_webview()
+            .and_then(|wv| wv.cast::<ICoreWebView2_13>().ok())
+            .and_then(|wv13| unsafe { wv13.Profile() }.ok())
+            .ok_or_else(|| "The browser engine isn\u{2019}t ready yet; try again in a moment.".to_string())?;
+        let profile2 = profile
+            .cast::<ICoreWebView2Profile2>()
+            .map_err(|_| "Update the WebView2 Runtime to clear browsing data.".to_string())?;
+        let tx = self.tx.clone();
+        let done = ClearBrowsingDataCompletedHandler::create(Box::new(move |res| {
+            let _ = tx.send(WebEvent::BrowsingDataCleared(
+                res.map_err(|e| format!("Couldn\u{2019}t clear browsing data: {}", e.message())),
+            ));
+            Ok(())
+        }));
+        let started = unsafe {
+            match since {
+                Some(start) => {
+                    let end = std::time::SystemTime::now()
+                        .duration_since(std::time::UNIX_EPOCH)
+                        .map_or(f64::MAX, |d| d.as_secs_f64() + 60.0);
+                    profile2.ClearBrowsingDataInTimeRange(kinds, start as f64, end, &done)
+                }
+                None => profile2.ClearBrowsingData(kinds, &done),
+            }
+        };
+        started.map_err(|e| format!("Couldn\u{2019}t clear browsing data: {}", e.message()))
+    }
+
+    /// Any web view of the shared profile: an open tab, the spare, or the Start Page.
+    fn any_webview(&self) -> Option<ICoreWebView2> {
+        let sh = self.shared.borrow();
+        if let Some(live) = sh.slots.values().find_map(|s| s.live.as_ref()) {
+            return Some(live.webview.clone());
+        }
+        if let Spare::Ready(c) = &sh.spare
+            && let Ok(wv) = unsafe { c.CoreWebView2() }
+        {
+            return Some(wv);
+        }
+        sh.start.webview()
     }
 
     /// Add or remove the ad filter on every open tab (new tabs follow the shield state).

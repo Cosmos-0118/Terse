@@ -163,6 +163,9 @@ fn hard_reload(webview: &ICoreWebView2) {
 }
 
 impl StartPage {
+    pub(super) fn webview(&self) -> Option<ICoreWebView2> {
+        self.live.as_ref().map(|l| l.webview.clone())
+    }
     fn push_visibility(&self) {
         if let Some(live) = &self.live
             && self.loaded.get()

@@ -34,7 +34,6 @@ const PAD_X: f32 = 6.0;
 const PAD_Y: f32 = 6.0;
 const SCOPE_H: f32 = 28.0;
 const ROW_H: f32 = 40.0;
-const FOOTER_H: f32 = 26.0;
 const MIN_W: f32 = 380.0;
 const GAP_Y: f32 = 4.0;
 const REMOVE_SZ: f32 = 22.0;
@@ -243,26 +242,6 @@ impl PopupState {
             }
         }
 
-        // Subtle footer shortcut legend.
-        let fy = h - FOOTER_H;
-        g.line(pt(0.0, fy + 0.5), pt(w, fy + 0.5), theme::divider(), 1.0);
-        let hint = if w >= 560.0 {
-            "↑↓ Navigate  ·  Enter Open  ·  Alt+Enter New tab  ·  Shift+Del Remove  ·  * ^ % > Filters"
-        } else if w >= 410.0 {
-            "↑↓ Navigate  ·  Alt+Enter New tab  ·  Shift+Del Remove  ·  * ^ % >"
-        } else {
-            "↑↓ Navigate  ·  Alt+Enter New tab  ·  * ^ % >"
-        };
-        g.text_ex(
-            Rect::ltrb(PAD_X + 8.0, fy, w - PAD_X - 8.0, h),
-            hint,
-            11.0,
-            theme::text_faint(),
-            Align::Left,
-            false,
-            true,
-        );
-
         // Crisp 1px outer frame border (matches Terse cards & tooltips).
         g.stroke_rect(Rect::xywh(0.5, 0.5, w - 1.0, h - 1.0), 0.0, border, 1.0);
         g.end();
@@ -441,7 +420,7 @@ impl AutocompletePopup {
 
         let width_dip = bar_rect.w().max(MIN_W);
         let scope_h = if scope_badge.is_some() { SCOPE_H } else { 0.0 };
-        let height_dip = PAD_Y * 2.0 + scope_h + items.len() as f32 * ROW_H + FOOTER_H;
+        let height_dip = PAD_Y * 2.0 + scope_h + items.len() as f32 * ROW_H;
 
         let rows: Vec<PopupRow> = items
             .iter()

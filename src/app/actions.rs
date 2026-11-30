@@ -169,6 +169,9 @@ pub enum AppAction {
     /// History page: remove one visit.
     RemoveHistory { url: String, time: u64 },
     ClearHistory,
+    /// History page: clear cookies/site data and/or cached files, optionally only since a
+    /// Unix time.
+    ClearBrowsingData { cookies: bool, cache: bool, since: Option<u64> },
     ClearBlockLog,
     /// Give keyboard focus back to the page (e.g. Escape in the address bar).
     FocusPage,

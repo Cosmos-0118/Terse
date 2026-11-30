@@ -53,7 +53,7 @@ pub fn render(
     let mut y = top;
 
     let head_title = if data.net.tor {
-        "Tor & Incognito details"
+        "Incognito with Tor details"
     } else {
         "Incognito details"
     };
@@ -242,13 +242,19 @@ pub fn render(
     } else {
         "Without DoH, Tor, or a proxy, your router/ISP can see the domains and IPs you connect to."
     };
-    let external = [
+    let mut external = vec![
         Row::new(
             "Websites & signed-in accounts",
             "Sites you log into can still associate activity with your account.",
         ),
         Row::new("Network & ISP", isp_detail),
     ];
+    if data.net.tor {
+        external.push(Row::new(
+            "Browser fingerprinting & Tor Project",
+            "Routing via the Tor network lacks Tor Browser's full anti-fingerprinting. Not affiliated with The Tor Project.",
+        ));
+    }
     y = draw_section(ui, full, x, w, y, "Network & external visibility", theme::warn(), &external);
 
     state.scroll.end(ui, full, y - top + 2.0 * kit::TOP_PAD, real);
