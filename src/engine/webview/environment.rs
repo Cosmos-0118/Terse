@@ -62,6 +62,12 @@ impl WebViewHost {
             env_options.set_additional_browser_arguments(BROWSER_ARGS.to_string());
         }
         let options: ICoreWebView2EnvironmentOptions = env_options.into();
+        // Controllers' child windows exist before their completion callback runs; this makes
+        // them start on the chrome colour instead of WebView2's white.
+        // SAFETY: called on the UI thread before any WebView2 work; nothing else touches env.
+        unsafe {
+            std::env::set_var("WEBVIEW2_DEFAULT_BACKGROUND_COLOR", blank_canvas_env());
+        }
 
         let shared = Rc::clone(&self.shared);
         let ctx = self.ctx();
@@ -245,7 +251,7 @@ impl ControllerCtx {
                 }
             }
             if let Ok(c2) = controller.cast::<ICoreWebView2Controller2>() {
-                let _ = c2.SetDefaultBackgroundColor(WEB_CANVAS);
+                let _ = c2.SetDefaultBackgroundColor(blank_canvas());
             }
             apply_appearance(&webview, tab);
             self.register_handlers(env, tab, &controller, &webview, source, nav);
@@ -266,7 +272,11 @@ impl ControllerCtx {
             if let Some(rect) = slot.bounds {
                 apply_bounds(&live, rect);
             }
-            apply_visibility(&live, slot.visible);
+            // A visible tab about to load a page stays hidden until the page starts loading, so
+            // the window shows the chrome's page colour rather than an empty web view.
+            let hold = slot.visible && slot.pending_url.is_some();
+            slot.hold = hold.then(std::time::Instant::now);
+            apply_visibility(&live, slot.visible && !hold);
             if let Some(url) = slot.pending_url.take() {
                 slot.nav.host_nav.set(true);
                 navigate_live(&live, &url);

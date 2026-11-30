@@ -779,8 +779,14 @@ impl ControllerCtx {
             }
             {
                 let tx = self.tx.clone();
+                let controller = controller.clone();
+                let shared = Rc::clone(&self.shared);
                 let _ = webview.add_ContentLoading(
                     &ContentLoadingEventHandler::create(Box::new(move |_, _| {
+                        // A new document: back to the chrome colour. `settle_canvas` switches to
+                        // white at DOMContentLoaded only for unstyled light pages.
+                        super::controller::set_canvas(&controller, super::controller::blank_canvas());
+                        super::controller::reveal_if_held(&shared, tab);
                         let _ = tx.send(WebEvent::ContentLoading(tab));
                         Ok(())
                     })),
@@ -789,8 +795,12 @@ impl ControllerCtx {
             }
             if let Ok(wv2) = webview.cast::<ICoreWebView2_2>() {
                 let tx = self.tx.clone();
+                let controller = controller.clone();
                 let _ = wv2.add_DOMContentLoaded(
-                    &DOMContentLoadedEventHandler::create(Box::new(move |_, _| {
+                    &DOMContentLoadedEventHandler::create(Box::new(move |sender, _| {
+                        if let Some(wv) = sender.as_ref() {
+                            super::controller::settle_canvas(&controller, wv);
+                        }
                         let _ = tx.send(WebEvent::DomReady(tab));
                         Ok(())
                     })),
@@ -800,8 +810,11 @@ impl ControllerCtx {
             {
                 let tx = self.tx.clone();
                 let nav = Rc::clone(&nav);
+                let shared = Rc::clone(&self.shared);
                 let _ = webview.add_NavigationCompleted(
                     &NavigationCompletedEventHandler::create(Box::new(move |sender, _| {
+                        // Covers failed loads that never reach ContentLoading.
+                        super::controller::reveal_if_held(&shared, tab);
                         if let Some(wv) = sender.as_ref() {
                             let mut src = PWSTR::null();
                             if wv.Source(&mut src).is_ok() && is_web(&take_pwstr(src)) {

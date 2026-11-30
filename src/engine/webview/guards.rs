@@ -388,6 +388,7 @@ impl ControllerCtx {
                 pending_url: None,
                 bounds: None,
                 visible: false,
+                hold: None,
                 hidden_since: Some(Instant::now()),
                 demoted: false,
                 suspended: false,

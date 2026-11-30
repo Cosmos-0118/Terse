@@ -5,14 +5,14 @@ use std::rc::Rc;
 use super::PhysicalRect;
 use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 
 use webview2_com::Microsoft::Web::WebView2::Win32::{
     COREWEBVIEW2_MEMORY_USAGE_TARGET_LEVEL_LOW,
     COREWEBVIEW2_MEMORY_USAGE_TARGET_LEVEL_NORMAL,
     COREWEBVIEW2_COLOR, COREWEBVIEW2_PREFERRED_COLOR_SCHEME_DARK,
     COREWEBVIEW2_PREFERRED_COLOR_SCHEME_LIGHT, COREWEBVIEW2_WEB_RESOURCE_REQUEST_SOURCE_KINDS_ALL,
-    ICoreWebView2, ICoreWebView2_13, ICoreWebView2_19, ICoreWebView2_22, ICoreWebView2Controller,
+    ICoreWebView2, ICoreWebView2Controller2, ICoreWebView2_13, ICoreWebView2_19, ICoreWebView2_22, ICoreWebView2Controller,
     ICoreWebView2Environment,
 };
 use webview2_com::ExecuteScriptCompletedHandler;
@@ -30,19 +30,47 @@ pub(super) const DISCARD_AFTER: Duration = Duration::from_secs(300);
 /// At most this many tabs keep a live web view; the least recently shown hidden ones are
 /// discarded first.
 pub(super) const MAX_LIVE_TABS: usize = 5;
+/// A new tab's view stays hidden at most this long waiting for its page to start loading.
+pub(super) const HOLD_MAX: Duration = Duration::from_millis(800);
 /// Hidden tabs keep their normal memory target this long so switching back is instant
 /// (decoded images, compositor tiles and script caches stay warm), then drop to LOW.
 pub(super) const DEMOTE_AFTER: Duration = Duration::from_secs(10);
 
-/// Canvas colour behind web content. Must stay white: it fills the root canvas of any page
-/// that sets no explicit `html`/`body` background, so a dark value turns light sites into
-/// dark-on-dark. Pages that support dark mode paint their own background over it.
+/// Canvas colour behind committed web content. Must stay white: it fills the root canvas of
+/// any page that sets no explicit `html`/`body` background, so a dark value turns light sites
+/// into dark-on-dark. Pages that support dark mode paint their own background over it.
+/// Tabs start on `blank_canvas()` instead and switch to this when content begins loading.
 pub(super) const WEB_CANVAS: COREWEBVIEW2_COLOR = COREWEBVIEW2_COLOR {
     A: 255,
     R: 255,
     G: 255,
     B: 255,
 };
+
+/// Canvas colour of a tab that has not committed a page yet (packed 0xRRGGBB): the chrome's
+/// page colour, so blank / loading tabs never flash white. Switched to `WEB_CANVAS` once the
+/// first document starts loading.
+static BLANK_RGB: AtomicU32 = AtomicU32::new(0x0010_1114);
+
+pub(super) fn set_blank_canvas(rgb: [u8; 3]) {
+    let v = (rgb[0] as u32) << 16 | (rgb[1] as u32) << 8 | rgb[2] as u32;
+    BLANK_RGB.store(v, Ordering::Relaxed);
+}
+
+pub(super) fn blank_canvas() -> COREWEBVIEW2_COLOR {
+    let v = BLANK_RGB.load(Ordering::Relaxed);
+    COREWEBVIEW2_COLOR {
+        A: 255,
+        R: (v >> 16) as u8,
+        G: (v >> 8) as u8,
+        B: v as u8,
+    }
+}
+
+/// `WEBVIEW2_DEFAULT_BACKGROUND_COLOR` value (ARGB hex) for the blank canvas.
+pub(super) fn blank_canvas_env() -> String {
+    format!("FF{:06X}", BLANK_RGB.load(Ordering::Relaxed))
+}
 
 /// Colour scheme pages are told the browser prefers (`prefers-color-scheme`), set from the
 /// active theme. Shared by all tabs, so new ones start with the current value.
@@ -187,6 +215,9 @@ pub(super) struct Slot {
     pub(super) pending_url: Option<String>,
     pub(super) bounds: Option<PhysicalRect>,
     pub(super) visible: bool,
+    /// Set while a freshly created view is kept hidden (the chrome's page colour shows
+    /// instead of an empty web view) until its page starts loading; value = since when.
+    pub(super) hold: Option<Instant>,
     /// When the tab was last hidden (demote/suspend timer start).
     pub(super) hidden_since: Option<Instant>,
     /// Memory target already lowered while hidden.
@@ -253,6 +284,48 @@ pub(super) fn restore_script(url: &str, y: f64) -> String {
          (function go(){{if(stop)return;scrollTo(0,y);\
          if(Math.abs(window.scrollY-y)>2&&t++<20)setTimeout(go,150)}})()}})({url},{y})"
     )
+}
+
+pub(super) fn set_canvas(controller: &ICoreWebView2Controller, color: COREWEBVIEW2_COLOR) {
+    if let Ok(c2) = controller.cast::<ICoreWebView2Controller2>() {
+        unsafe {
+            let _ = c2.SetDefaultBackgroundColor(color);
+        }
+    }
+}
+
+/// True when the root canvas shows through: `html` and `body` have no background and the page
+/// doesn't declare a dark colour scheme (so its default text is dark).
+const CANVAS_PROBE: &str = r#"(()=>{try{const t=e=>{const c=getComputedStyle(e).backgroundColor;return c==='rgba(0, 0, 0, 0)'||c==='transparent'};const d=document.documentElement;return t(d)&&(!document.body||t(document.body))&&!/dark/.test(getComputedStyle(d).colorScheme||'')}catch(e){return false}})()"#;
+
+/// Called at DOMContentLoaded: an unstyled light page gets the white canvas it expects; styled
+/// or dark-aware pages keep the dark one, so they never flash white behind their own colours.
+pub(super) fn settle_canvas(controller: &ICoreWebView2Controller, webview: &ICoreWebView2) {
+    if !PREFER_DARK.load(Ordering::Relaxed) || FORCE_DARK.load(Ordering::Relaxed) {
+        return;
+    }
+    let controller = controller.clone();
+    run_script(webview, CANVAS_PROBE, move |json| {
+        if json.trim() == "true" {
+            set_canvas(&controller, WEB_CANVAS);
+        }
+    });
+}
+
+/// Show a tab whose view was held back until its page started loading (or failed).
+pub(super) fn reveal_if_held(shared: &Rc<RefCell<Shared>>, tab: u64) {
+    let Ok(mut sh) = shared.try_borrow_mut() else {
+        return;
+    };
+    let Some(slot) = sh.slots.get_mut(&tab) else {
+        return;
+    };
+    if slot.hold.take().is_some()
+        && slot.visible
+        && let Some(live) = &slot.live
+    {
+        apply_visibility(live, true);
+    }
 }
 
 /// Runs `script` in the page and hands its JSON result to `done`.

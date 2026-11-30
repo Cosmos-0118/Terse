@@ -9,11 +9,14 @@ use std::time::{Duration, Instant};
 
 use tokio::runtime::Handle;
 use windows::Win32::Foundation::{COLORREF, HINSTANCE, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
-use windows::Win32::Graphics::Dwm::{DwmExtendFrameIntoClientArea, DwmFlush};
+use windows::Win32::Graphics::Dwm::{
+    DWMWA_CLOAK, DWMWA_USE_IMMERSIVE_DARK_MODE, DwmExtendFrameIntoClientArea, DwmFlush,
+    DwmSetWindowAttribute,
+};
 use windows::Win32::Graphics::Gdi::{
     BeginPaint, CreateSolidBrush, DeleteObject, EndPaint, GetMonitorInfoW, HBRUSH, HDC, HFONT,
     InvalidateRect, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromWindow, PAINTSTRUCT,
-    ScreenToClient, SetBkColor, SetTextColor, ValidateRect,
+    ScreenToClient, SetBkColor, SetTextColor, UpdateWindow, ValidateRect,
 };
 use windows::Win32::UI::Controls::{EM_SETSEL, MARGINS, WM_MOUSELEAVE};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
@@ -33,7 +36,7 @@ use crate::platform::gfx::{Gfx, pt};
 use crate::model::shortcuts;
 use crate::ui::chrome::tabstrip;
 use crate::ui::{Ui, theme};
-use super::edit_box::{create_edit, make_font, mods};
+use super::edit_box::{create_edit, make_font, mods, set_edit_bg};
 use super::wake::{
     WM_APP_ANIM, WM_APP_EDIT_BLUR, WM_APP_EDIT_ENTER, WM_APP_EDIT_ESC, WM_APP_KEY, WM_APP_WAKE,
 };
@@ -174,11 +177,29 @@ struct Shell {
     /// When the pending `TIMER_WAKE` fires; an earlier-or-equal pending timer is kept as is.
     wake_deadline: Option<Instant>,
     last_edit_rect: RECT,
+    /// Dark-mode value last pushed to DWM (`None` until the first sync).
+    dwm_dark: Option<bool>,
     /// Window placement before entering full screen: (rect, was maximized).
     pre_fullscreen: Option<(RECT, bool)>,
 }
 thread_local! {
     static SHELL: RefCell<Option<Shell>> = const { RefCell::new(None) };
+}
+
+fn set_dwm_flag(hwnd: HWND, attr: i32, on: bool) {
+    let value: i32 = on as i32;
+    unsafe {
+        let _ = DwmSetWindowAttribute(
+            hwnd,
+            windows::Win32::Graphics::Dwm::DWMWINDOWATTRIBUTE(attr),
+            &value as *const i32 as *const std::ffi::c_void,
+            size_of::<i32>() as u32,
+        );
+    }
+}
+
+fn set_cloak(hwnd: HWND, on: bool) {
+    set_dwm_flag(hwnd, DWMWA_CLOAK.0, on);
 }
 
 /// Run `f` on the shell unless it is already borrowed (a nested message during our own work).
@@ -320,11 +341,18 @@ pub fn run(rt: Handle) -> i32 {
             pacer: AnimPacer::new(hwnd),
             wake_deadline: None,
             last_edit_rect: RECT::default(),
+            dwm_dark: None,
             pre_fullscreen: None,
         };
         SHELL.with(|s| *s.borrow_mut() = Some(shell));
 
+        // Show cloaked, paint the first frame synchronously, then reveal: DWM never composites
+        // the window before Direct2D has drawn into it, so there is no white launch flash.
+        with_shell(|s| s.sync_dwm_theme());
+        set_cloak(hwnd, true);
         let _ = ShowWindow(hwnd, SW_SHOWDEFAULT);
+        let _ = UpdateWindow(hwnd);
+        set_cloak(hwnd, false);
         invalidate(hwnd);
 
         let mut msg = MSG::default();
@@ -350,7 +378,19 @@ impl Shell {
         self.ui.g.scale
     }
 
+    /// Keep DWM's own surfaces (resize gutters, snap preview, maximize animation) in the
+    /// same light / dark mode as the chrome, so they never flash white.
+    fn sync_dwm_theme(&mut self) {
+        let dark = theme::is_dark();
+        if self.dwm_dark == Some(dark) {
+            return;
+        }
+        self.dwm_dark = Some(dark);
+        set_dwm_flag(self.hwnd, DWMWA_USE_IMMERSIVE_DARK_MODE.0, dark);
+    }
+
     fn paint(&mut self) {
+        self.sync_dwm_theme();
         unsafe {
             self.ui.maximized = IsZoomed(self.hwnd).as_bool();
         }
@@ -365,6 +405,8 @@ impl Shell {
         let _p = crate::perf::scope("g.end", 0);
         self.ui.g.end();
         drop(_p);
+        // Only now move / show / hide the native web views: the new frame is already presented.
+        self.app.sync_webviews(&mut self.ui);
         let i = self.ui.input;
         // Clicks may change app state after the frame was drawn, so repaint once more. Wheel
         // and hover are already reflected in the frame that consumed them.
@@ -397,10 +439,14 @@ impl Shell {
             if let Some(seed) = self.app.omni.begin.take() {
                 let _ = SetWindowTextW(self.edit, &HSTRING::from(seed));
                 self.app.omni.editing = true;
+                set_edit_bg(theme::field_hover().colorref());
                 self.place_edit();
                 let _ = ShowWindow(self.edit, SW_SHOW);
                 let _ = SetFocus(Some(self.edit));
                 SendMessageW(self.edit, EM_SETSEL, Some(WPARAM(0)), Some(LPARAM(-1)));
+                // Paint it now (themed, via WM_ERASEBKGND / WM_CTLCOLOREDIT), after focus and
+                // selection are final, so no unpainted frame sits over the Direct2D pill.
+                let _ = UpdateWindow(self.edit);
                 changed = true;
             } else if self.app.omni.editing {
                 self.place_edit();
@@ -812,6 +858,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             WM_CTLCOLOREDIT => with_shell(|s| {
                 let hdc = HDC(wp.0 as *mut _);
                 let bg = theme::field_hover().colorref();
+                set_edit_bg(bg);
                 SetTextColor(hdc, COLORREF(theme::text().colorref()));
                 SetBkColor(hdc, COLORREF(bg));
                 if s.edit_brush_color != bg {

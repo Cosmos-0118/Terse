@@ -48,6 +48,20 @@ struct Notice {
     at: Instant,
 }
 
+/// The chrome's page colour as 8-bit RGB.
+fn page_rgb() -> [u8; 3] {
+    let c = theme::page();
+    [c.r, c.g, c.b].map(|v| (v.clamp(0.0, 1.0) * 255.0).round() as u8)
+}
+
+/// Layout the native web views must match once the current frame is on screen.
+struct PendingSync {
+    web_rect: Option<Rect>,
+    start_rect: Option<Rect>,
+    active_id: u64,
+    page: Page,
+}
+
 pub struct TerseApp {
     rt: Handle,
     notice: Option<Notice>,
@@ -103,6 +117,8 @@ pub struct TerseApp {
     start_theme: Option<String>,
     /// The Start Page needs its data (shortcuts, colours) pushed again.
     start_dirty: bool,
+    /// Web view layout computed by `frame`, applied by `sync_webviews` after presenting.
+    pending_sync: Option<PendingSync>,
     /// The active theme has a snapshot to go back to.
     can_undo: bool,
     /// The active theme's wallpaper, and the progress of choosing a new one.
@@ -123,6 +139,7 @@ impl TerseApp {
         crate::perf::set_enabled(settings.perf_log);
         crate::ui::theme::set(settings.theme);
         let shield = Rc::new(AdblockShield::new(settings.adblock_enabled, waker));
+        WebViewHost::set_blank_canvas(page_rgb());
         let webview = WebViewHost::new(hwnd, Rc::clone(&shield), waker);
         webview.set_appearance(crate::ui::theme::is_dark(), settings.force_dark_pages);
         let session = Session::load();
@@ -171,6 +188,7 @@ impl TerseApp {
             themes: Vec::new(),
             start_theme: None,
             start_dirty: true,
+            pending_sync: None,
             can_undo: false,
             start_wallpaper: None,
             media_status: settings::MediaStatus::Idle,
@@ -483,6 +501,7 @@ impl TerseApp {
     /// Activates the chosen theme in the chrome and tells pages which colour scheme to prefer.
     fn apply_theme(&mut self) {
         crate::ui::theme::set(self.settings.theme);
+        WebViewHost::set_blank_canvas(page_rgb());
         self.webview
             .set_appearance(crate::ui::theme::is_dark(), self.settings.force_dark_pages);
     }
@@ -711,6 +730,59 @@ impl TerseApp {
 
     // -------------------------------------------------------------- frame
 
+    /// Apply the layout `frame` computed to the native web views. Call after the frame has
+    /// been presented: showing the incoming view and hiding the outgoing one then happens on top
+    /// of an already-repainted window instead of exposing stale pixels for a frame.
+    pub fn sync_webviews(&mut self, ui: &mut Ui) {
+        let Some(PendingSync { web_rect, start_rect, active_id, page }) = self.pending_sync.take()
+        else {
+            return;
+        };
+        let _p = crate::perf::scope("webview-sync", 0);
+        match web_rect {
+            Some(r) if !self.minimized => {
+                self.webview
+                    .set_bounds(active_id, to_physical_rect(r, ui.g.scale));
+                self.webview.show_only(Some(active_id));
+            }
+            _ => self.webview.show_only(None),
+        }
+        if self.start_dirty {
+            self.start_dirty = false;
+            let json = self.start_init_json();
+            self.webview.start_page_set_init(json);
+        }
+        let bg = theme::page();
+        let bg = [bg.r, bg.g, bg.b].map(|v| (v.clamp(0.0, 1.0) * 255.0).round() as u8);
+        let start_phys = start_rect
+            .filter(|_| !self.minimized)
+            .map(|r| to_physical_rect(r, ui.g.scale));
+        let had_start = self.webview.start_page_live();
+        let view = self.start_theme.as_deref().map(|id| {
+            if page == Page::Editor { StartView::Editor(id) } else { StartView::Theme(id) }
+        });
+        self.webview.start_page_sync(view, start_phys, bg);
+        self.watch_theme_files(ui, page, had_start);
+        if start_phys.is_some() && !had_start {
+            // The web view is created asynchronously; check again shortly.
+            ui.request_frame_after(Duration::from_millis(50));
+        }
+        let start_next = self.webview.start_page_maintain();
+        let (discarded, next) = self.webview.maintain(self.active);
+        let next = match (next, start_next) {
+            (Some(a), Some(b)) => Some(a.min(b)),
+            (a, b) => a.or(b),
+        };
+        for id in discarded {
+            if let Some(t) = self.tab_mut(id) {
+                t.loading = false;
+                t.load.reset();
+            }
+        }
+        ui.request_frame_after(
+            next.map_or(Duration::from_secs(60), |d| d.max(Duration::from_secs(1))),
+        );
+    }
     /// Poll events, lay out and paint the whole window, and sync the native web view.
     /// Returns the actions to run once painting is finished.
     pub fn frame(&mut self, ui: &mut Ui) {
@@ -905,52 +977,9 @@ impl TerseApp {
             ui.g.fill_rect(Rect::ltrb(w - m, t, w, h), 0.0, theme::frame());
             ui.g.fill_rect(Rect::ltrb(0.0, h - m, w, h), 0.0, theme::frame());
         }
-        // Keep the native child windows in sync with the layout.
-        let _p = crate::perf::scope("webview-sync", 0);
-        match web_rect {
-            Some(r) if !self.minimized => {
-                self.webview
-                    .set_bounds(active_id, to_physical_rect(r, ui.g.scale));
-                self.webview.show_only(Some(active_id));
-            }
-            _ => self.webview.show_only(None),
-        }
-        if self.start_dirty {
-            self.start_dirty = false;
-            let json = self.start_init_json();
-            self.webview.start_page_set_init(json);
-        }
-        let bg = theme::page();
-        let bg = [bg.r, bg.g, bg.b].map(|v| (v.clamp(0.0, 1.0) * 255.0).round() as u8);
-        let start_phys = start_rect
-            .filter(|_| !self.minimized)
-            .map(|r| to_physical_rect(r, ui.g.scale));
-        let had_start = self.webview.start_page_live();
-        let view = self.start_theme.as_deref().map(|id| {
-            if page == Page::Editor { StartView::Editor(id) } else { StartView::Theme(id) }
-        });
-        self.webview.start_page_sync(view, start_phys, bg);
-        self.watch_theme_files(ui, page, had_start);
-        if start_phys.is_some() && !had_start {
-            // The web view is created asynchronously; check again shortly.
-            ui.request_frame_after(Duration::from_millis(50));
-        }
-        let start_next = self.webview.start_page_maintain();
-        let (discarded, next) = self.webview.maintain(self.active);
-        let next = match (next, start_next) {
-            (Some(a), Some(b)) => Some(a.min(b)),
-            (a, b) => a.or(b),
-        };
-        for id in discarded {
-            if let Some(t) = self.tab_mut(id) {
-                t.loading = false;
-                t.load.reset();
-            }
-        }
-        ui.request_frame_after(
-            next.map_or(Duration::from_secs(60), |d| d.max(Duration::from_secs(1))),
-        );
-        drop(_p);
+        // Native web views follow the layout only after this frame is presented (see
+        // `sync_webviews`), so a view never hides or moves before Direct2D has repainted.
+        self.pending_sync = Some(PendingSync { web_rect, start_rect, active_id, page });
 
         let _p = crate::perf::scope("actions", 0);
         for action in actions {

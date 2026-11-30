@@ -66,6 +66,9 @@ pub(super) struct StartPage {
     live: Option<Live>,
     creating: bool,
     visible: bool,
+    /// The native view is actually shown: only once its page has loaded, so the shell colour
+    /// is what you see until then.
+    shown: bool,
     bounds: Option<PhysicalRect>,
     /// What the web view currently shows: `(is the editor, theme id)`.
     view: Option<(bool, String)>,
@@ -238,7 +241,8 @@ impl WebViewHost {
                     let show = rect.is_some();
                     if show != sp.visible {
                         sp.visible = show;
-                        apply_visibility(live, show);
+                        sp.shown = show && sp.loaded.get();
+                        apply_visibility(live, sp.shown);
                         if show {
                             sp.hidden_since = None;
                             sp.suspended = false;
@@ -475,9 +479,22 @@ impl ControllerCtx {
             // Page loaded: hand it the current shortcuts / colours / visibility.
             let init_c = init.clone();
             let loaded_c = loaded.clone();
+            let shared = Rc::clone(&self.shared);
             let _ = webview.add_NavigationCompleted(
                 &NavigationCompletedEventHandler::create(Box::new(move |sender, _| {
                     loaded_c.set(true);
+                    // Loaded: reveal the view now if the shell wants it on screen.
+                    if let Ok(mut sh) = shared.try_borrow_mut() {
+                        let sp = &mut sh.start;
+                        if sp.visible
+                            && !sp.shown
+                            && let Some(live) = &sp.live
+                        {
+                            apply_visibility(live, true);
+                            sp.shown = true;
+                            sp.push_visibility();
+                        }
+                    }
                     if let Some(wv) = sender {
                         let json = init_c.borrow();
                         if !json.is_empty() {
@@ -545,7 +562,8 @@ impl ControllerCtx {
                 apply_bounds(&live, r);
             }
             sp.visible = rect.is_some();
-            apply_visibility(&live, sp.visible);
+            sp.shown = false;
+            apply_visibility(&live, false);
             let url = view_url(editor);
             unsafe {
                 let _ = live.webview.Navigate(PCWSTR(url.as_ptr()));

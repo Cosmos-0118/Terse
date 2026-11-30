@@ -199,6 +199,7 @@ impl WebViewHost {
                     pending_url: Some(url.to_string()),
                     bounds: None,
                     visible: false,
+                    hold: None,
                     hidden_since: Some(Instant::now()),
                     demoted: false,
                     suspended: false,
@@ -321,7 +322,19 @@ impl WebViewHost {
         let shared = Rc::clone(&self.shared);
         let mut sh = self.shared.borrow_mut();
         let mut shown = None;
-        for (&id, slot) in sh.slots.iter_mut() {
+        // Two passes: reveal the incoming view before hiding the outgoing one, so the window
+        // never shows a frame with neither (HashMap order is arbitrary).
+        let order = sh
+            .slots
+            .keys()
+            .copied()
+            .filter(|&id| Some(id) == tab)
+            .chain(sh.slots.keys().copied().filter(|&id| Some(id) != tab))
+            .collect::<Vec<_>>();
+        for id in order {
+            let Some(slot) = sh.slots.get_mut(&id) else {
+                continue;
+            };
             let visible = Some(id) == tab;
             if slot.visible == visible {
                 continue;
@@ -354,7 +367,7 @@ impl WebViewHost {
                 }
             }
             if let Some(live) = &slot.live {
-                apply_visibility(live, visible);
+                apply_visibility(live, visible && slot.hold.is_none());
             }
         }
         // A tab that is on screen again has a live page; any saved offset is stale.
@@ -377,6 +390,12 @@ impl WebViewHost {
                 let _ = live.controller.Close();
             }
         }
+    }
+
+    /// Colour of blank / still-loading tabs (the chrome's page colour). Call before the first
+    /// host is created so even the initial controllers start on it.
+    pub fn set_blank_canvas(rgb: [u8; 3]) {
+        controller::set_blank_canvas(rgb);
     }
 
     /// Tell pages whether the browser prefers a dark colour scheme and whether to darken
@@ -440,6 +459,22 @@ impl WebViewHost {
         let mut next: Option<Duration> = None;
         {
             let mut sh = self.shared.borrow_mut();
+            // A held view that never reports a page (slow DNS, stalled load) is shown anyway.
+            for slot in sh.slots.values_mut() {
+                let Some(since) = slot.hold else { continue };
+                let age = now.duration_since(since);
+                if age >= HOLD_MAX {
+                    slot.hold = None;
+                    if slot.visible
+                        && let Some(live) = &slot.live
+                    {
+                        apply_visibility(live, true);
+                    }
+                } else {
+                    let left = HOLD_MAX - age;
+                    next = Some(next.map_or(left, |n| n.min(left)));
+                }
+            }
             let mut live_count = sh.slots.values().filter(|s| s.live.is_some()).count();
             // Oldest-hidden first, so the cap evicts the least recently used tabs.
             let mut order: Vec<u64> = sh

@@ -1,10 +1,10 @@
 //! The address bar's native EDIT control: creation, font, and a subclass procedure that turns
 //! Enter / Escape / blur / browser shortcuts into private messages for the main window.
 
-use std::sync::atomic::{AtomicIsize, Ordering};
+use std::sync::atomic::{AtomicIsize, AtomicU32, Ordering};
 
-use windows::Win32::Foundation::{HINSTANCE, HWND, LPARAM, LRESULT, WPARAM};
-use windows::Win32::Graphics::Gdi::{CreateFontW, HFONT};
+use windows::Win32::Foundation::{COLORREF, HINSTANCE, HWND, LPARAM, LRESULT, RECT, WPARAM};
+use windows::Win32::Graphics::Gdi::{CreateFontW, CreateSolidBrush, DeleteObject, FillRect, HDC, HFONT};
 use windows::Win32::UI::Controls::{EM_SETMARGINS, EM_SETSEL};
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     GetKeyState, VK_CONTROL, VK_ESCAPE, VK_MENU, VK_RETURN, VK_SHIFT,
@@ -18,6 +18,12 @@ use crate::model::shortcuts;
 const EDIT_TEXT_PX: f32 = 14.0;
 
 static OLD_EDIT_PROC: AtomicIsize = AtomicIsize::new(0);
+/// Background colour (COLORREF) the control erases itself with; kept in sync by the shell.
+static EDIT_BG: AtomicU32 = AtomicU32::new(0);
+
+pub fn set_edit_bg(colorref: u32) {
+    EDIT_BG.store(colorref, Ordering::Relaxed);
+}
 
 /// Current (ctrl, shift, alt) key state.
 pub fn mods() -> (bool, bool, bool) {
@@ -112,6 +118,19 @@ unsafe extern "system" fn edit_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM
             }
             // Swallow Enter / Escape / Ctrl+A characters so the control doesn't beep.
             WM_CHAR if matches!(wp.0, 1 | 13 | 27) => return LRESULT(0),
+            // Erase with the themed field colour. The stock proc can fill with COLOR_WINDOW
+            // (white) before WM_CTLCOLOREDIT paints, which shows as a flash when the control
+            // appears over the dark address pill.
+            WM_ERASEBKGND => {
+                let hdc = HDC(wp.0 as *mut _);
+                let mut rc = RECT::default();
+                if GetClientRect(hwnd, &mut rc).is_ok() {
+                    let brush = CreateSolidBrush(COLORREF(EDIT_BG.load(Ordering::Relaxed)));
+                    FillRect(hdc, &rc, brush);
+                    let _ = DeleteObject(brush.into());
+                    return LRESULT(1);
+                }
+            }
             WM_KILLFOCUS => post(WM_APP_EDIT_BLUR, 0, 0),
             _ => {}
         }
