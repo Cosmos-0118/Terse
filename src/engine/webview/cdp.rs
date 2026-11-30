@@ -166,6 +166,15 @@ fn call(wv: &ICoreWebView2, session: &str, tab: u64, method: &'static str, param
     }
 }
 
+/// Turns Chromium's automatic dark rendering of light pages on or off for one tab.
+pub(super) fn set_auto_dark(webview: &ICoreWebView2, tab: u64, on: bool) {
+    if std::env::var_os("TERSE_NO_CDP").is_some() {
+        return;
+    }
+    let params = if on { r#"{"enabled":true}"# } else { "{}" };
+    call(webview, "", tab, "Emulation.setAutoDarkModeOverride", params);
+}
+
 /// Listens to one DevTools event of a tab; returns the token that removes the listener.
 fn subscribe(webview: &ICoreWebView2, tab: u64, name: &'static str) -> Option<i64> {
     let receiver = unsafe {

@@ -9,16 +9,12 @@ use crate::ui::{Input, Resp, Ui, icons, id_of, theme};
 
 pub const RADIUS: f32 = 12.0;
 pub const TOP_PAD: f32 = 32.0;
-pub const CARD_BORDER: Color = Color::rgba(255, 255, 255, 0.06);
-pub const SELECTED: Color = Color::rgba(138, 180, 248, 0.14);
-/// Amber, for "replaced" rather than "blocked".
-pub const WARN: Color = Color::rgb(253, 214, 99);
 
 const CHIP_H: f32 = 32.0;
 
 pub fn panel(ui: &mut Ui, r: Rect) {
-    ui.g.fill_rect(r, RADIUS, theme::CARD);
-    ui.g.stroke_rect(r, RADIUS, CARD_BORDER, 1.0);
+    ui.g.fill_rect(r, RADIUS, theme::card());
+    ui.g.stroke_rect(r, RADIUS, theme::card_border(), 1.0);
 }
 
 /// Left edge and width of the centred content column.
@@ -39,7 +35,7 @@ impl Scroll {
     /// only reaches widgets while it is over the pane, so rows scrolled up under the toolbar
     /// can't be clicked through it. Pass the returned input to [`Scroll::end`].
     pub fn begin(&mut self, ui: &mut Ui, pane: Rect) -> Input {
-        ui.g.fill_rect(pane, 0.0, theme::PAGE);
+        ui.g.fill_rect(pane, 0.0, theme::page());
         ui.g.push_clip(pane);
         let real = ui.input;
         if !pane.contains(ui.input.mouse) {
@@ -56,7 +52,7 @@ impl Scroll {
         if max > 0.0 {
             let th = (pane.h() * pane.h() / content_h).max(32.0);
             let ty = pane.t + (pane.h() - th) * (self.offset / max);
-            ui.g.fill_rect(Rect::xywh(pane.r - 8.0, ty, 4.0, th), 2.0, Color::rgba(255, 255, 255, 0.16));
+            ui.g.fill_rect(Rect::xywh(pane.r - 8.0, ty, 4.0, th), 2.0, theme::scroll_thumb());
         }
         ui.g.pop_clip();
         ui.input = real;
@@ -76,11 +72,11 @@ pub fn header(
     subtitle: &str,
     icon: impl FnOnce(&mut Gfx, Pt, Color),
 ) -> f32 {
-    icon(&mut ui.g, pt(x + 14.0, y + 22.0), theme::ACCENT);
+    icon(&mut ui.g, pt(x + 14.0, y + 22.0), theme::accent());
     let tx = x + 42.0;
     let tr = (x + w - reserve).max(tx + 80.0);
-    ui.g.text_ex(Rect::ltrb(tx, y - 2.0, tr, y + 26.0), title, 24.0, theme::TEXT, Align::Left, true, true);
-    ui.g.text_ex(Rect::ltrb(tx, y + 26.0, tr, y + 46.0), subtitle, 13.0, theme::TEXT_DIM, Align::Left, false, true);
+    ui.g.text_ex(Rect::ltrb(tx, y - 2.0, tr, y + 26.0), title, 24.0, theme::text(), Align::Left, true, true);
+    ui.g.text_ex(Rect::ltrb(tx, y + 26.0, tr, y + 46.0), subtitle, 13.0, theme::text_dim(), Align::Left, false, true);
     y + 44.0
 }
 
@@ -100,26 +96,26 @@ pub fn search_field(ui: &mut Ui, id: u64, rect: Rect, text: &mut String, placeho
 
     let cy = rect.center().y;
     let r = rect.h() / 2.0;
-    ui.g.fill_rect(rect, r, theme::FIELD);
+    ui.g.fill_rect(rect, r, theme::field());
     // Accent only while filtering, so an idle box doesn't read as focused.
     if text.is_empty() {
-        ui.g.stroke_rect(rect, r, theme::BORDER, 1.0);
+        ui.g.stroke_rect(rect, r, theme::border(), 1.0);
     } else {
-        ui.g.stroke_rect(rect, r, theme::ACCENT.mul_alpha(0.8), 1.5);
+        ui.g.stroke_rect(rect, r, theme::accent().mul_alpha(0.8), 1.5);
     }
-    icons::search(&mut ui.g, pt(rect.l + 22.0, cy), 15.0, theme::TEXT_DIM);
+    icons::search(&mut ui.g, pt(rect.l + 22.0, cy), 15.0, theme::text_dim());
 
     let left = rect.l + 42.0;
     let right = rect.r - 44.0;
     let line = Rect::ltrb(left, cy - 12.0, right, cy + 12.0);
     if text.is_empty() {
-        ui.g.text_ex(line, placeholder, 14.0, theme::TEXT_FAINT, Align::Left, false, true);
+        ui.g.text_ex(line, placeholder, 14.0, theme::text_faint(), Align::Left, false, true);
     } else {
-        ui.g.text_ex(line, text, 14.0, theme::TEXT, Align::Left, false, true);
+        ui.g.text_ex(line, text, 14.0, theme::text(), Align::Left, false, true);
     }
     let caret_x = (left + ui.g.measure(text, 14.0, false)).min(right);
     if ((ui.time / 0.5) as u64).is_multiple_of(2) {
-        ui.g.line(pt(caret_x + 1.0, cy - 9.0), pt(caret_x + 1.0, cy + 9.0), theme::TEXT, 1.2);
+        ui.g.line(pt(caret_x + 1.0, cy - 9.0), pt(caret_x + 1.0, cy + 9.0), theme::text(), 1.2);
     }
     ui.request_frame_after(Duration::from_millis(500));
 
@@ -138,14 +134,14 @@ fn chip(ui: &mut Ui, id: u64, at: Pt, label: &str, on: bool) -> (Rect, bool) {
     let resp = ui.interact(id, r);
     let (h, p) = ui.hover_press(id, &resp);
     if on {
-        ui.g.fill_rect(r, CHIP_H / 2.0, SELECTED);
+        ui.g.fill_rect(r, CHIP_H / 2.0, theme::selected());
     } else {
-        ui.g.stroke_rect(r, CHIP_H / 2.0, theme::BORDER, 1.0);
+        ui.g.stroke_rect(r, CHIP_H / 2.0, theme::border(), 1.0);
         if h > 0.0 {
             ui.g.fill_rect(r, CHIP_H / 2.0, wash(h, p));
         }
     }
-    let col = if on { theme::ACCENT } else { theme::TEXT };
+    let col = if on { theme::accent() } else { theme::text() };
     ui.g.text_ex(r, label, 13.0, col, Align::Center, on, false);
     (r, resp.clicked)
 }
@@ -174,7 +170,7 @@ pub fn chip_row(ui: &mut Ui, tag: &str, x: f32, y: f32, w: f32, items: &[(String
 pub fn danger_button(ui: &mut Ui, id: u64, rect: Rect, label: &str) -> bool {
     let resp: Resp = ui.interact(id, rect);
     let (h, p) = ui.hover_press(id, &resp);
-    ui.g.fill_rect(rect, 8.0, theme::DANGER.mul_alpha(0.16 + 0.10 * h + 0.10 * p));
-    ui.g.text_ex(rect, label, 13.0, theme::DANGER, Align::Center, true, true);
+    ui.g.fill_rect(rect, 8.0, theme::danger().mul_alpha(0.16 + 0.10 * h + 0.10 * p));
+    ui.g.text_ex(rect, label, 13.0, theme::danger(), Align::Center, true, true);
     resp.clicked
 }

@@ -9,7 +9,7 @@ use crate::platform::gfx::{Align, Color, Gfx, Pt, Rect, pt};
 use crate::model::blocklog::{BlockEntry, BlockKind, BlockLog, MAX_ENTRIES};
 use crate::model::datetime::clock24;
 use crate::model::omnibox::host_of;
-use crate::model::settings::{AppSettings, MAX_SHORTCUTS, SearchEngine};
+use crate::model::settings::{AppSettings, MAX_SHORTCUTS, SearchEngine, ThemeId};
 use crate::model::storage;
 use crate::model::tab::{DIAGNOSTICS_URL, PRIVACY_URL};
 use crate::app::actions::AppAction;
@@ -46,6 +46,7 @@ pub struct SettingsData<'a> {
 enum Section {
     #[default]
     Search,
+    Appearance,
     Privacy,
     Startup,
     NewTab,
@@ -58,8 +59,9 @@ enum Section {
 }
 
 impl Section {
-    const ALL: [Section; 8] = [
+    const ALL: [Section; 9] = [
         Section::Search,
+        Section::Appearance,
         Section::Privacy,
         Section::Startup,
         Section::NewTab,
@@ -72,6 +74,7 @@ impl Section {
     fn title(self) -> &'static str {
         match self {
             Section::Search => "Search engine",
+            Section::Appearance => "Appearance",
             Section::Privacy => "Privacy and security",
             Section::Startup => "On startup",
             Section::NewTab => "New tab page",
@@ -85,6 +88,7 @@ impl Section {
     fn blurb(self) -> &'static str {
         match self {
             Section::Search => "Used for searches typed in the address bar and on the New Tab page.",
+            Section::Appearance => "Pick a colour theme for Terse and how websites are shown.",
             Section::Privacy => "Block ads and trackers, and see what was stopped.",
             Section::Startup => "Choose what Terse shows when it starts.",
             Section::NewTab => "Choose the sites shown on the New Tab page.",
@@ -112,6 +116,7 @@ impl Section {
         let s = 18.0;
         match self {
             Section::Search => icons::search(g, c, s, col),
+            Section::Appearance => icons::palette(g, c, s, col),
             Section::Privacy => icons::shield(g, c, s, col, false),
             Section::Startup => icons::power(g, c, s, col),
             Section::NewTab => icons::grid(g, c, s, col),
@@ -185,10 +190,6 @@ const KIND_W: f32 = 108.0;
 const PAGE_W: f32 = 168.0;
 /// Below this column width the "Page" column is dropped.
 const PAGE_MIN_W: f32 = 600.0;
-const CARD_BORDER: Color = Color::rgba(255, 255, 255, 0.06);
-const SELECTED: Color = Color::rgba(138, 180, 248, 0.14);
-const KEYCAP: Color = Color::rgb(56, 57, 62);
-const KEYCAP_EDGE: Color = Color::rgb(24, 25, 28);
 
 /// Left edge, width and running y of the content column.
 struct Col {
@@ -211,7 +212,7 @@ pub fn render(
     favicons: &mut FaviconCache,
     actions: &mut Vec<AppAction>,
 ) {
-    ui.g.fill_rect(full, 0.0, theme::PAGE);
+    ui.g.fill_rect(full, 0.0, theme::page());
     ui.g.push_clip(full);
 
     let compact = full.w() < COMPACT_BELOW;
@@ -238,13 +239,14 @@ pub fn render(
 
     ui.g.push_clip(pane);
     let sec = state.section;
-    ui.g.text_ex(Rect::xywh(c.x, c.y, c.w, 34.0), sec.title(), 24.0, theme::TEXT, Align::Left, true, true);
+    ui.g.text_ex(Rect::xywh(c.x, c.y, c.w, 34.0), sec.title(), 24.0, theme::text(), Align::Left, true, true);
     c.y += 34.0 + 2.0;
-    ui.g.text_ex(Rect::xywh(c.x, c.y, c.w, 20.0), sec.blurb(), 13.5, theme::TEXT_DIM, Align::Left, false, true);
+    ui.g.text_ex(Rect::xywh(c.x, c.y, c.w, 20.0), sec.blurb(), 13.5, theme::text_dim(), Align::Left, false, true);
     c.y += 20.0 + 24.0;
 
     match sec {
         Section::Search => search_section(ui, &mut c, &data, favicons, actions),
+        Section::Appearance => appearance_section(ui, &mut c, &data, actions),
         Section::Privacy => privacy_section(ui, &mut c, pane, state, &data, actions),
         Section::Startup => startup_section(ui, &mut c, &data, actions),
         Section::NewTab => newtab_section(ui, &mut c, &data, favicons, actions),
@@ -259,7 +261,7 @@ pub fn render(
     if max_scroll > 0.0 {
         let th = (pane.h() * pane.h() / state.content_h).max(32.0);
         let ty = pane.t + (pane.h() - th) * (state.scroll / max_scroll);
-        ui.g.fill_rect(Rect::xywh(pane.r - 8.0, ty, 4.0, th), 2.0, Color::rgba(255, 255, 255, 0.16));
+        ui.g.fill_rect(Rect::xywh(pane.r - 8.0, ty, 4.0, th), 2.0, theme::scroll_thumb());
     }
     ui.g.pop_clip();
     ui.input = real_input;
@@ -271,13 +273,13 @@ pub fn render(
 fn sidebar(ui: &mut Ui, side: Rect, state: &mut SettingsState, compact: bool, actions: &mut Vec<AppAction>) {
     let logo_x = if compact { side.l + (side.w() - 36.0) / 2.0 } else { side.l + 24.0 };
     let logo = Rect::xywh(logo_x, side.t + 20.0, 36.0, 36.0);
-    icons::gear(&mut ui.g, logo.center(), 24.0, theme::ACCENT);
+    icons::gear(&mut ui.g, logo.center(), 24.0, theme::accent());
     if !compact {
         ui.g.text_ex(
             Rect::ltrb(logo.r + 12.0, logo.t, side.r - 16.0, logo.b),
             "Settings",
             20.0,
-            theme::TEXT,
+            theme::text(),
             Align::Left,
             true,
             true,
@@ -288,7 +290,7 @@ fn sidebar(ui: &mut Ui, side: Rect, state: &mut SettingsState, compact: bool, ac
     for sec in Section::ALL {
         if sec.starts_group() {
             let ly = (y + 8.0).round() + 0.5;
-            ui.g.line(pt(side.l + 16.0, ly), pt(side.r - 16.0, ly), theme::DIVIDER, 1.0);
+            ui.g.line(pt(side.l + 16.0, ly), pt(side.r - 16.0, ly), theme::divider(), 1.0);
             y += 17.0;
         }
         let r = if compact {
@@ -301,15 +303,15 @@ fn sidebar(ui: &mut Ui, side: Rect, state: &mut SettingsState, compact: bool, ac
         let (h, p) = ui.hover_press(id, &resp);
         let on = state.section == sec;
         if on {
-            ui.g.fill_rect(r, 10.0, SELECTED);
+            ui.g.fill_rect(r, 10.0, theme::selected());
         } else if h > 0.0 {
             ui.g.fill_rect(r, 10.0, wash(h, p));
         }
-        let col = if on { theme::ACCENT } else { theme::ICON.lerp(theme::TEXT, h) };
+        let col = if on { theme::accent() } else { theme::icon().lerp(theme::text(), h) };
         let icon_at = if compact { r.center() } else { pt(r.l + 22.0, r.center().y) };
         sec.icon(&mut ui.g, icon_at, col);
         if !compact {
-            let text_col = if on { theme::ACCENT } else { theme::TEXT };
+            let text_col = if on { theme::accent() } else { theme::text() };
             let label = Rect::ltrb(r.l + 44.0, r.t, r.r - 8.0, r.b);
             ui.g.text_ex(label, sec.title(), 13.5, text_col, Align::Left, on, true);
         }
@@ -323,7 +325,7 @@ fn sidebar(ui: &mut Ui, side: Rect, state: &mut SettingsState, compact: bool, ac
     }
 
     let x = side.r.round() - 0.5;
-    ui.g.line(pt(x, side.t), pt(x, side.b), theme::DIVIDER, 1.0);
+    ui.g.line(pt(x, side.t), pt(x, side.b), theme::divider(), 1.0);
 }
 
 // ----------------------------------------------------------------- sections
@@ -350,7 +352,7 @@ fn search_section(
         let logo_c = pt(c.x + PAD_X + 14.0, row.center().y);
         match favicons.get(e.icon_url()) {
             Some(icon) => {
-                ui.g.fill_circle(logo_c, 14.0, theme::FIELD);
+                ui.g.fill_circle(logo_c, 14.0, theme::field());
                 ui.g.image(
                     e.icon_url(),
                     icon.w,
@@ -362,9 +364,73 @@ fn search_section(
             None => icons::letter_badge(&mut ui.g, logo_c, 28.0, e.name()),
         }
         let l = c.x + PAD_X + 42.0;
-        row_text(ui, l, c.right() - PAD_X - 40.0, row.t, h, e.name(), e.domain(), theme::TEXT_DIM);
+        row_text(ui, l, c.right() - PAD_X - 40.0, row.t, h, e.name(), e.domain(), theme::text_dim());
     }
     c.y += engines.len() as f32 * h;
+}
+
+fn appearance_section(ui: &mut Ui, c: &mut Col, data: &SettingsData<'_>, actions: &mut Vec<AppAction>) {
+    let h = 56.0;
+    let themes = ThemeId::ALL;
+    card(ui, c, themes.len() as f32 * h);
+    for (i, t) in themes.into_iter().enumerate() {
+        let row = Rect::xywh(c.x, c.y + i as f32 * h, c.w, h);
+        if i > 0 {
+            divider(ui, c, row.t);
+        }
+        let on = t == data.settings.theme;
+        if choice_row(ui, id_of(("theme", i)), row, on) && !on {
+            actions.push(AppAction::SetTheme(t));
+        }
+        swatch(ui, Rect::xywh(c.x + PAD_X, row.t + (h - 30.0) / 2.0, 46.0, 30.0), theme::preview(t));
+        let desc = match t {
+            ThemeId::System => "Match Windows light or dark mode",
+            ThemeId::Light => "Bright, like Chrome and Edge",
+            ThemeId::Dark => "Neutral dark, like Chrome and Edge",
+            ThemeId::CatppuccinMocha => "Soft pastel on deep purple-grey",
+            ThemeId::Nord => "Cool, muted arctic blues",
+            ThemeId::TokyoNight => "Deep blue with neon accents",
+            ThemeId::Gruvbox => "Warm retro browns and amber",
+            ThemeId::RosePine => "Quiet, low-contrast rose and iris",
+            ThemeId::Dracula => "High-contrast purple and pink",
+        };
+        row_text(ui, c.x + PAD_X + 60.0, c.right() - PAD_X - 40.0, row.t, h, t.name(), desc, theme::text_dim());
+    }
+    c.y += themes.len() as f32 * h;
+
+    group_label(ui, c, "Websites");
+    let on = data.settings.force_dark_pages;
+    let card_y = c.y;
+    card(ui, c, ROW_H);
+    row_text(
+        ui,
+        c.x + PAD_X,
+        c.right() - PAD_X - 56.0,
+        card_y,
+        ROW_H,
+        "Darken websites",
+        "Render sites that have no dark theme of their own in dark colours",
+        theme::text_dim(),
+    );
+    if toggle(
+        ui,
+        id_of("force-dark-toggle"),
+        pt(c.right() - PAD_X - 36.0, card_y + (ROW_H - 20.0) / 2.0),
+        on,
+    ) {
+        actions.push(AppAction::SetForceDarkPages(!on));
+    }
+    c.y += ROW_H;
+}
+
+/// Miniature browser window painted in a theme's colours.
+fn swatch(ui: &mut Ui, r: Rect, p: &theme::Palette) {
+    ui.g.fill_rect(r, 6.0, p.frame);
+    let body = Rect::ltrb(r.l + 3.0, r.t + 9.0, r.r - 3.0, r.b - 3.0);
+    ui.g.fill_rect(body, 3.0, p.page);
+    ui.g.fill_rect(Rect::ltrb(body.l, body.t, body.r, body.t + 6.0), 0.0, p.toolbar);
+    ui.g.fill_circle(pt(body.r - 7.0, body.b - 6.0), 3.0, p.accent);
+    ui.g.stroke_rect(r, 6.0, p.border, 1.0);
 }
 
 fn privacy_section(
@@ -382,7 +448,7 @@ fn privacy_section(
     // Protection: the switch and the lists behind it.
     let card_y = c.y;
     card(ui, c, ROW_H * 2.0);
-    row_text(ui, c.x + PAD_X, text_r, card_y, ROW_H, "Block ads and trackers", "Applies to every site you visit", theme::TEXT_DIM);
+    row_text(ui, c.x + PAD_X, text_r, card_y, ROW_H, "Block ads and trackers", "Applies to every site you visit", theme::text_dim());
     if toggle(ui, id_of("adblock-toggle"), toggle_at(c, card_y), s.adblock_enabled) {
         actions.push(AppAction::ToggleAdblock);
     }
@@ -390,10 +456,10 @@ fn privacy_section(
     divider(ui, c, row2);
     let rules = thousands(data.rule_count);
     let (status, color) = match data.filter_status {
-        FilterStatus::Idle => (format!("{rules} rules from EasyList, EasyPrivacy and uBlock"), theme::TEXT_DIM),
-        FilterStatus::Updating => ("Downloading…".to_string(), theme::TEXT_DIM),
-        FilterStatus::Updated => (format!("Up to date · {rules} rules"), theme::SUCCESS),
-        FilterStatus::Failed(e) => (format!("Update failed: {e}"), theme::DANGER),
+        FilterStatus::Idle => (format!("{rules} rules from EasyList, EasyPrivacy and uBlock"), theme::text_dim()),
+        FilterStatus::Updating => ("Downloading…".to_string(), theme::text_dim()),
+        FilterStatus::Updated => (format!("Up to date · {rules} rules"), theme::success()),
+        FilterStatus::Failed(e) => (format!("Update failed: {e}"), theme::danger()),
     };
     row_text(ui, c.x + PAD_X, text_r, row2, ROW_H, "Filter lists", &status, color);
     let busy = matches!(data.filter_status, FilterStatus::Updating);
@@ -420,12 +486,12 @@ fn activity_log(
     // Heading, with the session total on the right.
     c.y += 28.0;
     let head = Rect::xywh(c.x + 4.0, c.y, c.w - 4.0, 20.0);
-    ui.g.text_ex(head, "Activity", 13.0, theme::TEXT_DIM, Align::Left, true, false);
+    ui.g.text_ex(head, "Activity", 13.0, theme::text_dim(), Align::Left, true, false);
     let total = match data.blocked_total {
         0 => "Nothing stopped yet".to_string(),
         n => format!("{} stopped this session", thousands(n)),
     };
-    ui.g.text_ex(head, &total, 12.5, theme::TEXT_FAINT, Align::Right, false, true);
+    ui.g.text_ex(head, &total, 12.5, theme::text_faint(), Align::Right, false, true);
     c.y += 20.0 + 10.0;
 
     kit::search_field(
@@ -478,7 +544,7 @@ fn activity_log(
 
     let (t, b) = (table.t, table.t + LOG_HEAD_H);
     let mut head = |l: f32, r: f32, s: &str| {
-        ui.g.text_ex(Rect::ltrb(l, t, r, b), s, 12.0, theme::TEXT_FAINT, Align::Left, false, true);
+        ui.g.text_ex(Rect::ltrb(l, t, r, b), s, 12.0, theme::text_faint(), Align::Left, false, true);
     };
     head(cols.time, cols.kind, "Time");
     head(cols.kind, cols.request, "Status");
@@ -488,7 +554,7 @@ fn activity_log(
     }
     let body = Rect::ltrb(table.l, b, table.r, table.b);
     let ly = b.round() + 0.5;
-    ui.g.line(pt(table.l, ly), pt(table.r, ly), theme::DIVIDER, 1.0);
+    ui.g.line(pt(table.l, ly), pt(table.r, ly), theme::divider(), 1.0);
 
     if shown.is_empty() {
         let (title, note) = if !data.settings.adblock_enabled && log.is_empty() {
@@ -501,8 +567,8 @@ fn activity_log(
             ("Nothing of this kind", "Choose another filter.")
         };
         let mid = body.center().y;
-        ui.g.text_ex(Rect::ltrb(body.l, mid - 20.0, body.r, mid), title, 14.0, theme::TEXT, Align::Center, false, true);
-        ui.g.text_ex(Rect::ltrb(body.l, mid, body.r, mid + 20.0), note, 12.5, theme::TEXT_DIM, Align::Center, false, true);
+        ui.g.text_ex(Rect::ltrb(body.l, mid - 20.0, body.r, mid), title, 14.0, theme::text(), Align::Center, false, true);
+        ui.g.text_ex(Rect::ltrb(body.l, mid, body.r, mid + 20.0), note, 12.5, theme::text_dim(), Align::Center, false, true);
     }
     for (i, e) in shown.iter().enumerate() {
         let row = Rect::xywh(body.l, body.t + i as f32 * LOG_ROW_H, body.w(), LOG_ROW_H);
@@ -517,7 +583,7 @@ fn activity_log(
     c.y = table.b + 10.0;
 
     let note = format!("Kept in memory for this session only, up to the latest {} entries.", thousands(MAX_ENTRIES as u64));
-    ui.g.text_ex(Rect::xywh(c.x + 4.0, c.y, c.w - 4.0, 18.0), &note, 12.0, theme::TEXT_FAINT, Align::Left, false, true);
+    ui.g.text_ex(Rect::xywh(c.x + 4.0, c.y, c.w - 4.0, 18.0), &note, 12.0, theme::text_faint(), Align::Left, false, true);
     c.y += 18.0;
 }
 
@@ -544,26 +610,26 @@ impl LogCols {
 
 fn log_row(ui: &mut Ui, row: Rect, cols: &LogCols, e: &BlockEntry, offset: i64) {
     let (t, b) = (row.t, row.b);
-    ui.g.text_ex(Rect::ltrb(cols.time, t, cols.kind, b), &clock24(e.time, offset), 12.5, theme::TEXT_DIM, Align::Left, false, true);
+    ui.g.text_ex(Rect::ltrb(cols.time, t, cols.kind, b), &clock24(e.time, offset), 12.5, theme::text_dim(), Align::Left, false, true);
 
     // Status: a coloured dot and the kind.
-    let color = if e.kind == BlockKind::Replaced { kit::WARN } else { theme::DANGER };
+    let color = if e.kind == BlockKind::Replaced { theme::warn() } else { theme::danger() };
     ui.g.fill_circle(pt(cols.kind + 3.5, row.center().y), 3.5, color);
-    ui.g.text_ex(Rect::ltrb(cols.kind + 15.0, t, cols.request - 8.0, b), e.kind.label(), 13.0, theme::TEXT, Align::Left, false, true);
+    ui.g.text_ex(Rect::ltrb(cols.kind + 15.0, t, cols.request - 8.0, b), e.kind.label(), 13.0, theme::text(), Align::Left, false, true);
 
     // Request: the host, then its resource type in faint text when there is room.
     let name = if e.host.is_empty() { e.url.as_str() } else { e.host.as_str() };
-    ui.g.text_ex(Rect::ltrb(cols.request, t, cols.request_r, b), name, 13.5, theme::TEXT, Align::Left, false, true);
+    ui.g.text_ex(Rect::ltrb(cols.request, t, cols.request_r, b), name, 13.5, theme::text(), Align::Left, false, true);
     if !e.resource.is_empty() {
         let rx = cols.request + ui.g.measure(name, 13.5, false) + 8.0;
         if rx + 48.0 < cols.request_r {
-            ui.g.text_ex(Rect::ltrb(rx, t, cols.request_r, b), &e.resource, 12.0, theme::TEXT_FAINT, Align::Left, false, true);
+            ui.g.text_ex(Rect::ltrb(rx, t, cols.request_r, b), &e.resource, 12.0, theme::text_faint(), Align::Left, false, true);
         }
     }
 
     if cols.page < cols.right {
         let page = if e.page_host.is_empty() { "–" } else { e.page_host.as_str() };
-        ui.g.text_ex(Rect::ltrb(cols.page, t, cols.right, b), page, 13.0, theme::TEXT_DIM, Align::Left, false, true);
+        ui.g.text_ex(Rect::ltrb(cols.page, t, cols.right, b), page, 13.0, theme::text_dim(), Align::Left, false, true);
     }
 }
 
@@ -600,7 +666,7 @@ fn diagnostics_section(
         if i > 0 {
             divider(ui, c, y);
         }
-        row_text(ui, c.x + PAD_X, text_r, y, ROW_H, title, desc, theme::TEXT_DIM);
+        row_text(ui, c.x + PAD_X, text_r, y, ROW_H, title, desc, theme::text_dim());
         if toggle(ui, id_of(id), pt(c.right() - PAD_X - 36.0, y + (ROW_H - 20.0) / 2.0), on) {
             actions.push(action);
         }
@@ -616,7 +682,7 @@ fn diagnostics_section(
         1 => "1 request in this session's log".to_string(),
         n => format!("{} requests in this session's log", thousands(n as u64)),
     };
-    row_text(ui, c.x + PAD_X, text_r, card_y, ROW_H, "Blocked requests", &desc, theme::TEXT_DIM);
+    row_text(ui, c.x + PAD_X, text_r, card_y, ROW_H, "Blocked requests", &desc, theme::text_dim());
     let btn = Rect::xywh(c.right() - PAD_X - 92.0, card_y + (ROW_H - 32.0) / 2.0, 92.0, 32.0);
     if button(ui, id_of("view-log"), btn, "View log", true) {
         state.section = Section::Privacy;
@@ -631,7 +697,7 @@ fn diagnostics_section(
     let dir = state
         .logs_dir
         .get_or_insert_with(|| storage::logs_dir().display().to_string());
-    row_text(ui, c.x + PAD_X, c.right() - PAD_X, card_y, ROW_H, "Saved to", dir, theme::TEXT_DIM);
+    row_text(ui, c.x + PAD_X, c.right() - PAD_X, card_y, ROW_H, "Saved to", dir, theme::text_dim());
     c.y += ROW_H;
 }
 fn startup_section(ui: &mut Ui, c: &mut Col, data: &SettingsData<'_>, actions: &mut Vec<AppAction>) {
@@ -649,7 +715,7 @@ fn startup_section(ui: &mut Ui, c: &mut Col, data: &SettingsData<'_>, actions: &
         if choice_row(ui, id_of(("startup", i)), row, on) && !on {
             actions.push(AppAction::SetRestoreSession(restore));
         }
-        row_text(ui, c.x + PAD_X, c.right() - PAD_X - 40.0, row.t, ROW_H, title, desc, theme::TEXT_DIM);
+        row_text(ui, c.x + PAD_X, c.right() - PAD_X - 40.0, row.t, ROW_H, title, desc, theme::text_dim());
     }
     c.y += options.len() as f32 * ROW_H;
 }
@@ -676,7 +742,7 @@ fn newtab_section(
         ROW_H,
         "Show recently visited sites",
         "Your most visited sites appear below the search box",
-        theme::TEXT_DIM,
+        theme::text_dim(),
     );
     if toggle(
         ui,
@@ -693,7 +759,7 @@ fn newtab_section(
         1 => "1 site remembered from your browsing".to_string(),
         n => format!("{n} sites remembered from your browsing"),
     };
-    row_text(ui, c.x + PAD_X, text_r, row2, ROW_H, "Browsing history for this page", &desc, theme::TEXT_DIM);
+    row_text(ui, c.x + PAD_X, text_r, row2, ROW_H, "Browsing history for this page", &desc, theme::text_dim());
     let btn = Rect::xywh(c.right() - PAD_X - 92.0, row2 + (ROW_H - 32.0) / 2.0, 92.0, 32.0);
     if button(ui, id_of("clear-sites"), btn, "Clear", n > 0) {
         actions.push(AppAction::ClearTopSites);
@@ -714,12 +780,12 @@ fn newtab_section(
         let icon_url = site.icon_url();
         match favicons.get(&icon_url) {
             Some(icon) => {
-                ui.g.fill_circle(logo_c, 14.0, theme::FIELD);
+                ui.g.fill_circle(logo_c, 14.0, theme::field());
                 ui.g.image(&icon_url, icon.w, icon.h, &icon.rgba, Rect::center_size(logo_c, 20.0, 20.0));
             }
             None => icons::letter_badge(&mut ui.g, logo_c, 28.0, &host),
         }
-        row_text(ui, c.x + PAD_X + 42.0, text_r - 20.0, y, ROW_H, &host, &site.url, theme::TEXT_DIM);
+        row_text(ui, c.x + PAD_X + 42.0, text_r - 20.0, y, ROW_H, &host, &site.url, theme::text_dim());
         let btn = Rect::xywh(c.right() - PAD_X - 92.0, y + (ROW_H - 32.0) / 2.0, 92.0, 32.0);
         if button(ui, id_of(("remove-shortcut", i)), btn, "Remove", true) {
             actions.push(AppAction::RemoveShortcut(site.url.clone()));
@@ -737,7 +803,7 @@ fn newtab_section(
     } else {
         "Pin a site to the New Tab page"
     };
-    row_text(ui, c.x + PAD_X, text_r, y, ROW_H, "Add a shortcut", desc, theme::TEXT_DIM);
+    row_text(ui, c.x + PAD_X, text_r, y, ROW_H, "Add a shortcut", desc, theme::text_dim());
     let btn = Rect::xywh(c.right() - PAD_X - 92.0, y + (ROW_H - 32.0) / 2.0, 92.0, 32.0);
     if button(ui, id_of("add-shortcut"), btn, "Add", !full) {
         actions.push(AppAction::AddShortcutPrompt);
@@ -756,7 +822,7 @@ fn shortcuts_section(ui: &mut Ui, c: &mut Col) {
         let mid = y + h / 2.0;
         let left = keycaps(ui, c.right() - PAD_X, mid, alts);
         let label = Rect::ltrb(c.x + PAD_X, y, left - 12.0, y + h);
-        ui.g.text_ex(label, what, 14.0, theme::TEXT, Align::Left, false, true);
+        ui.g.text_ex(label, what, 14.0, theme::text(), Align::Left, false, true);
     }
     c.y += SHORTCUTS.len() as f32 * h;
 }
@@ -776,16 +842,16 @@ fn about_section(ui: &mut Ui, c: &mut Col) {
     let tx = logo.r + 16.0;
     let tr = c.right() - PAD_X;
     let mid = c.y + head / 2.0;
-    ui.g.text_ex(Rect::ltrb(tx, mid - 24.0, tr, mid), "Terse", 18.0, theme::TEXT, Align::Left, true, true);
+    ui.g.text_ex(Rect::ltrb(tx, mid - 24.0, tr, mid), "Terse", 18.0, theme::text(), Align::Left, true, true);
     let version = format!("Version {}", env!("CARGO_PKG_VERSION"));
-    ui.g.text_ex(Rect::ltrb(tx, mid, tr, mid + 20.0), &version, 13.0, theme::TEXT_DIM, Align::Left, false, true);
+    ui.g.text_ex(Rect::ltrb(tx, mid, tr, mid + 20.0), &version, 13.0, theme::text_dim(), Align::Left, false, true);
 
     for (i, (k, v)) in info.iter().enumerate() {
         let y = c.y + head + i as f32 * row;
         divider(ui, c, y);
         let half = c.x + c.w * 0.45;
-        ui.g.text_ex(Rect::ltrb(c.x + PAD_X, y, half, y + row), k, 14.0, theme::TEXT, Align::Left, false, true);
-        ui.g.text_ex(Rect::ltrb(half, y, tr, y + row), v, 13.0, theme::TEXT_DIM, Align::Right, false, true);
+        ui.g.text_ex(Rect::ltrb(c.x + PAD_X, y, half, y + row), k, 14.0, theme::text(), Align::Left, false, true);
+        ui.g.text_ex(Rect::ltrb(half, y, tr, y + row), v, 13.0, theme::text_dim(), Align::Right, false, true);
     }
     c.y += head + info.len() as f32 * row;
 }
@@ -795,13 +861,13 @@ fn about_section(ui: &mut Ui, c: &mut Col) {
 /// Small heading above a card inside a section.
 fn group_label(ui: &mut Ui, c: &mut Col, title: &str) {
     c.y += 28.0;
-    ui.g.text_ex(Rect::xywh(c.x + 4.0, c.y, c.w, 20.0), title, 13.0, theme::TEXT_DIM, Align::Left, true, false);
+    ui.g.text_ex(Rect::xywh(c.x + 4.0, c.y, c.w, 20.0), title, 13.0, theme::text_dim(), Align::Left, true, false);
     c.y += 20.0 + 10.0;
 }
 
 fn panel(ui: &mut Ui, r: Rect) {
-    ui.g.fill_rect(r, RADIUS, theme::CARD);
-    ui.g.stroke_rect(r, RADIUS, CARD_BORDER, 1.0);
+    ui.g.fill_rect(r, RADIUS, theme::card());
+    ui.g.stroke_rect(r, RADIUS, theme::card_border(), 1.0);
 }
 
 fn card(ui: &mut Ui, c: &Col, h: f32) {
@@ -810,18 +876,18 @@ fn card(ui: &mut Ui, c: &Col, h: f32) {
 
 fn divider(ui: &mut Ui, c: &Col, y: f32) {
     let y = y.round() + 0.5;
-    ui.g.line(pt(c.x + PAD_X, y), pt(c.right() - PAD_X, y), theme::DIVIDER, 1.0);
+    ui.g.line(pt(c.x + PAD_X, y), pt(c.right() - PAD_X, y), theme::divider(), 1.0);
 }
 
 /// Title (+ optional description) vertically centred in a row of height `h` at `y`.
 #[allow(clippy::too_many_arguments)]
 fn row_text(ui: &mut Ui, l: f32, r: f32, y: f32, h: f32, title: &str, desc: &str, desc_color: Color) {
     if desc.is_empty() {
-        ui.g.text_ex(Rect::ltrb(l, y, r, y + h), title, 14.0, theme::TEXT, Align::Left, false, true);
+        ui.g.text_ex(Rect::ltrb(l, y, r, y + h), title, 14.0, theme::text(), Align::Left, false, true);
         return;
     }
     let mid = y + h / 2.0;
-    ui.g.text_ex(Rect::ltrb(l, mid - 20.0, r, mid), title, 14.0, theme::TEXT, Align::Left, false, true);
+    ui.g.text_ex(Rect::ltrb(l, mid - 20.0, r, mid), title, 14.0, theme::text(), Align::Left, false, true);
     ui.g.text_ex(Rect::ltrb(l, mid, r, mid + 18.0), desc, 12.5, desc_color, Align::Left, false, true);
 }
 
@@ -834,9 +900,9 @@ fn choice_row(ui: &mut Ui, id: u64, row: Rect, on: bool) -> bool {
     }
     let t = ui.anim(id ^ 0x3, on as u8 as f32, 0.12);
     let dot = pt(row.r - PAD_X - 9.0, row.center().y);
-    ui.g.stroke_circle(dot, 9.0, theme::TEXT_DIM.lerp(theme::ACCENT, t), 2.0);
+    ui.g.stroke_circle(dot, 9.0, theme::text_dim().lerp(theme::accent(), t), 2.0);
     if t > 0.0 {
-        ui.g.fill_circle(dot, 4.5 * t, theme::ACCENT);
+        ui.g.fill_circle(dot, 4.5 * t, theme::accent());
     }
     resp.clicked
 }
@@ -848,16 +914,16 @@ fn keycaps(ui: &mut Ui, right: f32, mid: f32, alts: &[&[&str]]) -> f32 {
         for key in keys.iter().rev() {
             let w = (ui.g.measure(key, 12.0, true) + 16.0).max(26.0);
             let r = Rect::xywh(x - w, mid - 13.0, w, 24.0);
-            ui.g.fill_rect(r.translate(0.0, 2.0), 6.0, KEYCAP_EDGE);
-            ui.g.fill_rect(r, 6.0, KEYCAP);
-            ui.g.stroke_rect(r, 6.0, theme::BORDER, 1.0);
-            ui.g.text_ex(r, key, 12.0, theme::TEXT, Align::Center, true, false);
+            ui.g.fill_rect(r.translate(0.0, 2.0), 6.0, theme::keycap_edge());
+            ui.g.fill_rect(r, 6.0, theme::keycap());
+            ui.g.stroke_rect(r, 6.0, theme::border(), 1.0);
+            ui.g.text_ex(r, key, 12.0, theme::text(), Align::Center, true, false);
             x = r.l - 4.0;
         }
         if ai > 0 {
             let w = 24.0;
             let r = Rect::xywh(x - w, mid - 12.0, w, 24.0);
-            ui.g.text_ex(r, "or", 12.0, theme::TEXT_FAINT, Align::Center, false, false);
+            ui.g.text_ex(r, "or", 12.0, theme::text_faint(), Align::Center, false, false);
             x = r.l - 4.0;
         }
     }

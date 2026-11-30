@@ -366,6 +366,17 @@ impl WebViewHost {
         }
     }
 
+    /// Tell pages whether the browser prefers a dark colour scheme and whether to darken
+    /// light pages; applies to open tabs now and to new ones as they are created.
+    pub fn set_appearance(&self, prefer_dark: bool, force_dark: bool) {
+        controller::set_appearance(prefer_dark, force_dark);
+        for (&tab, slot) in self.shared.borrow().slots.iter() {
+            if let Some(live) = &slot.live {
+                controller::apply_appearance(&live.webview, tab);
+            }
+        }
+    }
+
     /// Add or remove the ad filter on every open tab (new tabs follow the shield state).
     pub fn set_adblock_filters(&self, enabled: bool) {
         for slot in self.shared.borrow().slots.values() {

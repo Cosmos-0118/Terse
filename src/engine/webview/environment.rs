@@ -222,8 +222,9 @@ impl ControllerCtx {
                 let _ = settings.SetIsZoomControlEnabled(true);
             }
             if let Ok(c2) = controller.cast::<ICoreWebView2Controller2>() {
-                let _ = c2.SetDefaultBackgroundColor(PAGE_BACKGROUND);
+                let _ = c2.SetDefaultBackgroundColor(WEB_CANVAS);
             }
+            apply_appearance(&webview, tab);
             self.register_handlers(env, tab, &controller, &webview, source, nav);
         }
 

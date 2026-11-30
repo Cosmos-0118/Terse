@@ -5,12 +5,14 @@ use std::rc::Rc;
 use super::PhysicalRect;
 use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use webview2_com::Microsoft::Web::WebView2::Win32::{
     COREWEBVIEW2_MEMORY_USAGE_TARGET_LEVEL_LOW,
     COREWEBVIEW2_MEMORY_USAGE_TARGET_LEVEL_NORMAL,
-    COREWEBVIEW2_COLOR, COREWEBVIEW2_WEB_RESOURCE_REQUEST_SOURCE_KINDS_ALL, ICoreWebView2,
-    ICoreWebView2_19, ICoreWebView2_22, ICoreWebView2Controller,
+    COREWEBVIEW2_COLOR, COREWEBVIEW2_PREFERRED_COLOR_SCHEME_DARK,
+    COREWEBVIEW2_PREFERRED_COLOR_SCHEME_LIGHT, COREWEBVIEW2_WEB_RESOURCE_REQUEST_SOURCE_KINDS_ALL,
+    ICoreWebView2, ICoreWebView2_13, ICoreWebView2_19, ICoreWebView2_22, ICoreWebView2Controller,
     ICoreWebView2Environment,
 };
 use webview2_com::ExecuteScriptCompletedHandler;
@@ -32,14 +34,41 @@ pub(super) const MAX_LIVE_TABS: usize = 5;
 /// (decoded images, compositor tiles and script caches stay warm), then drop to LOW.
 pub(super) const DEMOTE_AFTER: Duration = Duration::from_secs(10);
 
-/// Colour shown before a page paints (matches `ui::theme::PAGE`) so navigations don't
-/// flash white.
-pub(super) const PAGE_BACKGROUND: COREWEBVIEW2_COLOR = COREWEBVIEW2_COLOR {
+/// Canvas colour behind web content. Must stay white: it fills the root canvas of any page
+/// that sets no explicit `html`/`body` background, so a dark value turns light sites into
+/// dark-on-dark. Pages that support dark mode paint their own background over it.
+pub(super) const WEB_CANVAS: COREWEBVIEW2_COLOR = COREWEBVIEW2_COLOR {
     A: 255,
-    R: 32,
-    G: 33,
-    B: 36,
+    R: 255,
+    G: 255,
+    B: 255,
 };
+
+/// Colour scheme pages are told the browser prefers (`prefers-color-scheme`), set from the
+/// active theme. Shared by all tabs, so new ones start with the current value.
+static PREFER_DARK: AtomicBool = AtomicBool::new(true);
+/// Ask sites without their own dark mode to render dark (Chromium auto-dark).
+static FORCE_DARK: AtomicBool = AtomicBool::new(false);
+
+pub(super) fn set_appearance(prefer_dark: bool, force_dark: bool) {
+    PREFER_DARK.store(prefer_dark, Ordering::Relaxed);
+    FORCE_DARK.store(force_dark, Ordering::Relaxed);
+}
+
+/// Applies the page colour scheme and auto-dark switch to one tab.
+pub(super) fn apply_appearance(webview: &ICoreWebView2, tab: u64) {
+    let scheme = if PREFER_DARK.load(Ordering::Relaxed) {
+        COREWEBVIEW2_PREFERRED_COLOR_SCHEME_DARK
+    } else {
+        COREWEBVIEW2_PREFERRED_COLOR_SCHEME_LIGHT
+    };
+    if let Ok(wv13) = webview.cast::<ICoreWebView2_13>()
+        && let Ok(profile) = unsafe { wv13.Profile() }
+    {
+        let _ = unsafe { profile.SetPreferredColorScheme(scheme) };
+    }
+    super::cdp::set_auto_dark(webview, tab, FORCE_DARK.load(Ordering::Relaxed));
+}
 
 /// Only web requests are worth crossing into Rust for; `data:`, `blob:`, `about:` and
 /// internal schemes never match a network filter.

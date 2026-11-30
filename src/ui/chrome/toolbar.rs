@@ -53,7 +53,7 @@ pub fn render(
 ) {
     let tab = data.tab;
     let is_web = tab.page() == Page::Web;
-    ui.g.fill_rect(full, 0.0, theme::TOOLBAR);
+    ui.g.fill_rect(full, 0.0, theme::toolbar());
 
     let cy = full.center().y;
     let btn_at = |left: f32, w: f32| Rect::xywh(left, cy - BTN / 2.0, w, BTN);
@@ -124,13 +124,13 @@ pub fn render(
 
     // Bottom hairline + smooth milestone-driven loading progress bar.
     let bottom = full.b - 0.5;
-    ui.g.line(pt(full.l, bottom), pt(full.r, bottom), theme::FRAME, 1.0);
+    ui.g.line(pt(full.l, bottom), pt(full.r, bottom), theme::frame(), 1.0);
     if is_web && tab.load.is_visible() {
         let alpha = tab.load.opacity;
         let fill_w = (full.w() * tab.load.value).clamp(2.0, full.w());
         let bar = Rect::ltrb(full.l, full.b - 2.5, full.l + fill_w, full.b);
-        let base_l = theme::ACCENT_STRONG.mul_alpha(alpha);
-        let base_r = theme::ACCENT.mul_alpha(alpha);
+        let base_l = theme::accent_strong().mul_alpha(alpha);
+        let base_r = theme::accent().mul_alpha(alpha);
         let tip = Color::rgba(206, 228, 255, alpha);
 
         if tab.load.is_active() && fill_w > 24.0 {
@@ -171,9 +171,9 @@ fn address_field(
     let editing = omni.editing;
     let h = ui.anim(id, (resp.hovered || editing) as u8 as f32, 0.14);
 
-    ui.g.fill_rect(rect, FIELD_H / 2.0, theme::FIELD.lerp(theme::FIELD_HOVER, h));
+    ui.g.fill_rect(rect, FIELD_H / 2.0, theme::field().lerp(theme::field_hover(), h));
     if editing {
-        ui.g.stroke_rect(rect, FIELD_H / 2.0, theme::ACCENT, 1.5);
+        ui.g.stroke_rect(rect, FIELD_H / 2.0, theme::accent(), 1.5);
     }
     if resp.clicked && !editing {
         actions.push(AppAction::BeginEdit);
@@ -183,25 +183,25 @@ fn address_field(
     let icon_c = pt(rect.l + 18.0, rect.center().y);
     let mut text_left = rect.l + 34.0;
     match (page, omnibox::security_of(&tab.url)) {
-        (Page::Web, Security::Secure) if !editing => icons::lock(&mut ui.g, icon_c, 12.0, theme::TEXT_DIM),
+        (Page::Web, Security::Secure) if !editing => icons::lock(&mut ui.g, icon_c, 12.0, theme::text_dim()),
         (Page::Web, Security::Insecure) if !editing => {
-            icons::info(&mut ui.g, icon_c, 14.0, theme::DANGER);
+            icons::info(&mut ui.g, icon_c, 14.0, theme::danger());
             let label = "Not secure";
             let w = ui.g.measure(label, 12.5, false);
             let x = icon_c.x + 12.0;
-            ui.g.text(Rect::ltrb(x, rect.t, x + w + 4.0, rect.b), label, 12.5, theme::DANGER);
+            ui.g.text(Rect::ltrb(x, rect.t, x + w + 4.0, rect.b), label, 12.5, theme::danger());
             let sep_x = (x + w + 8.0).round() + 0.5;
             ui.g.line(
                 pt(sep_x, rect.t + 9.0),
                 pt(sep_x, rect.b - 9.0),
-                theme::BORDER,
+                theme::border(),
                 1.0,
             );
             text_left = sep_x + 8.0;
         }
-        (Page::Settings, _) if !editing => icons::gear(&mut ui.g, icon_c, 13.0, theme::TEXT_DIM),
-        (Page::History, _) if !editing => icons::clock(&mut ui.g, icon_c, 14.0, theme::TEXT_DIM),
-        _ => icons::search(&mut ui.g, icon_c, 14.0, theme::TEXT_DIM),
+        (Page::Settings, _) if !editing => icons::gear(&mut ui.g, icon_c, 13.0, theme::text_dim()),
+        (Page::History, _) if !editing => icons::clock(&mut ui.g, icon_c, 14.0, theme::text_dim()),
+        _ => icons::search(&mut ui.g, icon_c, 14.0, theme::text_dim()),
     }
 
     let text_rect = Rect::ltrb(text_left, rect.t, rect.r - 14.0, rect.b);
@@ -220,9 +220,9 @@ fn address_field(
         };
         if shown.is_empty() {
             let hint = format!("Search {} or type a URL", data.search_engine.name());
-            ui.g.text_ex(text_rect, &hint, TEXT_SIZE, theme::TEXT_FAINT, Align::Left, false, true);
+            ui.g.text_ex(text_rect, &hint, TEXT_SIZE, theme::text_faint(), Align::Left, false, true);
         } else {
-            ui.g.text_ex(text_rect, &shown, TEXT_SIZE, theme::TEXT, Align::Left, false, true);
+            ui.g.text_ex(text_rect, &shown, TEXT_SIZE, theme::text(), Align::Left, false, true);
         }
     }
 }
@@ -242,7 +242,7 @@ const PILL_H: f32 = 28.0;
 fn notice_pill(ui: &mut Ui, rect: Rect, popup: bool, actions: &mut Vec<AppAction>) {
     let label = if popup { "Blocked popup" } else { "Blocked redirect" };
     let text = Rect::ltrb(rect.l, rect.t, rect.l + 116.0, rect.b);
-    ui.g.text(text, label, 12.0, theme::TEXT_DIM);
+    ui.g.text(text, label, 12.0, theme::text_dim());
     let allow = Rect::xywh(rect.l + 116.0, rect.t, 90.0, rect.h());
     if button(ui, id_of("tb-allow"), allow, "Allow once", true) {
         actions.push(AppAction::AllowBlocked);
@@ -270,13 +270,13 @@ fn shield_button(
     }
     let icon_c: Pt = pt(rect.l + BTN / 2.0, rect.center().y);
     if on {
-        icons::shield(&mut ui.g, icon_c, 16.0, theme::ACCENT, true);
+        icons::shield(&mut ui.g, icon_c, 16.0, theme::accent(), true);
     } else {
-        let col: Color = theme::ICON.lerp(theme::TEXT, h);
+        let col: Color = theme::icon().lerp(theme::text(), h);
         icons::shield(&mut ui.g, icon_c, 16.0, col, false);
     }
     if blocked > 0 {
-        let col = if on { theme::TEXT_DIM } else { theme::TEXT_FAINT };
+        let col = if on { theme::text_dim() } else { theme::text_faint() };
         let r = Rect::ltrb(icon_c.x + 12.0, rect.t, rect.r, rect.b);
         ui.g.text(r, &blocked.to_string(), 12.0, col);
     }

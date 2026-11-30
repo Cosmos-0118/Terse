@@ -104,8 +104,10 @@ impl TerseApp {
         let settings = AppSettings::load();
         crate::engine::telemetry::set_enabled(settings.telemetry);
         crate::perf::set_enabled(settings.perf_log);
+        crate::ui::theme::set(settings.theme);
         let shield = Rc::new(AdblockShield::new(settings.adblock_enabled, waker));
         let webview = WebViewHost::new(hwnd, Rc::clone(&shield), waker);
+        webview.set_appearance(crate::ui::theme::is_dark(), settings.force_dark_pages);
         let session = Session::load();
         let (filter_tx, filter_rx) = mpsc::channel();
 
@@ -440,6 +442,13 @@ impl TerseApp {
         }
     }
 
+    /// Activates the chosen theme in the chrome and tells pages which colour scheme to prefer.
+    fn apply_theme(&mut self) {
+        crate::ui::theme::set(self.settings.theme);
+        self.webview
+            .set_appearance(crate::ui::theme::is_dark(), self.settings.force_dark_pages);
+    }
+
     pub fn handle_action(&mut self, action: AppAction) {
         match action {
             AppAction::NewTab => self.handle_shortcut(Shortcut::NewTab),
@@ -534,6 +543,29 @@ impl TerseApp {
             AppAction::SetSearchEngine(e) => {
                 self.settings.search_engine = e;
                 self.settings.save();
+            }
+            AppAction::SetTheme(id) => {
+                self.settings.theme = id;
+                self.settings.save();
+                self.apply_theme();
+            }
+            AppAction::SystemThemeChanged => {
+                if self.settings.theme == crate::model::settings::ThemeId::System {
+                    self.apply_theme();
+                }
+            }
+            AppAction::SetForceDarkPages(on) => {
+                self.settings.force_dark_pages = on;
+                self.settings.save();
+                self.apply_theme();
+                // Reload so the current page picks the change up.
+                if self
+                    .tabs
+                    .iter()
+                    .any(|t| t.id == self.active && t.page() == Page::Web)
+                {
+                    self.webview.reload(self.active);
+                }
             }
             AppAction::SetRestoreSession(on) => {
                 self.settings.restore_session = on;
@@ -677,9 +709,9 @@ impl TerseApp {
         if chrome_only {
             let chrome_rect = Rect::ltrb(0.0, 0.0, w, chrome_h);
             ui.g.push_clip(chrome_rect);
-            ui.g.fill_rect(chrome_rect, 0.0, theme::FRAME);
+            ui.g.fill_rect(chrome_rect, 0.0, theme::frame());
         } else {
-            ui.g.clear(theme::FRAME);
+            ui.g.clear(theme::frame());
         }
         let mut content_top = 0.0;
         if !self.fullscreen {
@@ -769,7 +801,7 @@ impl TerseApp {
             ),
             Page::Web => {
                 if !chrome_only {
-                    ui.g.fill_rect(content, 0.0, theme::PAGE);
+                    ui.g.fill_rect(content, 0.0, theme::page());
                 }
                 match self.init_error.clone() {
                     Some(err) if !self.webview.has(active_id) => {
@@ -798,9 +830,9 @@ impl TerseApp {
             // frame colour so it reads as a uniform window border on every page type.
             let m = RESIZE_MARGIN;
             let t = content_top;
-            ui.g.fill_rect(Rect::ltrb(0.0, t, m, h), 0.0, theme::FRAME);
-            ui.g.fill_rect(Rect::ltrb(w - m, t, w, h), 0.0, theme::FRAME);
-            ui.g.fill_rect(Rect::ltrb(0.0, h - m, w, h), 0.0, theme::FRAME);
+            ui.g.fill_rect(Rect::ltrb(0.0, t, m, h), 0.0, theme::frame());
+            ui.g.fill_rect(Rect::ltrb(w - m, t, w, h), 0.0, theme::frame());
+            ui.g.fill_rect(Rect::ltrb(0.0, h - m, w, h), 0.0, theme::frame());
         }
         // Keep the native child windows in sync with the layout.
         let _p = crate::perf::scope("webview-sync", 0);

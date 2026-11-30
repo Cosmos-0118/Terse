@@ -1,33 +1,334 @@
-//! Neutral dark theme modelled on modern browser chrome (Chrome / Edge dark).
+//! Colour themes for the browser chrome and native pages. Every colour is read through a
+//! lowercase accessor (`theme::text()`), so switching theme only changes one index.
 
+use std::sync::OnceLock;
+use std::sync::atomic::{AtomicU8, Ordering};
+
+use crate::model::settings::ThemeId;
 use crate::platform::gfx::Color;
 
-/// Tab strip background (window frame).
-pub const FRAME: Color = Color::rgb(28, 29, 32);
-/// Toolbar and active tab.
-pub const TOOLBAR: Color = Color::rgb(43, 44, 48);
-/// Inactive tab on hover.
-pub const TAB_HOVER: Color = Color::rgb(37, 38, 42);
-/// Address bar field.
-pub const FIELD: Color = Color::rgb(30, 31, 34);
-pub const FIELD_HOVER: Color = Color::rgb(36, 37, 41);
-/// Native pages (New Tab, Settings).
-pub const PAGE: Color = Color::rgb(32, 33, 36);
-pub const CARD: Color = Color::rgb(41, 42, 46);
-/// Translucent white washes for hover / press.
-pub const BUTTON_HOVER: Color = Color::rgba(255, 255, 255, 0.07);
-pub const BUTTON_PRESS: Color = Color::rgba(255, 255, 255, 0.12);
+/// Index into [`palettes`] of the active theme.
+static CURRENT: AtomicU8 = AtomicU8::new(0);
 
-pub const BORDER: Color = Color::rgb(60, 61, 66);
-pub const DIVIDER: Color = Color::rgb(52, 53, 58);
+pub struct Palette {
+    pub dark: bool,
+    pub frame: Color,
+    pub toolbar: Color,
+    pub tab_hover: Color,
+    pub field: Color,
+    pub field_hover: Color,
+    pub page: Color,
+    pub card: Color,
+    pub button_hover: Color,
+    pub button_press: Color,
+    pub border: Color,
+    pub divider: Color,
+    pub text: Color,
+    pub text_dim: Color,
+    pub text_faint: Color,
+    pub icon: Color,
+    pub accent: Color,
+    pub accent_strong: Color,
+    pub danger: Color,
+    pub success: Color,
+    pub warn: Color,
+    pub toggle_off: Color,
+    pub chip: Color,
+    pub chip_hover: Color,
+    pub card_border: Color,
+    pub selected: Color,
+    pub scroll_thumb: Color,
+    pub keycap: Color,
+    pub keycap_edge: Color,
+}
 
-pub const TEXT: Color = Color::rgb(232, 234, 237);
-pub const TEXT_DIM: Color = Color::rgb(154, 160, 166);
-pub const TEXT_FAINT: Color = Color::rgb(110, 115, 122);
-/// Toolbar / caption icons at rest (brightens to `TEXT` on hover).
-pub const ICON: Color = Color::rgb(199, 202, 207);
+/// The handful of colours a theme is described by; the rest is derived from them.
+struct Spec {
+    dark: bool,
+    frame: Color,
+    toolbar: Color,
+    page: Color,
+    card: Color,
+    field: Color,
+    text: Color,
+    accent: Color,
+    accent_strong: Color,
+    danger: Color,
+    success: Color,
+    warn: Color,
+}
 
-pub const ACCENT: Color = Color::rgb(138, 180, 248);
-pub const ACCENT_STRONG: Color = Color::rgb(66, 133, 244);
-pub const DANGER: Color = Color::rgb(242, 139, 130);
-pub const SUCCESS: Color = Color::rgb(129, 201, 149);
+const fn c(r: u8, g: u8, b: u8) -> Color {
+    Color::rgb(r, g, b)
+}
+
+impl Spec {
+    fn build(&self) -> Palette {
+        let black = c(0, 0, 0);
+        let Spec { dark, frame, toolbar, page, card, field, text, .. } = *self;
+        let keycap = card.lerp(text, 0.08);
+        Palette {
+            dark,
+            frame,
+            toolbar,
+            tab_hover: frame.lerp(toolbar, 0.5),
+            field,
+            field_hover: field.lerp(text, 0.04),
+            page,
+            card,
+            button_hover: text.mul_alpha(0.07),
+            button_press: text.mul_alpha(0.12),
+            border: toolbar.lerp(text, 0.14),
+            divider: toolbar.lerp(text, 0.09),
+            text,
+            text_dim: text.lerp(toolbar, 0.38),
+            text_faint: text.lerp(toolbar, 0.58),
+            icon: text.lerp(toolbar, 0.14),
+            accent: self.accent,
+            accent_strong: self.accent_strong,
+            danger: self.danger,
+            success: self.success,
+            warn: self.warn,
+            toggle_off: toolbar.lerp(text, 0.2),
+            chip: card.lerp(text, 0.09),
+            chip_hover: card.lerp(text, 0.15),
+            card_border: text.mul_alpha(0.06),
+            selected: self.accent.mul_alpha(0.14),
+            scroll_thumb: text.mul_alpha(0.16),
+            keycap,
+            keycap_edge: keycap.lerp(black, if dark { 0.55 } else { 0.2 }),
+        }
+    }
+}
+
+const DARK: Spec = Spec {
+    dark: true,
+    frame: c(28, 29, 32),
+    toolbar: c(43, 44, 48),
+    page: c(32, 33, 36),
+    card: c(41, 42, 46),
+    field: c(30, 31, 34),
+    text: c(232, 234, 237),
+    accent: c(138, 180, 248),
+    accent_strong: c(66, 133, 244),
+    danger: c(242, 139, 130),
+    success: c(129, 201, 149),
+    warn: c(253, 214, 99),
+};
+
+const LIGHT: Spec = Spec {
+    dark: false,
+    frame: c(222, 225, 230),
+    toolbar: c(255, 255, 255),
+    page: c(248, 249, 250),
+    card: c(255, 255, 255),
+    field: c(241, 243, 244),
+    text: c(32, 33, 36),
+    accent: c(26, 115, 232),
+    accent_strong: c(26, 115, 232),
+    danger: c(217, 48, 37),
+    success: c(24, 128, 56),
+    warn: c(176, 96, 0),
+};
+
+const CATPPUCCIN: Spec = Spec {
+    dark: true,
+    frame: c(17, 17, 27),
+    toolbar: c(30, 30, 46),
+    page: c(24, 24, 37),
+    card: c(49, 50, 68),
+    field: c(24, 24, 37),
+    text: c(205, 214, 244),
+    accent: c(137, 180, 250),
+    accent_strong: c(110, 152, 236),
+    danger: c(243, 139, 168),
+    success: c(166, 227, 161),
+    warn: c(249, 226, 175),
+};
+
+const NORD: Spec = Spec {
+    dark: true,
+    frame: c(34, 39, 49),
+    toolbar: c(46, 52, 64),
+    page: c(41, 46, 57),
+    card: c(59, 66, 82),
+    field: c(36, 41, 51),
+    text: c(216, 222, 233),
+    accent: c(136, 192, 208),
+    accent_strong: c(94, 129, 172),
+    danger: c(191, 97, 106),
+    success: c(163, 190, 140),
+    warn: c(235, 203, 139),
+};
+
+const TOKYO_NIGHT: Spec = Spec {
+    dark: true,
+    frame: c(22, 22, 30),
+    toolbar: c(36, 40, 59),
+    page: c(26, 27, 38),
+    card: c(41, 46, 66),
+    field: c(26, 27, 38),
+    text: c(192, 202, 245),
+    accent: c(122, 162, 247),
+    accent_strong: c(61, 89, 161),
+    danger: c(247, 118, 142),
+    success: c(158, 206, 106),
+    warn: c(224, 175, 104),
+};
+
+const GRUVBOX: Spec = Spec {
+    dark: true,
+    frame: c(29, 32, 33),
+    toolbar: c(60, 56, 54),
+    page: c(40, 40, 40),
+    card: c(50, 48, 47),
+    field: c(40, 40, 40),
+    text: c(235, 219, 178),
+    accent: c(250, 189, 47),
+    accent_strong: c(215, 153, 33),
+    danger: c(251, 73, 52),
+    success: c(184, 187, 38),
+    warn: c(254, 128, 25),
+};
+
+const ROSE_PINE: Spec = Spec {
+    dark: true,
+    frame: c(21, 19, 32),
+    toolbar: c(31, 29, 46),
+    page: c(25, 23, 36),
+    card: c(38, 35, 58),
+    field: c(21, 19, 32),
+    text: c(224, 222, 244),
+    accent: c(196, 167, 231),
+    accent_strong: c(156, 125, 200),
+    danger: c(235, 111, 146),
+    success: c(156, 207, 216),
+    warn: c(246, 193, 119),
+};
+
+const DRACULA: Spec = Spec {
+    dark: true,
+    frame: c(25, 26, 33),
+    toolbar: c(40, 42, 54),
+    page: c(33, 34, 44),
+    card: c(52, 55, 70),
+    field: c(33, 34, 44),
+    text: c(248, 248, 242),
+    accent: c(189, 147, 249),
+    accent_strong: c(139, 98, 224),
+    danger: c(255, 85, 85),
+    success: c(80, 250, 123),
+    warn: c(255, 184, 108),
+};
+
+/// Concrete themes, in the order of [`index_of`]. `System` is resolved to one of the first two.
+fn palettes() -> &'static [Palette; 8] {
+    static ALL: OnceLock<[Palette; 8]> = OnceLock::new();
+    ALL.get_or_init(|| {
+        [
+            LIGHT.build(),
+            DARK.build(),
+            CATPPUCCIN.build(),
+            NORD.build(),
+            TOKYO_NIGHT.build(),
+            GRUVBOX.build(),
+            ROSE_PINE.build(),
+            DRACULA.build(),
+        ]
+    })
+}
+
+fn index_of(id: ThemeId) -> u8 {
+    match id {
+        ThemeId::System => {
+            if system_prefers_dark() {
+                1
+            } else {
+                0
+            }
+        }
+        ThemeId::Light => 0,
+        ThemeId::Dark => 1,
+        ThemeId::CatppuccinMocha => 2,
+        ThemeId::Nord => 3,
+        ThemeId::TokyoNight => 4,
+        ThemeId::Gruvbox => 5,
+        ThemeId::RosePine => 6,
+        ThemeId::Dracula => 7,
+    }
+}
+
+/// Whether Windows is set to dark app mode (`AppsUseLightTheme` = 0).
+fn system_prefers_dark() -> bool {
+    use windows::Win32::System::Registry::{HKEY_CURRENT_USER, RRF_RT_REG_DWORD, RegGetValueW};
+    use windows_core::w;
+
+    let mut data: u32 = 1;
+    let mut size = size_of::<u32>() as u32;
+    let status = unsafe {
+        RegGetValueW(
+            HKEY_CURRENT_USER,
+            w!("Software\\Microsoft\\Windows\\CurrentVersion\\Themes\\Personalize"),
+            w!("AppsUseLightTheme"),
+            RRF_RT_REG_DWORD,
+            None,
+            Some((&mut data as *mut u32).cast()),
+            Some(&mut size),
+        )
+    };
+    status.is_err() || data == 0
+}
+
+/// Activates `id` (resolving `System` against the current Windows mode). Returns whether the
+/// palette actually changed.
+pub fn set(id: ThemeId) -> bool {
+    let next = index_of(id);
+    CURRENT.swap(next, Ordering::Relaxed) != next
+}
+
+/// The active palette.
+pub fn palette() -> &'static Palette {
+    &palettes()[CURRENT.load(Ordering::Relaxed) as usize]
+}
+
+/// True when the active theme is dark (drives the page colour scheme).
+pub fn is_dark() -> bool {
+    palette().dark
+}
+
+/// Palette of a specific theme, for previews in the settings page.
+pub fn preview(id: ThemeId) -> &'static Palette {
+    &palettes()[index_of(id) as usize]
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn every_theme_resolves_and_text_contrasts_with_the_page() {
+        let lum = |c: Color| 0.2126 * c.r + 0.7152 * c.g + 0.0722 * c.b;
+        for id in ThemeId::ALL {
+            let p = preview(id);
+            assert!((lum(p.text) - lum(p.page)).abs() > 0.5, "{id:?} text is hard to read");
+            assert_eq!(p.dark, lum(p.page) < 0.5, "{id:?} dark flag disagrees with its page colour");
+        }
+    }
+}
+
+macro_rules! accessors {
+    ($($name:ident),* $(,)?) => {
+        $(
+            #[inline]
+            pub fn $name() -> Color {
+                palette().$name
+            }
+        )*
+    };
+}
+
+accessors!(
+    frame, toolbar, tab_hover, field, field_hover, page, card, button_hover, button_press,
+    border, divider, text, text_dim, text_faint, icon, accent, accent_strong, danger, success,
+    warn, toggle_off, chip, chip_hover, card_border, selected, scroll_thumb, keycap, keycap_edge,
+);

@@ -166,6 +166,8 @@ struct Shell {
     edit: HWND,
     edit_font: HFONT,
     edit_brush: HBRUSH,
+    /// `COLORREF` the brush was created with; it is rebuilt when the theme changes.
+    edit_brush_color: u32,
     tracking: bool,
     minimized: bool,
     pacer: AnimPacer,
@@ -311,7 +313,8 @@ pub fn run(rt: Handle) -> i32 {
             app,
             edit,
             edit_font,
-            edit_brush: CreateSolidBrush(COLORREF(theme::FIELD_HOVER.colorref())),
+            edit_brush: CreateSolidBrush(COLORREF(theme::field_hover().colorref())),
+            edit_brush_color: theme::field_hover().colorref(),
             tracking: false,
             minimized: false,
             pacer: AnimPacer::new(hwnd),
@@ -796,10 +799,26 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                 with_shell(|s| s.run_shortcut(wp.0 as u32, m & 1 != 0, m & 2 != 0, m & 4 != 0));
                 LRESULT(0)
             }
+            WM_SETTINGCHANGE => {
+                // Windows switching between light and dark mode.
+                let changed = lp.0 != 0
+                    && PCWSTR(lp.0 as *const u16).to_string().is_ok_and(|n| n == "ImmersiveColorSet");
+                if changed {
+                    with_shell(|s| s.app.handle_action(AppAction::SystemThemeChanged));
+                    invalidate(hwnd);
+                }
+                DefWindowProcW(hwnd, msg, wp, lp)
+            }
             WM_CTLCOLOREDIT => with_shell(|s| {
                 let hdc = HDC(wp.0 as *mut _);
-                SetTextColor(hdc, COLORREF(theme::TEXT.colorref()));
-                SetBkColor(hdc, COLORREF(theme::FIELD_HOVER.colorref()));
+                let bg = theme::field_hover().colorref();
+                SetTextColor(hdc, COLORREF(theme::text().colorref()));
+                SetBkColor(hdc, COLORREF(bg));
+                if s.edit_brush_color != bg {
+                    let _ = DeleteObject(s.edit_brush.into());
+                    s.edit_brush = CreateSolidBrush(COLORREF(bg));
+                    s.edit_brush_color = bg;
+                }
                 LRESULT(s.edit_brush.0 as isize)
             })
             .unwrap_or_else(|| DefWindowProcW(hwnd, msg, wp, lp)),

@@ -39,7 +39,7 @@ pub fn render(
     favicons: &mut FaviconCache,
     actions: &mut Vec<AppAction>,
 ) {
-    ui.g.fill_rect(full, 0.0, theme::FRAME);
+    ui.g.fill_rect(full, 0.0, theme::frame());
 
     let left = full.l + 8.0;
     let captions_left = full.r - 3.0 * CAPTION_W;
@@ -97,7 +97,7 @@ pub fn render(
             ui.g.line(
                 pt(x, top + 10.0),
                 pt(x, top + TAB_H - 10.0),
-                theme::DIVIDER,
+                theme::divider(),
                 1.0,
             );
         }
@@ -121,10 +121,10 @@ pub fn render(
         let h = ui.anim(tab_id, (hovered || dragging) as u8 as f32, 0.14);
         if active_tab {
             let r = Rect::ltrb(rect.l, rect.t, rect.r, rect.b + 1.0);
-            ui.g.fill_rect_top_rounded(r, 9.0, theme::TOOLBAR);
+            ui.g.fill_rect_top_rounded(r, 9.0, theme::toolbar());
         } else if h > 0.0 {
             let r = Rect::ltrb(rect.l + 2.0, rect.t + 2.0, rect.r - 2.0, rect.b - 4.0);
-            ui.g.fill_rect(r, 8.0, theme::FRAME.lerp(theme::TAB_HOVER, h));
+            ui.g.fill_rect(r, 8.0, theme::frame().lerp(theme::tab_hover(), h));
         }
 
         let cy = line_y;
@@ -138,13 +138,13 @@ pub fn render(
 
         // Icon: spinner while loading, else favicon, else a placeholder.
         if tab.loading && tab.page() == Page::Web {
-            icons::spinner(&mut ui.g, icon_c, 14.0, theme::ACCENT, ui.time);
+            icons::spinner(&mut ui.g, icon_c, 14.0, theme::accent(), ui.time);
             ui.request_animation();
         } else {
             match tab.page() {
                 Page::NewTab => icons::app_icon(&mut ui.g, Rect::center_size(icon_c, 16.0, 16.0)),
-                Page::Settings => icons::gear(&mut ui.g, icon_c, 14.0, theme::TEXT_DIM),
-                Page::History => icons::clock(&mut ui.g, icon_c, 14.0, theme::TEXT_DIM),
+                Page::Settings => icons::gear(&mut ui.g, icon_c, 14.0, theme::text_dim()),
+                Page::History => icons::clock(&mut ui.g, icon_c, 14.0, theme::text_dim()),
                 Page::Web => {
                     let icon = tab.favicon_url.as_deref().and_then(|u| favicons.get(u).map(|i| (u, i)));
                     match icon {
@@ -172,7 +172,7 @@ pub fn render(
             if ch > 0.0 {
                 ui.g.fill_circle(close_rect.center(), 10.0, wash(ch, cp * 1.6));
             }
-            let col = theme::TEXT_DIM.lerp(theme::TEXT, ch);
+            let col = theme::text_dim().lerp(theme::text(), ch);
             icons::close(&mut ui.g, close_rect.center(), 7.5, col);
             close_clicked = close.clicked;
         }
@@ -186,9 +186,9 @@ pub fn render(
         };
         if !compact && text_right - text_left > 8.0 {
             let col = if active_tab {
-                theme::TEXT
+                theme::text()
             } else {
-                theme::TEXT_DIM.lerp(theme::TEXT, h)
+                theme::text_dim().lerp(theme::text(), h)
             };
             let r = Rect::ltrb(text_left, cy - 12.0, text_right, cy + 12.0);
             ui.g.text_ex(r, tab.display_title(), 12.5, col, Align::Left, false, true);
@@ -248,7 +248,7 @@ pub fn render(
         let col = if is_close && h > 0.0 {
             Color::WHITE
         } else {
-            theme::ICON.lerp(theme::TEXT, h)
+            theme::icon().lerp(theme::text(), h)
         };
         let c: Pt = pt(rect.center().x, line_y);
         match i {

@@ -22,6 +22,50 @@ pub struct SiteShortcut {
     pub title: String,
 }
 
+/// Colour theme of the browser chrome and native pages.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub enum ThemeId {
+    /// Follows the Windows light / dark app mode.
+    System,
+    Light,
+    #[default]
+    Dark,
+    CatppuccinMocha,
+    Nord,
+    TokyoNight,
+    Gruvbox,
+    RosePine,
+    Dracula,
+}
+
+impl ThemeId {
+    pub const ALL: [ThemeId; 9] = [
+        ThemeId::System,
+        ThemeId::Light,
+        ThemeId::Dark,
+        ThemeId::CatppuccinMocha,
+        ThemeId::Nord,
+        ThemeId::TokyoNight,
+        ThemeId::Gruvbox,
+        ThemeId::RosePine,
+        ThemeId::Dracula,
+    ];
+
+    pub fn name(self) -> &'static str {
+        match self {
+            ThemeId::System => "System",
+            ThemeId::Light => "Light",
+            ThemeId::Dark => "Dark",
+            ThemeId::CatppuccinMocha => "Catppuccin",
+            ThemeId::Nord => "Nord",
+            ThemeId::TokyoNight => "Tokyo Night",
+            ThemeId::Gruvbox => "Gruvbox",
+            ThemeId::RosePine => "Rosé Pine",
+            ThemeId::Dracula => "Dracula",
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum SearchEngine {
     Google,
@@ -92,6 +136,9 @@ impl SearchEngine {
 #[serde(default)]
 pub struct AppSettings {
     pub search_engine: SearchEngine,
+    pub theme: ThemeId,
+    /// Ask sites without their own dark mode to render dark (Chromium auto-dark).
+    pub force_dark_pages: bool,
     pub adblock_enabled: bool,
     /// Write diagnostics to `telemetry.log`. Off by default; when off nothing is collected.
     pub telemetry: bool,
@@ -110,6 +157,8 @@ impl Default for AppSettings {
     fn default() -> Self {
         Self {
             search_engine: SearchEngine::Google,
+            theme: ThemeId::Dark,
+            force_dark_pages: false,
             adblock_enabled: true,
             telemetry: false,
             perf_log: false,
@@ -166,5 +215,14 @@ mod tests {
             SearchEngine::DuckDuckGo.search_url("rust egui"),
             "https://duckduckgo.com/?q=rust%20egui"
         );
+    }
+
+    #[test]
+    fn old_settings_files_keep_the_dark_theme() {
+        let s: AppSettings = serde_json::from_str(r#"{"adblock_enabled":false}"#).unwrap();
+        assert_eq!(s.theme, ThemeId::Dark);
+        assert!(!s.force_dark_pages);
+        let s: AppSettings = serde_json::from_str(r#"{"theme":"Nord"}"#).unwrap();
+        assert_eq!(s.theme, ThemeId::Nord);
     }
 }

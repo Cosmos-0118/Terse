@@ -29,7 +29,7 @@ pub fn render(
     favicons: &mut FaviconCache,
     actions: &mut Vec<AppAction>,
 ) {
-    ui.g.fill_rect(full, 0.0, theme::PAGE);
+    ui.g.fill_rect(full, 0.0, theme::page());
     ui.g.push_clip(full);
 
     let grid_w = (full.w() - 64.0).clamp(280.0, 600.0);
@@ -69,7 +69,7 @@ pub fn render(
         }
 
         let icon_c = pt(rect.center().x, rect.t + 35.0);
-        ui.g.fill_circle(icon_c, 22.0, theme::CARD);
+        ui.g.fill_circle(icon_c, 22.0, theme::card());
         match tile.favicon_url.as_deref().and_then(|u| favicons.get(u).map(|i| (u, i))) {
             Some((url, icon)) => ui.g.image(
                 url,
@@ -84,7 +84,7 @@ pub fn render(
             Rect::ltrb(body.l + 6.0, rect.t + 66.0, body.r - 6.0, rect.t + 88.0),
             &tile.title,
             12.5,
-            theme::TEXT_DIM.lerp(theme::TEXT, h),
+            theme::text_dim().lerp(theme::text(), h),
             Align::Center,
             false,
             true,
@@ -93,7 +93,7 @@ pub fn render(
         // Drawn last so it stays above the tile wash, with its own hover/press state.
         if let Some((xh, xp)) = x_state {
             ui.g.fill_circle(x_rect.center(), 10.0, wash(xh.max(0.5), xp));
-            icons::close(&mut ui.g, x_rect.center(), 7.0, theme::TEXT_DIM.lerp(theme::TEXT, xh));
+            icons::close(&mut ui.g, x_rect.center(), 7.0, theme::text_dim().lerp(theme::text(), xh));
         }
 
         if remove {

@@ -170,9 +170,9 @@ pub fn render(
             ("No matching pages", format!("Nothing matches \u{201c}{}\u{201d}.", state.query.trim()))
         };
         let mid = y + 90.0;
-        icons::clock(&mut ui.g, pt(x + w / 2.0, mid - 36.0), 30.0, theme::TEXT_FAINT);
-        ui.g.text_ex(Rect::ltrb(x, mid - 8.0, x + w, mid + 14.0), title, 15.0, theme::TEXT, Align::Center, true, true);
-        ui.g.text_ex(Rect::ltrb(x, mid + 14.0, x + w, mid + 34.0), &note, 13.0, theme::TEXT_DIM, Align::Center, false, true);
+        icons::clock(&mut ui.g, pt(x + w / 2.0, mid - 36.0), 30.0, theme::text_faint());
+        ui.g.text_ex(Rect::ltrb(x, mid - 8.0, x + w, mid + 14.0), title, 15.0, theme::text(), Align::Center, true, true);
+        ui.g.text_ex(Rect::ltrb(x, mid + 14.0, x + w, mid + 34.0), &note, 13.0, theme::text_dim(), Align::Center, false, true);
         y = mid + 60.0;
     }
 
@@ -182,7 +182,7 @@ pub fn render(
             Rect::ltrb(x + 4.0, y, x + w, y + 20.0),
             &day_heading(group.day, today),
             13.0,
-            theme::TEXT_DIM,
+            theme::text_dim(),
             Align::Left,
             true,
             true,
@@ -202,7 +202,7 @@ pub fn render(
             let Some(entry) = data.entries.get(i) else { continue };
             if k > 0 {
                 let ly = row.t.round() + 0.5;
-                ui.g.line(pt(row.l + PAD_X, ly), pt(row.r - PAD_X, ly), theme::DIVIDER, 1.0);
+                ui.g.line(pt(row.l + PAD_X, ly), pt(row.r - PAD_X, ly), theme::divider(), 1.0);
             }
             entry_row(ui, row, i, entry, &data, favicons, actions);
         }
@@ -231,7 +231,7 @@ fn clear_controls(
             state.confirm_clear = false;
         }
         let label = Rect::ltrb(cancel.l - 190.0, y, cancel.l - 12.0, y + 34.0);
-        ui.g.text_ex(label, "Delete every page?", 13.0, theme::TEXT_DIM, Align::Right, false, true);
+        ui.g.text_ex(label, "Delete every page?", 13.0, theme::text_dim(), Align::Right, false, true);
     } else {
         let clear = Rect::xywh(right - 132.0, y, 132.0, 34.0);
         if button(ui, id_of("hist-clear"), clear, "Clear history", total > 0) {
@@ -274,7 +274,7 @@ fn entry_row(
     }
 
     let time = Rect::ltrb(row.l + PAD_X, row.t, row.l + PAD_X + TIME_W, row.b);
-    ui.g.text_ex(time, &clock12(e.time, data.offset), 12.5, theme::TEXT_DIM, Align::Left, false, true);
+    ui.g.text_ex(time, &clock12(e.time, data.offset), 12.5, theme::text_dim(), Align::Left, false, true);
 
     let host = host_of(&e.url).unwrap_or_default();
     let icon_c = pt(row.l + PAD_X + TIME_W + 11.0, mid);
@@ -291,9 +291,9 @@ fn entry_row(
     }
     let title = if e.title.is_empty() { host.as_str() } else { e.title.as_str() };
     let title_w = ui.g.measure(title, 14.0, false).min((right - left) * 0.7);
-    ui.g.text_ex(Rect::ltrb(left, row.t, left + title_w, row.b), title, 14.0, theme::TEXT, Align::Left, false, true);
+    ui.g.text_ex(Rect::ltrb(left, row.t, left + title_w, row.b), title, 14.0, theme::text(), Align::Left, false, true);
     let dx = left + title_w + 12.0;
     if right > dx + 40.0 {
-        ui.g.text_ex(Rect::ltrb(dx, row.t, right, row.b), &host, 12.5, theme::TEXT_FAINT, Align::Left, false, true);
+        ui.g.text_ex(Rect::ltrb(dx, row.t, right, row.b), &host, 12.5, theme::text_faint(), Align::Left, false, true);
     }
 }

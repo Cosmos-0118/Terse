@@ -1,6 +1,6 @@
 //! Requests the UI and window shell make of the browser controller.
 
-use crate::model::settings::SearchEngine;
+use crate::model::settings::{SearchEngine, ThemeId};
 
 /// UI -> controller requests.
 #[derive(Debug, Clone)]
@@ -29,6 +29,10 @@ pub enum AppAction {
     ToggleSiteTrust,
     UpdateFilterLists,
     SetSearchEngine(SearchEngine),
+    SetTheme(ThemeId),
+    SetForceDarkPages(bool),
+    /// Windows switched between light and dark mode.
+    SystemThemeChanged,
     SetRestoreSession(bool),
     SetTelemetry(bool),
     SetPerfLog(bool),

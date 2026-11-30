@@ -200,6 +200,14 @@ pub fn power(g: &mut Gfx, c: Pt, s: f32, col: Color) {
     g.line(pt(c.x, c.y - s * 0.5), pt(c.x, c.y - s * 0.06), col, W);
 }
 
+/// Outline with colour dots (Appearance).
+pub fn palette(g: &mut Gfx, c: Pt, s: f32, col: Color) {
+    g.stroke_circle(c, s * 0.46, col, 1.4);
+    for (dx, dy) in [(-0.2, -0.14), (0.04, -0.24), (0.22, -0.04), (-0.12, 0.18)] {
+        g.fill_circle(pt(c.x + dx * s, c.y + dy * s), 1.5, col);
+    }
+}
+
 /// Four tiles (New Tab page shortcuts).
 pub fn grid(g: &mut Gfx, c: Pt, s: f32, col: Color) {
     let k = s * 0.36;
