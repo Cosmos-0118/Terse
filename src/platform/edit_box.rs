@@ -21,8 +21,33 @@ static OLD_EDIT_PROC: AtomicIsize = AtomicIsize::new(0);
 /// Background colour (COLORREF) the control erases itself with; kept in sync by the shell.
 static EDIT_BG: AtomicU32 = AtomicU32::new(0);
 
+static EDIT_BRUSH: AtomicIsize = AtomicIsize::new(0);
+
 pub fn set_edit_bg(colorref: u32) {
     EDIT_BG.store(colorref, Ordering::Relaxed);
+}
+
+/// Answer `WM_CTLCOLOREDIT`: set the DC colours and return the (cached) background brush.
+/// Touches no shell state, so it also works when the control paints during our own work.
+pub fn ctl_color_edit(hdc: HDC, bg: u32, fg: u32) -> LRESULT {
+    use windows::Win32::Graphics::Gdi::{HBRUSH, SetBkColor, SetTextColor};
+    unsafe {
+        SetTextColor(hdc, COLORREF(fg));
+        SetBkColor(hdc, COLORREF(bg));
+        set_edit_bg(bg);
+        // Packed as (brush, colour): rebuilt only when the theme colour changes.
+        static BRUSH_COLOR: AtomicU32 = AtomicU32::new(u32::MAX);
+        let mut brush = EDIT_BRUSH.load(Ordering::Relaxed);
+        if brush == 0 || BRUSH_COLOR.load(Ordering::Relaxed) != bg {
+            if brush != 0 {
+                let _ = DeleteObject(HBRUSH(brush as *mut _).into());
+            }
+            brush = CreateSolidBrush(COLORREF(bg)).0 as isize;
+            EDIT_BRUSH.store(brush, Ordering::Relaxed);
+            BRUSH_COLOR.store(bg, Ordering::Relaxed);
+        }
+        LRESULT(brush)
+    }
 }
 
 /// Current (ctrl, shift, alt) key state.

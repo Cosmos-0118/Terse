@@ -16,30 +16,15 @@ pub struct Palette {
     pub toolbar: Color,
     pub tab_hover: Color,
     pub field: Color,
-    pub field_hover: Color,
     pub page: Color,
     pub card: Color,
-    pub button_hover: Color,
-    pub button_press: Color,
     pub border: Color,
-    pub divider: Color,
     pub text: Color,
-    pub text_dim: Color,
-    pub text_faint: Color,
-    pub icon: Color,
     pub accent: Color,
     pub accent_strong: Color,
     pub danger: Color,
     pub success: Color,
     pub warn: Color,
-    pub toggle_off: Color,
-    pub chip: Color,
-    pub chip_hover: Color,
-    pub card_border: Color,
-    pub selected: Color,
-    pub scroll_thumb: Color,
-    pub keycap: Color,
-    pub keycap_edge: Color,
 }
 
 /// The handful of colours a theme is described by; the rest is derived from them.
@@ -64,39 +49,22 @@ const fn c(r: u8, g: u8, b: u8) -> Color {
 
 impl Spec {
     fn build(&self) -> Palette {
-        let black = c(0, 0, 0);
         let Spec { dark, frame, toolbar, page, card, field, text, .. } = *self;
-        let keycap = card.lerp(text, 0.08);
         Palette {
             dark,
             frame,
             toolbar,
             tab_hover: frame.lerp(toolbar, 0.5),
             field,
-            field_hover: field.lerp(text, 0.04),
             page,
             card,
-            button_hover: text.mul_alpha(0.07),
-            button_press: text.mul_alpha(0.12),
             border: toolbar.lerp(text, 0.14),
-            divider: toolbar.lerp(text, 0.09),
             text,
-            text_dim: text.lerp(toolbar, 0.38),
-            text_faint: text.lerp(toolbar, 0.58),
-            icon: text.lerp(toolbar, 0.14),
             accent: self.accent,
             accent_strong: self.accent_strong,
             danger: self.danger,
             success: self.success,
             warn: self.warn,
-            toggle_off: toolbar.lerp(text, 0.2),
-            chip: card.lerp(text, 0.09),
-            chip_hover: card.lerp(text, 0.15),
-            card_border: text.mul_alpha(0.06),
-            selected: self.accent.mul_alpha(0.14),
-            scroll_thumb: text.mul_alpha(0.16),
-            keycap,
-            keycap_edge: keycap.lerp(black, if dark { 0.55 } else { 0.2 }),
         }
     }
 }
@@ -327,11 +295,7 @@ macro_rules! accessors {
     };
 }
 
-accessors!(
-    field_hover, card, button_hover, button_press,
-    border, divider, text_dim, text_faint, icon, accent_strong, danger, success,
-    warn, toggle_off, chip, chip_hover, card_border, selected, scroll_thumb, keycap, keycap_edge,
-);
+accessors!(accent_strong, danger, success, warn);
 
 // ------------------------------------------------------------------ Start Page overrides
 
@@ -357,6 +321,65 @@ macro_rules! overridable {
 }
 
 overridable!(0 => frame, 1 => toolbar, 2 => tab_hover, 3 => field, 4 => page, 5 => text, 6 => accent);
+
+// Derived colours. They use the same formulas as `Spec::build` but start from the overridable
+// colours above, so a custom Start Page theme re-tints every surface built on them.
+
+/// Card surface: the palette's, unless the theme replaces the page, then a step off the page.
+pub fn card() -> Color {
+    match unpacked(OVERRIDES[4].load(Ordering::Relaxed)) {
+        Some(page) => page.lerp(text(), 0.06),
+        None => palette().card,
+    }
+}
+pub fn field_hover() -> Color {
+    field().lerp(text(), 0.04)
+}
+pub fn button_hover() -> Color {
+    text().mul_alpha(0.07)
+}
+pub fn button_press() -> Color {
+    text().mul_alpha(0.12)
+}
+pub fn border() -> Color {
+    toolbar().lerp(text(), 0.14)
+}
+pub fn divider() -> Color {
+    toolbar().lerp(text(), 0.09)
+}
+pub fn text_dim() -> Color {
+    text().lerp(toolbar(), 0.38)
+}
+pub fn text_faint() -> Color {
+    text().lerp(toolbar(), 0.58)
+}
+pub fn icon() -> Color {
+    text().lerp(toolbar(), 0.14)
+}
+pub fn toggle_off() -> Color {
+    toolbar().lerp(text(), 0.2)
+}
+pub fn chip() -> Color {
+    card().lerp(text(), 0.09)
+}
+pub fn chip_hover() -> Color {
+    card().lerp(text(), 0.15)
+}
+pub fn card_border() -> Color {
+    text().mul_alpha(0.06)
+}
+pub fn selected() -> Color {
+    accent().mul_alpha(0.14)
+}
+pub fn scroll_thumb() -> Color {
+    text().mul_alpha(0.16)
+}
+pub fn keycap() -> Color {
+    card().lerp(text(), 0.08)
+}
+pub fn keycap_edge() -> Color {
+    keycap().lerp(Color::rgb(0, 0, 0), if palette().dark { 0.55 } else { 0.2 })
+}
 
 fn luminance(c: Color) -> f32 {
     0.2126 * c.r + 0.7152 * c.g + 0.0722 * c.b

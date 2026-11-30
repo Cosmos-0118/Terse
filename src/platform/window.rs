@@ -8,15 +8,15 @@ use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
 use tokio::runtime::Handle;
-use windows::Win32::Foundation::{COLORREF, HINSTANCE, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
+use windows::Win32::Foundation::{HINSTANCE, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
 use windows::Win32::Graphics::Dwm::{
     DWMWA_CLOAK, DWMWA_USE_IMMERSIVE_DARK_MODE, DwmExtendFrameIntoClientArea, DwmFlush,
     DwmSetWindowAttribute,
 };
 use windows::Win32::Graphics::Gdi::{
-    BeginPaint, CreateSolidBrush, DeleteObject, EndPaint, GetMonitorInfoW, HBRUSH, HDC, HFONT,
+    BeginPaint, DeleteObject, EndPaint, GetMonitorInfoW, HDC, HFONT,
     InvalidateRect, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromWindow, PAINTSTRUCT,
-    ScreenToClient, SetBkColor, SetTextColor, UpdateWindow, ValidateRect,
+    ScreenToClient, UpdateWindow, ValidateRect,
 };
 use windows::Win32::UI::Controls::{EM_SETSEL, MARGINS, WM_MOUSELEAVE};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
@@ -36,7 +36,7 @@ use crate::platform::gfx::{Gfx, pt};
 use crate::model::shortcuts;
 use crate::ui::chrome::tabstrip;
 use crate::ui::{Ui, theme};
-use super::edit_box::{create_edit, make_font, mods, set_edit_bg};
+use super::edit_box::{create_edit, ctl_color_edit, make_font, mods, set_edit_bg};
 use super::wake::{
     WM_APP_ANIM, WM_APP_EDIT_BLUR, WM_APP_EDIT_ENTER, WM_APP_EDIT_ESC, WM_APP_KEY, WM_APP_WAKE,
 };
@@ -168,9 +168,6 @@ struct Shell {
     app: TerseApp,
     edit: HWND,
     edit_font: HFONT,
-    edit_brush: HBRUSH,
-    /// `COLORREF` the brush was created with; it is rebuilt when the theme changes.
-    edit_brush_color: u32,
     tracking: bool,
     minimized: bool,
     pacer: AnimPacer,
@@ -334,8 +331,6 @@ pub fn run(rt: Handle) -> i32 {
             app,
             edit,
             edit_font,
-            edit_brush: CreateSolidBrush(COLORREF(theme::field_hover().colorref())),
-            edit_brush_color: theme::field_hover().colorref(),
             tracking: false,
             minimized: false,
             pacer: AnimPacer::new(hwnd),
@@ -365,7 +360,6 @@ pub fn run(rt: Handle) -> i32 {
         let shell = SHELL.with(|s| s.borrow_mut().take());
         if let Some(sh) = shell {
             let _ = DeleteObject(sh.edit_font.into());
-            let _ = DeleteObject(sh.edit_brush.into());
         }
         msg.wParam.0 as i32
     }
@@ -855,20 +849,13 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                 }
                 DefWindowProcW(hwnd, msg, wp, lp)
             }
-            WM_CTLCOLOREDIT => with_shell(|s| {
-                let hdc = HDC(wp.0 as *mut _);
-                let bg = theme::field_hover().colorref();
-                set_edit_bg(bg);
-                SetTextColor(hdc, COLORREF(theme::text().colorref()));
-                SetBkColor(hdc, COLORREF(bg));
-                if s.edit_brush_color != bg {
-                    let _ = DeleteObject(s.edit_brush.into());
-                    s.edit_brush = CreateSolidBrush(COLORREF(bg));
-                    s.edit_brush_color = bg;
-                }
-                LRESULT(s.edit_brush.0 as isize)
-            })
-            .unwrap_or_else(|| DefWindowProcW(hwnd, msg, wp, lp)),
+            // Must not go through `with_shell`: the control can paint while the shell is
+            // borrowed (e.g. from `sync_edit`), and a failed borrow fell back to a white fill.
+            WM_CTLCOLOREDIT => ctl_color_edit(
+                HDC(wp.0 as *mut _),
+                theme::field_hover().colorref(),
+                theme::text().colorref(),
+            ),
             WM_APP_EDIT_ENTER => {
                 with_shell(|s| {
                     let text = s.edit_text();
