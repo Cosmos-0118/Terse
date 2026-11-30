@@ -3,7 +3,7 @@
 use super::settings::SearchEngine;
 use super::tab::{
     BOOKMARKS_URL, CUSTOMIZE_URL, DIAGNOSTICS_URL, DOWNLOADS_URL, EDITOR_URL, HISTORY_URL,
-    NEW_TAB_URL, PRIVACY_URL, SETTINGS_URL,
+    INCOGNITO_URL, NEW_TAB_URL, PRIVACY_URL, SETTINGS_URL,
 };
 
 /// Turn whatever the user typed into a URL to load.
@@ -35,6 +35,9 @@ pub fn resolve_input(raw: &str, engine: SearchEngine) -> Option<String> {
         }
         "terse://bookmarks" | "about:bookmarks" | "chrome://bookmarks" | "edge://bookmarks" => {
             return Some(BOOKMARKS_URL.to_string());
+        }
+        "terse://incognito" | "about:incognito" => {
+            return Some(INCOGNITO_URL.to_string());
         }
         "terse://settings/customize" | "terse://customize" => {
             return Some(CUSTOMIZE_URL.to_string());
@@ -106,11 +109,23 @@ pub fn normalize_url(input: &str) -> String {
         || lower.starts_with("view-source:")
     {
         s.to_string()
-    } else if lower.starts_with("localhost") || lower.starts_with("127.") {
+    } else if lower.starts_with("localhost") || lower.starts_with("127.") || is_onion_input(&lower) {
         format!("http://{s}")
     } else {
         format!("https://{s}")
     }
+}
+
+fn is_onion_input(lower: &str) -> bool {
+    let host_port = lower.split(['/', '?', '#']).next().unwrap_or("");
+    let host = host_port.rsplit_once(':').map_or(host_port, |(h, p)| {
+        if p.chars().all(|c| c.is_ascii_digit()) {
+            h
+        } else {
+            host_port
+        }
+    });
+    host.ends_with(".onion") && host.len() > ".onion".len()
 }
 
 /// Chrome-style compact URL for the unfocused address bar: no scheme, no `www.`, no trailing `/`.
@@ -138,12 +153,17 @@ pub fn display_url(url: &str) -> String {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Security {
     Secure,
+    Onion,
     Insecure,
     Internal,
 }
 
 pub fn security_of(url: &str) -> Security {
-    if url.starts_with("https://") {
+    if (url.starts_with("http://") || url.starts_with("https://"))
+        && host_of(url).is_some_and(|h| h.ends_with(".onion"))
+    {
+        Security::Onion
+    } else if url.starts_with("https://") {
         Security::Secure
     } else if url.starts_with("http://") {
         Security::Insecure
@@ -196,6 +216,23 @@ mod tests {
             "github.com/rust-lang/rust"
         );
         assert_eq!(display_url(NEW_TAB_URL), "");
+    }
+
+    #[test]
+    fn handles_onion_and_incognito_urls() {
+        assert_eq!(
+            resolve_input("terse://incognito", SearchEngine::Google).as_deref(),
+            Some(INCOGNITO_URL)
+        );
+        let onion = "duckduckgogg42xjoc72x3sjasowoarfbgcmvfimaftt6twagswzczad.onion";
+        assert_eq!(
+            resolve_input(onion, SearchEngine::Google).as_deref(),
+            Some("http://duckduckgogg42xjoc72x3sjasowoarfbgcmvfimaftt6twagswzczad.onion")
+        );
+        assert_eq!(
+            security_of("http://duckduckgogg42xjoc72x3sjasowoarfbgcmvfimaftt6twagswzczad.onion/"),
+            Security::Onion
+        );
     }
 }
 

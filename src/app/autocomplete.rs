@@ -74,7 +74,7 @@ impl TerseApp {
         text: String,
         allow_inline: bool,
     ) -> Option<OmniEditUpdate> {
-        if self.adding_shortcut {
+        if self.adding_shortcut || self.editing_proxy {
             self.ac_open = false;
             self.ac_result = QueryResult::default();
             self.ac_selected = None;
@@ -118,7 +118,7 @@ impl TerseApp {
         if !self.suggest.poll() {
             return;
         }
-        if !self.omni.editing || !self.ac_open || self.adding_shortcut {
+        if !self.omni.editing || !self.ac_open || self.adding_shortcut || self.editing_proxy {
             return;
         }
         let prev_selected = self.ac_selected;
@@ -141,7 +141,7 @@ impl TerseApp {
 
     /// Handle Down / Up / Tab / Shift+Tab / Shift+Delete in the address bar.
     pub fn on_omni_nav(&mut self, nav: usize) -> Option<OmniEditUpdate> {
-        if self.adding_shortcut {
+        if self.adding_shortcut || self.editing_proxy {
             return None;
         }
 
@@ -348,6 +348,7 @@ impl TerseApp {
                 let action = match act {
                     QuickAction::NewTab => AppAction::NewTab,
                     QuickAction::NewIncognitoWindow => AppAction::NewIncognitoWindow,
+                    QuickAction::NewTorWindow => AppAction::NewTorWindow,
                     QuickAction::ReopenClosedTab => AppAction::ReopenClosedTab,
                     QuickAction::DuplicateTab => AppAction::DuplicateTab,
                     QuickAction::CloseTab => AppAction::CloseTab(active),
@@ -415,7 +416,7 @@ impl TerseApp {
         &mut FaviconCache,
     ) {
         (
-            self.ac_open && !self.adding_shortcut,
+            self.ac_open && !self.adding_shortcut && !self.editing_proxy,
             self.ac_result.scope_badge.as_deref(),
             &self.ac_result.items,
             self.ac_selected,

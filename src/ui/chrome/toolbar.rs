@@ -57,6 +57,12 @@ pub struct ToolbarData<'a> {
     pub bookmarked: bool,
     /// True when this window is an Incognito window.
     pub incognito: bool,
+    /// True when this Incognito window routes traffic through Tor.
+    pub tor_mode: bool,
+    /// True while Tor is still downloading/bootstrapping.
+    pub tor_connecting: bool,
+    /// True when a custom SOCKS5/HTTP proxy is active for this Incognito window.
+    pub proxy_active: bool,
 }
 
 pub fn render(
@@ -127,7 +133,17 @@ pub fn render(
     // the address field fills whatever is left in between.
     let gear_left = full.r - PAD - BTN;
     let incog_w = if data.incognito {
-        if full.w() >= 520.0 { 98.0 } else { BTN }
+        if full.w() >= 520.0 {
+            if data.tor_mode {
+                if data.tor_connecting { 86.0 } else { 66.0 }
+            } else if data.proxy_active {
+                84.0
+            } else {
+                98.0
+            }
+        } else {
+            BTN
+        }
     } else {
         BTN
     };
@@ -177,19 +193,29 @@ pub fn render(
     );
     let incog_rect = btn_at(incog_left, incog_w);
     if data.incognito {
-        incognito_badge(ui, incog_rect, incog_w > BTN + 4.0, actions);
+        let label = if data.tor_mode {
+            if data.tor_connecting { "Tor..." } else { "Tor" }
+        } else if data.proxy_active {
+            "Proxy"
+        } else {
+            "Incognito"
+        };
+        incognito_badge(ui, incog_rect, incog_w > BTN + 4.0, label, actions);
     } else {
-        if icon_button(ui, id_of("tb-incognito"), incog_rect, true, |g, c, col| {
+        let incog_resp = icon_button(ui, id_of("tb-incognito"), incog_rect, true, |g, c, col| {
             icons::incognito(g, c, 17.0, col)
-        })
-        .clicked
-        {
+        });
+        if incog_resp.clicked {
             actions.push(AppAction::NewIncognitoWindow);
+        } else if incog_resp.right_clicked {
+            actions.push(AppAction::IncognitoLauncherMenu {
+                pos: pt(incog_rect.l, incog_rect.b + 4.0),
+            });
         }
         ui.tooltip(
             id_of("tb-incognito"),
             incog_rect,
-            "New Incognito window (Ctrl+Shift+N)",
+            "New Incognito window (Ctrl+Shift+N) · Right-click for Tor",
         );
     }
     let gear_rect = btn_at(gear_left, BTN);
@@ -281,6 +307,21 @@ fn address_field(
     let mut text_left = rect.l + 34.0;
     match (page, omnibox::security_of(&tab.url)) {
         (Page::Web, Security::Secure) if !editing => icons::lock(&mut ui.g, icon_c, 12.0, theme::text_dim()),
+        (Page::Web, Security::Onion) if !editing => {
+            icons::lock(&mut ui.g, icon_c, 12.0, theme::accent());
+            let label = "Onion";
+            let w = ui.g.measure(label, 12.0, true);
+            let x = icon_c.x + 11.0;
+            ui.g.text_ex(Rect::ltrb(x, rect.t, x + w + 4.0, rect.b), label, 12.0, theme::accent(), Align::Left, true, true);
+            let sep_x = (x + w + 8.0).round() + 0.5;
+            ui.g.line(
+                pt(sep_x, rect.t + 9.0),
+                pt(sep_x, rect.b - 9.0),
+                theme::border(),
+                1.0,
+            );
+            text_left = sep_x + 8.0;
+        }
         (Page::Web, Security::Insecure) if !editing => {
             icons::info(&mut ui.g, icon_c, 14.0, theme::danger());
             let label = "Not secure";
@@ -409,8 +450,14 @@ fn notice_pill(ui: &mut Ui, rect: Rect, popup: bool, actions: &mut Vec<AppAction
     }
 }
 
-/// Prominent tinted pill in Incognito windows; clicking opens the Incognito window menu.
-fn incognito_badge(ui: &mut Ui, rect: Rect, show_label: bool, actions: &mut Vec<AppAction>) {
+/// Prominent tinted pill in Incognito/Tor windows; clicking opens the Incognito window menu.
+fn incognito_badge(
+    ui: &mut Ui,
+    rect: Rect,
+    show_label: bool,
+    label: &str,
+    actions: &mut Vec<AppAction>,
+) {
     let id = id_of("tb-incognito-badge");
     let resp = ui.interact(id, rect);
     let (h, p) = ui.hover_press(id, &resp);
@@ -424,7 +471,7 @@ fn incognito_badge(ui: &mut Ui, rect: Rect, show_label: bool, actions: &mut Vec<
         icons::incognito(&mut ui.g, pt(pill.l + 16.0, pill.center().y), 15.0, fg);
         ui.g.text_ex(
             Rect::ltrb(pill.l + 28.0, pill.t, pill.r - 8.0, pill.b),
-            "Incognito",
+            label,
             12.0,
             fg,
             Align::Left,
@@ -435,7 +482,7 @@ fn incognito_badge(ui: &mut Ui, rect: Rect, show_label: bool, actions: &mut Vec<
         icons::incognito(&mut ui.g, pill.center(), 16.0, fg);
     }
     ui.tooltip(id, rect, "Incognito window menu");
-    if resp.clicked {
+    if resp.clicked || resp.right_clicked {
         actions.push(AppAction::IncognitoMenu {
             pos: pt(pill.l, pill.b + 4.0),
         });

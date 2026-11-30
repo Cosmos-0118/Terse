@@ -35,6 +35,11 @@ where
                 cfg.incognito = true;
                 continue;
             }
+            if s.eq_ignore_ascii_case("--tor") {
+                cfg.incognito = true;
+                cfg.tor = true;
+                continue;
+            }
             if s.starts_with('-') {
                 continue;
             }
@@ -80,12 +85,27 @@ mod tests {
     fn parses_incognito_flags_and_urls() {
         assert_eq!(parse_launch_args(["--incognito"]), LaunchConfig {
             incognito: true,
+            tor: false,
             initial_url: None,
         });
+        assert_eq!(parse_launch_args(["--tor"]), LaunchConfig {
+            incognito: true,
+            tor: true,
+            initial_url: None,
+        });
+        assert_eq!(
+            parse_launch_args(["--incognito", "--tor", "--", "http://example.onion"]),
+            LaunchConfig {
+                incognito: true,
+                tor: true,
+                initial_url: Some("http://example.onion".into()),
+            }
+        );
         assert_eq!(
             parse_launch_args(["--incognito", "--", "https://example.com"]),
             LaunchConfig {
                 incognito: true,
+                tor: false,
                 initial_url: Some("https://example.com".into()),
             }
         );
@@ -93,6 +113,7 @@ mod tests {
             parse_launch_args(["-i", "https://example.com/a?b=1"]),
             LaunchConfig {
                 incognito: true,
+                tor: false,
                 initial_url: Some("https://example.com/a?b=1".into()),
             }
         );
@@ -100,6 +121,7 @@ mod tests {
             parse_launch_args(["--private", "--unknown-flag", "https://rust-lang.org"]),
             LaunchConfig {
                 incognito: true,
+                tor: false,
                 initial_url: Some("https://rust-lang.org".into()),
             }
         );
@@ -107,6 +129,7 @@ mod tests {
             parse_launch_args(["https://example.com"]),
             LaunchConfig {
                 incognito: false,
+                tor: false,
                 initial_url: Some("https://example.com".into()),
             }
         );

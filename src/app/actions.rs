@@ -1,12 +1,13 @@
 //! Requests the UI and window shell make of the browser controller.
 
-use crate::model::settings::{SearchEngine, ThemeId};
+use crate::model::settings::{DohProvider, SearchEngine, ThemeId};
 use crate::platform::gfx::Pt;
 
 /// Startup configuration parsed from the command line.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct LaunchConfig {
     pub incognito: bool,
+    pub tor: bool,
     pub initial_url: Option<String>,
 }
 
@@ -16,10 +17,27 @@ pub enum AppAction {
     NewTab,
     NewWindow,
     NewIncognitoWindow,
+    NewTorWindow,
     OpenInIncognito(String),
+    OpenInTor(String),
     IncognitoMenu {
         pos: Pt,
     },
+    IncognitoLauncherMenu {
+        pos: Pt,
+    },
+    NewTorCircuit,
+    RetryTor,
+    RemoveTorBundle,
+    SetIncognitoDoh(DohProvider),
+    SetIncognitoDohStrict(bool),
+    SetIncognitoHttpsFirst(bool),
+    SetIncognitoStrictTracking(bool),
+    SetIncognitoWebRtcBlock(bool),
+    SetIncognitoGpcReferer(bool),
+    SetIncognitoAntiFingerprint(bool),
+    SetIncognitoProxyPrompt,
+    ClearIncognitoProxy,
     CloseTab(u64),
     CloseTabForce(u64),
     CloseOtherTabs(u64),

@@ -1,6 +1,7 @@
 pub mod adblock;
 pub mod favicon;
+pub mod media;
 pub mod suggest;
 pub mod telemetry;
+pub mod tor;
 pub mod webview;
-pub mod media;

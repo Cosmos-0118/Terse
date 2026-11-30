@@ -354,9 +354,10 @@ impl TerseApp {
         self.open_internal(SETTINGS_URL);
     }
 
-    /// The address bar lost focus: a pending "add shortcut" entry is abandoned.
+    /// The address bar lost focus: a pending shortcut or proxy entry is abandoned.
     pub fn cancel_shortcut_entry(&mut self) {
         self.adding_shortcut = false;
+        self.editing_proxy = false;
     }
 
     /// Ask the shell to start editing the address bar, seeded with the page URL.

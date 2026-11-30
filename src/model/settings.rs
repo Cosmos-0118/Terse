@@ -150,6 +150,186 @@ pub struct AutocompleteSettings {
     pub quick_tools: bool,
 }
 
+/// Encrypted DNS (DNS-over-HTTPS) resolver used in Incognito windows when browsing directly.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub enum DohProvider {
+    #[default]
+    Cloudflare,
+    Quad9,
+    Mullvad,
+    System,
+}
+
+impl DohProvider {
+    pub const ALL: [DohProvider; 4] = [
+        DohProvider::Cloudflare,
+        DohProvider::Quad9,
+        DohProvider::Mullvad,
+        DohProvider::System,
+    ];
+
+    pub fn name(self) -> &'static str {
+        match self {
+            DohProvider::Cloudflare => "Cloudflare (1.1.1.1)",
+            DohProvider::Quad9 => "Quad9 (9.9.9.9)",
+            DohProvider::Mullvad => "Mullvad DNS",
+            DohProvider::System => "System DNS",
+        }
+    }
+
+    pub fn desc(self) -> &'static str {
+        match self {
+            DohProvider::Cloudflare => "Fast, ECH-ready encrypted DNS with no IP logging",
+            DohProvider::Quad9 => "Non-profit encrypted DNS with malware domain blocking",
+            DohProvider::Mullvad => "Privacy-first no-log encrypted DNS (adblock.dns.mullvad.net)",
+            DohProvider::System => "Use Windows' configured DNS resolver (no extra DoH)",
+        }
+    }
+
+    /// RFC 8484 DoH template for Chromium `Local State`, or `None` for System DNS.
+    pub fn template(self) -> Option<&'static str> {
+        match self {
+            DohProvider::Cloudflare => Some("https://cloudflare-dns.com/dns-query"),
+            DohProvider::Quad9 => Some("https://dns.quad9.net/dns-query"),
+            DohProvider::Mullvad => Some("https://dns.mullvad.net/dns-query"),
+            DohProvider::System => None,
+        }
+    }
+}
+
+/// Parsed, validated custom proxy endpoint for Incognito windows.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ParsedProxy {
+    /// Scheme normalized for Chromium `--proxy-server` (`socks5`, `http`, `https`).
+    pub scheme: String,
+    /// Host formatted for Chromium `--proxy-server` and `EXCLUDE` (IPv6 bracketed).
+    pub host: String,
+    pub port: u16,
+    /// Optional HTTP/HTTPS proxy credentials (never passed on CLI; answered via `BasicAuthenticationRequested`).
+    pub auth: Option<(String, String)>,
+}
+
+impl ParsedProxy {
+    /// Value for Chromium's `--proxy-server=` switch (credentials stripped).
+    pub fn chromium_arg(&self) -> String {
+        format!("{}://{}:{}", self.scheme, self.host, self.port)
+    }
+
+    /// Value for Chromium's `--host-resolver-rules=` switch to prevent local DNS leaks.
+    pub fn host_resolver_rules(&self) -> String {
+        format!("MAP * ~NOTFOUND, EXCLUDE {}", self.host)
+    }
+
+    /// Safe human-readable display string (redacts password if present).
+    pub fn display(&self) -> String {
+        if let Some((user, _)) = &self.auth {
+            format!("{}://{}@{}:{}", self.scheme, user, self.host, self.port)
+        } else {
+            self.chromium_arg()
+        }
+    }
+}
+
+/// Parses and validates a custom proxy URL (`socks5://host:port`, `http://[user:pass@]host:port`,
+/// `https://[user:pass@]host:port`). Accepts `socks5h://` as an alias for `socks5://`.
+/// Rejects SOCKS5 credentials because Chromium's SOCKS5 client does not support authentication.
+pub fn parse_incognito_proxy(raw: &str) -> Result<ParsedProxy, &'static str> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err("Proxy address is empty.");
+    }
+    if trimmed.chars().any(char::is_whitespace) {
+        return Err("Proxy address cannot contain spaces.");
+    }
+    let normalized = if let Some(rest) = trimmed.strip_prefix("socks5h://") {
+        format!("socks5://{rest}")
+    } else if !trimmed.contains("://") {
+        format!("socks5://{trimmed}")
+    } else {
+        trimmed.to_string()
+    };
+    let parsed = url::Url::parse(&normalized).map_err(|_| "Invalid proxy URL.")?;
+    let scheme = match parsed.scheme() {
+        "socks5" => "socks5",
+        "http" => "http",
+        "https" => "https",
+        _ => return Err("Supported proxy schemes: socks5://, http://, https://."),
+    };
+    let host = parsed.host_str().ok_or("Proxy host is missing.")?;
+    if host.is_empty() {
+        return Err("Proxy host is missing.");
+    }
+    let port = parsed.port_or_known_default().ok_or("Proxy port is required (e.g. :1080).")?;
+    if port == 0 {
+        return Err("Proxy port must be between 1 and 65535.");
+    }
+    let has_auth = !parsed.username().is_empty() || parsed.password().is_some();
+    if scheme == "socks5" && has_auth {
+        return Err("Chromium does not support username/password auth on SOCKS5 proxies (use an unauthenticated local SOCKS5 or HTTP proxy).");
+    }
+    let auth = if has_auth {
+        let user = urlencoding::decode(parsed.username())
+            .map(std::borrow::Cow::into_owned)
+            .unwrap_or_else(|_| parsed.username().to_string());
+        let pass = parsed
+            .password()
+            .map(|p| {
+                urlencoding::decode(p)
+                    .map(std::borrow::Cow::into_owned)
+                    .unwrap_or_else(|_| p.to_string())
+            })
+            .unwrap_or_default();
+        Some((user, pass))
+    } else {
+        None
+    };
+    Ok(ParsedProxy {
+        scheme: scheme.to_string(),
+        host: host.to_string(),
+        port,
+        auth,
+    })
+}
+
+/// Network and privacy hardening settings applied to Incognito windows.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(default)]
+pub struct IncognitoSettings {
+    /// Encrypted DNS (DoH) provider used when browsing directly (disabled under Tor/proxy).
+    pub doh_provider: DohProvider,
+    /// When true, uses Chromium DoH `"secure"` mode (no fallback to plaintext DNS); when false,
+    /// uses `"automatic"` so captive portals still work.
+    pub doh_strict: bool,
+    /// Automatically upgrade `http://` navigations to `https://` with safe fallback.
+    pub https_first: bool,
+    /// Enforce WebView2 Strict Tracking Prevention (blocks 3rd-party trackers & storage).
+    pub strict_tracking: bool,
+    /// Prevent WebRTC STUN/UDP from leaking local or real public IP addresses.
+    pub webrtc_block: bool,
+    /// Inject `Sec-GPC: 1`, `navigator.globalPrivacyControl`, and trim cross-site `Referer`.
+    pub gpc_and_referer: bool,
+    /// Clamp hardware/memory fingerprint APIs and stub Battery/WebUSB/WebBluetooth/WebHID.
+    pub anti_fingerprint: bool,
+    /// Optional custom proxy URL (`socks5://host:port`, `http://host:port`) for Incognito only.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub proxy_url: Option<String>,
+}
+
+impl Default for IncognitoSettings {
+    fn default() -> Self {
+        Self {
+            doh_provider: DohProvider::Cloudflare,
+            doh_strict: false,
+            https_first: true,
+            strict_tracking: true,
+            webrtc_block: true,
+            gpc_and_referer: true,
+            anti_fingerprint: true,
+            proxy_url: None,
+        }
+    }
+}
+
 impl Default for AutocompleteSettings {
     fn default() -> Self {
         Self {
@@ -205,6 +385,8 @@ pub struct AppSettings {
     pub gpu_rasterization: bool,
     /// Granular address-bar autocomplete preferences.
     pub autocomplete: AutocompleteSettings,
+    /// Network and privacy hardening applied to Incognito windows.
+    pub incognito: IncognitoSettings,
 }
 
 /// Settings baked into the WebView2 environment at launch; changing one takes a restart.
@@ -251,6 +433,7 @@ impl Default for AppSettings {
             preload_pages: false,
             gpu_rasterization: false,
             autocomplete: AutocompleteSettings::default(),
+            incognito: IncognitoSettings::default(),
         }
     }
 }
@@ -317,5 +500,29 @@ mod tests {
         assert!(s.start_page_chrome);
         let s: AppSettings = serde_json::from_str(r#"{"start_page_chrome":false}"#).unwrap();
         assert!(!s.start_page_chrome);
+    }
+
+    #[test]
+    fn parses_and_validates_incognito_proxy_urls() {
+        let p = parse_incognito_proxy("socks5://127.0.0.1:1080").unwrap();
+        assert_eq!(p.chromium_arg(), "socks5://127.0.0.1:1080");
+        assert_eq!(p.host_resolver_rules(), "MAP * ~NOTFOUND, EXCLUDE 127.0.0.1");
+        assert!(p.auth.is_none());
+
+        // socks5h:// normalizes to socks5:// for Chromium.
+        let p2 = parse_incognito_proxy("socks5h://[::1]:9050").unwrap();
+        assert_eq!(p2.chromium_arg(), "socks5://[::1]:9050");
+        assert_eq!(p2.host_resolver_rules(), "MAP * ~NOTFOUND, EXCLUDE [::1]");
+
+        // HTTP proxy with credentials strips creds from CLI arg & redacts password in display.
+        let p3 = parse_incognito_proxy("http://alice:s3cr3t@proxy.example.com:8080").unwrap();
+        assert_eq!(p3.chromium_arg(), "http://proxy.example.com:8080");
+        assert_eq!(p3.display(), "http://alice@proxy.example.com:8080");
+        assert_eq!(p3.auth, Some(("alice".into(), "s3cr3t".into())));
+
+        // Chromium rejects SOCKS5 credentials.
+        assert!(parse_incognito_proxy("socks5://user:pass@127.0.0.1:1080").is_err());
+        assert!(parse_incognito_proxy("ftp://127.0.0.1:21").is_err());
+        assert!(parse_incognito_proxy("   ").is_err());
     }
 }

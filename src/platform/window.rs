@@ -263,14 +263,16 @@ unsafe fn load_app_icon(hinst: HINSTANCE, dpi: u32, big: bool) -> HICON {
 
 // ------------------------------------------------------------------- entry
 
-/// Launches a fresh Terse browser window (normal or Incognito), optionally opening `url`.
-pub fn spawn_window(incognito: bool, url: Option<&str>) {
+/// Launches a fresh Terse browser window (normal, Incognito, or Incognito with Tor), optionally opening `url`.
+pub fn spawn_window(incognito: bool, tor: bool, url: Option<&str>) {
     const CREATE_NEW_PROCESS_GROUP: u32 = 0x0000_0200;
     let Ok(exe) = std::env::current_exe() else {
         return;
     };
     let mut cmd = Command::new(exe);
-    if incognito {
+    if tor {
+        cmd.arg("--incognito").arg("--tor");
+    } else if incognito {
         cmd.arg("--incognito");
     }
     if let Some(u) = url.map(str::trim).filter(|u| !u.is_empty()) {
@@ -295,8 +297,10 @@ pub fn run(rt: Handle, launch: LaunchConfig) -> i32 {
         // WebView2 needs a single-threaded COM apartment on the UI thread.
         let _ = OleInitialize(None);
 
-        // Give Incognito windows their own Windows taskbar group so they never merge into normal ones.
-        if launch.incognito {
+        // Give Incognito and Tor windows their own Windows taskbar groups.
+        if launch.tor {
+            let _ = SetCurrentProcessExplicitAppUserModelID(w!("Terse.Browser.Tor"));
+        } else if launch.incognito {
             let _ = SetCurrentProcessExplicitAppUserModelID(w!("Terse.Browser.Incognito"));
         }
 
@@ -320,7 +324,9 @@ pub fn run(rt: Handle, launch: LaunchConfig) -> i32 {
         };
         RegisterClassExW(&wc);
 
-        let initial_title = if launch.incognito {
+        let initial_title = if launch.tor {
+            w!("Terse (Tor)")
+        } else if launch.incognito {
             w!("Terse (Incognito)")
         } else {
             w!("Terse")
@@ -1177,15 +1183,32 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                 invalidate(hwnd);
                 LRESULT(0)
             }
+            // Log-off, restart, shutdown and installer updates (Restart Manager) end the process
+            // after these without a WM_CLOSE; sleep may never wake up (battery). Flush the
+            // session now instead of losing whatever changed since the last debounced save.
+            WM_QUERYENDSESSION => {
+                with_shell(|s| s.app.save_session());
+                LRESULT(1)
+            }
+            WM_ENDSESSION => {
+                if wp.0 != 0 {
+                    with_shell(|s| s.app.save_session());
+                }
+                LRESULT(0)
+            }
+            WM_POWERBROADCAST => {
+                if wp.0 == PBT_APMSUSPEND as usize {
+                    with_shell(|s| s.app.save_session());
+                }
+                DefWindowProcW(hwnd, msg, wp, lp)
+            }
             WM_CLOSE => {
-                // Hide immediately so closing feels instant, then cleanly shut down WebView2
-                // while the STA message loop can still pump `BrowserProcessExited` before deleting
-                // the ephemeral incognito user-data directory.
+                // Hide immediately so closing feels instant, then cleanly shut down WebView2 and
+                // any window-scoped Tor daemon before deleting the ephemeral temp directory.
                 let _ = ShowWindow(hwnd, SW_HIDE);
                 if let Some(mut shell) = SHELL.with(|cell| cell.borrow_mut().take()) {
                     shell.pacer.stop();
-                    shell.app.save_session();
-                    shell.app.webview.shutdown_and_cleanup();
+                    shell.app.shutdown();
                 }
                 let _ = DestroyWindow(hwnd);
                 LRESULT(0)
@@ -1193,7 +1216,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             WM_DESTROY => {
                 if let Some(mut shell) = SHELL.with(|cell| cell.borrow_mut().take()) {
                     shell.pacer.stop();
-                    shell.app.save_session();
+                    shell.app.shutdown();
                 }
                 PostQuitMessage(0);
                 LRESULT(0)

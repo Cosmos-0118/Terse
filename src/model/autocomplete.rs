@@ -187,6 +187,7 @@ pub fn find_bang_by_host(host: &str) -> Option<&'static Bang> {
 pub enum QuickAction {
     NewTab,
     NewIncognitoWindow,
+    NewTorWindow,
     ReopenClosedTab,
     DuplicateTab,
     CloseTab,
@@ -223,6 +224,12 @@ const QUICK_ACTIONS: &[ActionSpec] = &[
         title: "New Incognito window",
         subtitle: "Ctrl+Shift+N",
         keywords: "incognito private window secret browse",
+    },
+    ActionSpec {
+        action: QuickAction::NewTorWindow,
+        title: "New Incognito window with Tor",
+        subtitle: "Alt+Shift+N",
+        keywords: "tor onion private incognito anonymous isp vpn",
     },
     ActionSpec {
         action: QuickAction::ReopenClosedTab,
@@ -2431,6 +2438,14 @@ mod tests {
                 .iter()
                 .any(|item| item.kind == SuggestionKind::Action(QuickAction::NewIncognitoWindow)),
             "expected > incognito to surface NewIncognitoWindow action"
+        );
+        let tor_res = idx.query("> tor", SearchEngine::Google, &cfg, &[], 0, &[], false);
+        assert!(
+            tor_res
+                .items
+                .iter()
+                .any(|item| item.kind == SuggestionKind::Action(QuickAction::NewTorWindow)),
+            "expected > tor to surface NewTorWindow action"
         );
     }
 }

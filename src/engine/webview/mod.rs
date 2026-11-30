@@ -10,7 +10,7 @@
 //! - Browser shortcuts pressed inside a page are forwarded to the shell via `AcceleratorKeyPressed`.
 
 use std::cell::{Cell, RefCell};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::rc::Rc;
 use std::sync::mpsc::{self, Receiver, Sender};
@@ -71,6 +71,8 @@ pub enum WebEvent {
     OpenInNewTab(String),
     /// User picked "Open link in Incognito window" from the page context menu.
     OpenInIncognito(String),
+    /// User picked "Open link in Tor window" from the page context menu.
+    OpenInTor(String),
     /// A redirect or popup was cancelled; `url` can still be opened on request.
     Blocked {
         tab: u64,
@@ -140,7 +142,22 @@ pub use startpage::StartView;
 
 use controller::*;
 use environment::ControllerCtx;
-use crate::model::settings::EngineFlags;
+use crate::model::settings::{EngineFlags, ParsedProxy};
+
+/// Network and privacy hardening configuration for a `WebViewHost`.
+#[derive(Debug, Clone, Default)]
+pub struct IncognitoNetConfig {
+    pub incognito: bool,
+    pub tor: bool,
+    pub doh_mode: Option<&'static str>,
+    pub doh_templates: Option<String>,
+    pub https_first: bool,
+    pub strict_tracking: bool,
+    pub webrtc_block: bool,
+    pub gpc_and_referer: bool,
+    pub anti_fingerprint: bool,
+    pub proxy: Option<ParsedProxy>,
+}
 
 /// Event channel that also wakes the UI thread, so page events are handled without input.
 #[derive(Clone)]
@@ -165,15 +182,15 @@ pub struct WebViewHost {
     rx: Receiver<WebEvent>,
     /// Launch-time engine switches (feature flags on the browser command line).
     engine: EngineFlags,
-    /// True when running in an Incognito window (InPrivate controllers + ephemeral UDD).
-    incognito: bool,
+    /// Incognito network and privacy hardening config (DoH, ECH, HTTPS-First, proxy/Tor).
+    net: IncognitoNetConfig,
     /// Temp WebView2 user-data folder for incognito sessions, deleted on shutdown.
     ephemeral_udd: Option<PathBuf>,
 }
 
 impl WebViewHost {
-    /// Starts booting the WebView2 environment immediately, so the browser/GPU processes
-    /// are warm by the time the first page is requested (even from the New Tab page).
+    /// Starts booting the WebView2 environment immediately (unless `net.tor` defers boot until
+    /// Tor reaches 100% bootstrap and exposes its dynamic local SOCKS5 port).
     pub fn new(
         parent: isize,
         shield: Rc<AdblockShield>,
@@ -181,11 +198,12 @@ impl WebViewHost {
         engine: EngineFlags,
         download_dir: Option<String>,
         next_download_id: u64,
-        incognito: bool,
+        net: IncognitoNetConfig,
     ) -> Self {
         let (tx, rx) = mpsc::channel();
         let tx = EventTx { tx, waker };
-        let ephemeral_udd = incognito.then(environment::make_incognito_udd);
+        let ephemeral_udd = net.incognito.then(environment::make_incognito_udd);
+        let defer_boot = net.tor && net.proxy.is_none();
         let mut host = Self {
             parent,
             shield,
@@ -196,22 +214,43 @@ impl WebViewHost {
                 queued: Vec::new(),
                 next_popup: 0,
                 scroll: HashMap::new(),
+                parked: HashMap::new(),
                 start: Default::default(),
                 downloads: downloads::DownloadStore::new(next_download_id, download_dir),
                 browser_exited: Cell::new(false),
                 browser_pid: Cell::new(0),
+                http_allowlist: HashSet::new(),
             })),
             tx,
             rx,
             engine,
-            incognito,
+            net,
             ephemeral_udd,
         };
-        if parent != 0 {
+        if parent != 0 && !defer_boot {
             host.shared.borrow_mut().env = EnvState::Creating;
             host.create_environment();
         }
         host
+    }
+
+    /// Returns the window's ephemeral incognito temp folder (also hosts `tor-data` in Tor mode).
+    pub fn ephemeral_udd(&self) -> Option<&PathBuf> {
+        self.ephemeral_udd.as_ref()
+    }
+
+    /// Binds a Tor-deferred `WebViewHost` to the ready local SOCKS5 port and starts WebView2.
+    pub fn activate_tor_proxy(&mut self, socks_port: u16) {
+        self.net.proxy = Some(ParsedProxy {
+            scheme: "socks5".into(),
+            host: "127.0.0.1".into(),
+            port: socks_port,
+            auth: None,
+        });
+        if self.parent != 0 && matches!(self.shared.borrow().env, EnvState::Idle) {
+            self.shared.borrow_mut().env = EnvState::Creating;
+            self.create_environment();
+        }
     }
 
     pub fn pause_download(&self, id: u64) {
@@ -330,7 +369,7 @@ impl WebViewHost {
             shared: Rc::clone(&self.shared),
             shield: Rc::clone(&self.shield),
             tx: self.tx.clone(),
-            incognito: self.incognito,
+            net: self.net.clone(),
         }
     }
 
@@ -492,7 +531,16 @@ impl WebViewHost {
         }
     }
 
+    /// Close the tab's web view for good (the tab itself was closed).
     pub fn close(&mut self, tab: u64) {
+        self.close_view(tab);
+        let mut sh = self.shared.borrow_mut();
+        sh.scroll.remove(&tab);
+        sh.parked.remove(&tab);
+    }
+
+    /// Close the web view but keep what is needed to put the page back (discarded tab).
+    fn close_view(&mut self, tab: u64) {
         let slot = self.shared.borrow_mut().slots.remove(&tab);
         if let Some(slot) = &slot {
             slot.nav.webview.borrow_mut().take();
@@ -539,9 +587,10 @@ impl WebViewHost {
 
     /// Add or remove the ad filter on every open tab (new tabs follow the shield state).
     pub fn set_adblock_filters(&self, enabled: bool) {
+        let keep_filters = enabled || (self.net.incognito && self.net.gpc_and_referer);
         for slot in self.shared.borrow().slots.values() {
             if let Some(live) = &slot.live {
-                set_request_filters(&live.webview, enabled);
+                set_request_filters(&live.webview, keep_filters);
                 guards::set_guard_script(&live.webview, &slot.nav, enabled);
             }
         }
@@ -584,6 +633,7 @@ impl WebViewHost {
     pub fn maintain(&mut self, keep: u64) -> (Vec<u64>, Option<Duration>) {
         let now = Instant::now();
         let mut discard = Vec::new();
+        let mut parked = Vec::new();
         let mut next: Option<Duration> = None;
         {
             let mut sh = self.shared.borrow_mut();
@@ -624,6 +674,9 @@ impl WebViewHost {
                     } else {
                         live_count -= 1;
                         discard.push(tab);
+                        if let Some(view) = view_state(live) {
+                            parked.push((tab, view));
+                        }
                         continue;
                     }
                 }
@@ -664,19 +717,19 @@ impl WebViewHost {
             }
         }
         for &tab in &discard {
-            self.close(tab);
+            self.close_view(tab);
         }
+        self.shared.borrow_mut().parked.extend(parked);
         (discard, next)
     }
     /// Close every controller and, for incognito windows, wait briefly for the WebView2 browser
-    /// process to exit so the ephemeral user-data folder can be deleted cleanly without locks.
-    /// Call from `WM_CLOSE` (after hiding the window and releasing `SHELL`) while the Win32
-    /// message loop can still pump WebView2 STA callbacks.
-    pub fn shutdown_and_cleanup(&mut self) {
+    /// process to exit so locks inside the ephemeral user-data folder release. Call
+    /// [`delete_ephemeral_udd`] right afterward (after stopping any window-scoped Tor daemon).
+    pub fn shutdown_controllers(&mut self) {
         self.close_all_controllers();
-        let Some(dir) = self.ephemeral_udd.take() else {
+        if self.ephemeral_udd.is_none() {
             return;
-        };
+        }
         let pid = self.shared.borrow().browser_pid.get();
         let proc_handle = if pid != 0 {
             unsafe { OpenProcess(PROCESS_SYNCHRONIZE, false, pid).ok() }
@@ -707,6 +760,13 @@ impl WebViewHost {
                 let _ = CloseHandle(h);
             }
         }
+    }
+
+    /// Removes the ephemeral incognito user-data directory (and any `tor-data` inside it).
+    pub fn delete_ephemeral_udd(&mut self) {
+        let Some(dir) = self.ephemeral_udd.take() else {
+            return;
+        };
         for _ in 0..4 {
             if !dir.exists() || std::fs::remove_dir_all(&dir).is_ok() {
                 break;
@@ -724,7 +784,7 @@ impl WebViewHost {
         }
         let ids: Vec<u64> = self.shared.borrow().slots.keys().copied().collect();
         for id in ids {
-            self.close(id);
+            self.close_view(id);
         }
         self.shared.borrow_mut().queued.clear();
         self.shared.borrow_mut().env = EnvState::Idle;
@@ -741,6 +801,18 @@ fn playing_audio(live: &Live) -> bool {
     };
     let mut playing = BOOL(0);
     unsafe { wv8.IsDocumentPlayingAudio(&mut playing).is_ok() && playing.as_bool() }
+}
+
+/// Zoom and mute of a view about to be discarded, if either differs from a fresh view's.
+fn view_state(live: &Live) -> Option<(f64, bool)> {
+    let mut zoom = 1.0;
+    let _ = unsafe { live.controller.ZoomFactor(&mut zoom) };
+    let mut muted = BOOL(0);
+    if let Ok(wv8) = live.webview.cast::<ICoreWebView2_8>() {
+        let _ = unsafe { wv8.IsMuted(&mut muted) };
+    }
+    let muted = muted.as_bool();
+    ((zoom - 1.0).abs() > f64::EPSILON || muted).then_some((zoom, muted))
 }
 
 impl Drop for WebViewHost {

@@ -11,10 +11,11 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use webview2_com::Microsoft::Web::WebView2::Win32::{
-    CreateCoreWebView2EnvironmentWithOptions, ICoreWebView2Controller, ICoreWebView2Controller2,
+    COREWEBVIEW2_TRACKING_PREVENTION_LEVEL_STRICT, CreateCoreWebView2EnvironmentWithOptions,
+    ICoreWebView2_13, ICoreWebView2Controller, ICoreWebView2Controller2,
     ICoreWebView2CreateCoreWebView2ControllerCompletedHandler, ICoreWebView2Environment,
     ICoreWebView2Environment5, ICoreWebView2Environment10, ICoreWebView2EnvironmentOptions,
-    ICoreWebView2Settings8,
+    ICoreWebView2Profile3, ICoreWebView2Settings8,
 };
 use webview2_com::{
     BrowserProcessExitedEventHandler, CoreWebView2EnvironmentOptions,
@@ -26,7 +27,7 @@ use windows::Win32::System::Threading::{
 };
 use windows_core::{HSTRING, Interface, PCWSTR, PWSTR};
 
-use super::WebViewHost;
+use super::{IncognitoNetConfig, WebViewHost};
 use crate::model::settings::EngineFlags;
 use super::controller::*;
 
@@ -59,11 +60,30 @@ const ALWAYS_DISABLED: &[&str] = &[
 
 /// Command line for the browser process. WebView2 doesn't merge repeated switches (the last
 /// `--enable-features=` wins), so each feature list is emitted exactly once.
-pub(super) fn browser_args(f: EngineFlags) -> String {
-    let mut switches = BASE_SWITCHES.to_vec();
+pub(super) fn browser_args(f: EngineFlags, net: &IncognitoNetConfig) -> String {
+    let proxied = net.tor || net.proxy.is_some();
+    let mut switches: Vec<String> = BASE_SWITCHES
+        .iter()
+        .filter(|&&s| !(proxied && s == "--enable-quic"))
+        .map(|s| (*s).to_string())
+        .collect();
     if f.gpu_rasterization {
-        switches.extend(["--enable-gpu-rasterization", "--enable-zero-copy"]);
+        switches.push("--enable-gpu-rasterization".into());
+        switches.push("--enable-zero-copy".into());
     }
+    if proxied {
+        // Prevent HTTP/3 UDP and WebRTC UDP from bypassing Tor or a SOCKS5/HTTP proxy.
+        switches.push("--disable-quic".into());
+        switches.push("--force-webrtc-ip-handling-policy=disable_non_proxied_udp".into());
+        if let Some(proxy) = &net.proxy {
+            switches.push(format!("--proxy-server={}", proxy.chromium_arg()));
+            switches.push(format!("--host-resolver-rules=\"{}\"", proxy.host_resolver_rules()));
+            switches.push("--proxy-bypass-list=\"<-loopback>\"".into());
+        }
+    } else if net.incognito && net.webrtc_block {
+        switches.push("--force-webrtc-ip-handling-policy=disable_non_proxied_udp".into());
+    }
+
     let mut disabled = ALWAYS_DISABLED.to_vec();
     if !f.preload_pages {
         disabled.push("Prerender2");
@@ -71,9 +91,16 @@ pub(super) fn browser_args(f: EngineFlags) -> String {
     if !f.casting {
         disabled.extend(["MediaRouter", "DialMediaRouteProvider"]);
     }
+    if proxied {
+        // Never allow out-of-band DoH lookups to bypass Tor or a custom proxy.
+        disabled.push("DnsOverHttps");
+    }
     let mut enabled = Vec::new();
     if f.parallel_downloads {
         enabled.push("ParallelDownloading");
+    }
+    if net.incognito && !proxied && net.doh_templates.is_some() {
+        enabled.push("EncryptedClientHello");
     }
 
     let mut args = switches.join(" ");
@@ -86,6 +113,35 @@ pub(super) fn browser_args(f: EngineFlags) -> String {
     args
 }
 
+/// Builds Chromium's `Local State` JSON fragment for Secure DNS (DoH) inside `<udd>\EBWebView`.
+pub(super) fn local_state_doh_json(net: &IncognitoNetConfig) -> String {
+    if net.tor || net.proxy.is_some() {
+        return r#"{"dns_over_https":{"mode":"off"}}"#.to_string();
+    }
+    match (net.doh_mode, net.doh_templates.as_deref()) {
+        (Some(mode), Some(tmpl)) if !tmpl.trim().is_empty() => serde_json::json!({
+            "dns_over_https": {
+                "mode": mode,
+                "templates": tmpl.trim(),
+            }
+        })
+        .to_string(),
+        _ => r#"{"dns_over_https":{"mode":"off"}}"#.to_string(),
+    }
+}
+
+/// Pre-seeds `<user_data_dir>\EBWebView\Local State` before WebView2 boots so DoH is active
+/// from the very first DNS lookup (or forced off when routing through Tor/custom proxy).
+fn seed_local_state(user_data_dir: &Path, net: &IncognitoNetConfig) {
+    if !net.incognito {
+        return;
+    }
+    let eb = user_data_dir.join("EBWebView");
+    if std::fs::create_dir_all(&eb).is_ok() {
+        let _ = std::fs::write(eb.join("Local State"), local_state_doh_json(net));
+    }
+}
+
 /// Everything a controller-completion callback needs, cloned out of the host.
 #[derive(Clone)]
 pub(super) struct ControllerCtx {
@@ -93,7 +149,7 @@ pub(super) struct ControllerCtx {
     pub(super) shared: Rc<RefCell<Shared>>,
     pub(super) shield: Rc<AdblockShield>,
     pub(super) tx: EventTx,
-    pub(super) incognito: bool,
+    pub(super) net: IncognitoNetConfig,
 }
 
 /// Parent directory for ephemeral incognito WebView2 user-data folders.
@@ -184,6 +240,7 @@ impl WebViewHost {
             crate::model::storage::data_dir().join("WebView2Profile")
         };
         let _ = std::fs::create_dir_all(&user_data_dir);
+        seed_local_state(&user_data_dir, &self.net);
         let user_data = HSTRING::from(user_data_dir.as_os_str());
         let env_options = CoreWebView2EnvironmentOptions::default();
         // Drop what a plain browser shell doesn't need: crash/domain-reliability reporting,
@@ -194,13 +251,14 @@ impl WebViewHost {
         // Custom crash reporting keeps crash dumps on this machine instead of sending them
         // to Microsoft through Windows Error Reporting.
         let mut engine = self.engine;
-        if self.incognito {
+        if self.net.incognito {
             engine.preload_pages = false;
             engine.casting = false;
         }
         unsafe {
-            env_options.set_additional_browser_arguments(browser_args(engine));
+            env_options.set_additional_browser_arguments(browser_args(engine, &self.net));
             env_options.set_is_custom_crash_reporting_enabled(true);
+            env_options.set_enable_tracking_prevention(true);
         }
         let options: ICoreWebView2EnvironmentOptions = env_options.into();
         // Controllers' child windows exist before their completion callback runs; this makes
@@ -233,7 +291,7 @@ impl WebViewHost {
                     sh.env = EnvState::Ready(env.clone());
                     std::mem::take(&mut sh.queued)
                 };
-                if ctx.incognito
+                if ctx.net.incognito
                     && let Ok(env5) = env.cast::<ICoreWebView2Environment5>()
                 {
                     let exited_shared = Rc::clone(&shared);
@@ -290,7 +348,7 @@ impl ControllerCtx {
     ) -> windows_core::Result<()> {
         let hwnd = HWND(self.parent as *mut c_void);
         unsafe {
-            if self.incognito {
+            if self.net.incognito {
                 let env10: ICoreWebView2Environment10 = env.cast()?;
                 let opts = env10.CreateCoreWebView2ControllerOptions()?;
                 opts.SetIsInPrivateModeEnabled(true)?;
@@ -423,8 +481,21 @@ impl ControllerCtx {
                 // Password saving and form autofill are opt-in; SmartScreen stays on.
                 apply_autofill(&settings);
                 if let Ok(s8) = settings.cast::<ICoreWebView2Settings8>() {
-                    let _ = s8.SetIsReputationCheckingRequired(true);
+                    // Disable SmartScreen pings when routing through Tor or a custom proxy so
+                    // visited URLs/hashes are never sent to Microsoft outside the tunnel.
+                    let smartscreen = !(self.net.tor || self.net.proxy.is_some());
+                    let _ = s8.SetIsReputationCheckingRequired(smartscreen);
                 }
+            }
+            if self.net.incognito
+                && self.net.strict_tracking
+                && let Ok(wv13) = webview.cast::<ICoreWebView2_13>()
+                && let Ok(profile) = wv13.Profile()
+                && let Ok(profile3) = profile.cast::<ICoreWebView2Profile3>()
+            {
+                let _ = profile3.SetPreferredTrackingPreventionLevel(
+                    COREWEBVIEW2_TRACKING_PREVENTION_LEVEL_STRICT,
+                );
             }
             if let Ok(c2) = controller.cast::<ICoreWebView2Controller2>() {
                 let _ = c2.SetDefaultBackgroundColor(blank_canvas());
@@ -441,12 +512,28 @@ impl ControllerCtx {
         };
         {
             let mut sh = self.shared.borrow_mut();
+            // A discarded tab coming back keeps the zoom and mute it had.
+            let parked = sh.parked.remove(&tab);
             let Some(slot) = sh.slots.get_mut(&tab) else {
                 unsafe {
                     let _ = live.controller.Close();
                 }
                 return;
             };
+            if let Some((zoom, muted)) = parked {
+                unsafe {
+                    let _ = live.controller.SetZoomFactor(zoom);
+                }
+                if muted
+                    && let Ok(wv8) = live
+                        .webview
+                        .cast::<webview2_com::Microsoft::Web::WebView2::Win32::ICoreWebView2_8>()
+                {
+                    unsafe {
+                        let _ = wv8.SetIsMuted(true);
+                    }
+                }
+            }
             if let Some(rect) = slot.bounds {
                 apply_bounds(&live, rect);
             }
@@ -475,7 +562,10 @@ mod tests {
 
     #[test]
     fn defaults_keep_component_updates_and_block_optional_features() {
-        let args = browser_args(EngineFlags { parallel_downloads: true, ..Default::default() });
+        let args = browser_args(
+            EngineFlags { parallel_downloads: true, ..Default::default() },
+            &IncognitoNetConfig::default(),
+        );
         assert!(!args.contains("--disable-component-update"));
         assert!(args.contains("Prerender2"));
         assert!(args.contains("MediaRouter,DialMediaRouteProvider"));
@@ -487,16 +577,58 @@ mod tests {
 
     #[test]
     fn opting_in_lifts_the_matching_blocks() {
-        let args = browser_args(EngineFlags {
-            parallel_downloads: false,
-            casting: true,
-            preload_pages: true,
-            gpu_rasterization: true,
-        });
+        let args = browser_args(
+            EngineFlags {
+                parallel_downloads: false,
+                casting: true,
+                preload_pages: true,
+                gpu_rasterization: true,
+            },
+            &IncognitoNetConfig::default(),
+        );
         assert!(!args.contains("Prerender2"));
         assert!(!args.contains("MediaRouter"));
         assert!(args.contains("--enable-gpu-rasterization --enable-zero-copy"));
         assert!(args.contains("AttributionReporting"));
         assert_eq!(count(&args, "--enable-features="), 0);
+    }
+
+    #[test]
+    fn incognito_doh_and_tor_switches_are_leak_proof() {
+        let doh_net = IncognitoNetConfig {
+            incognito: true,
+            doh_mode: Some("secure"),
+            doh_templates: Some("https://cloudflare-dns.com/dns-query".into()),
+            webrtc_block: true,
+            ..Default::default()
+        };
+        let doh_args = browser_args(EngineFlags::default(), &doh_net);
+        assert!(doh_args.contains("--force-webrtc-ip-handling-policy=disable_non_proxied_udp"));
+        assert!(doh_args.contains("--enable-features=EncryptedClientHello"));
+        assert!(doh_args.contains("--enable-quic"));
+        assert_eq!(count(&doh_args, "--enable-features="), 1);
+        let ls = local_state_doh_json(&doh_net);
+        assert!(ls.contains("\"mode\":\"secure\""));
+        assert!(ls.contains("cloudflare-dns.com"));
+
+        let tor_net = IncognitoNetConfig {
+            incognito: true,
+            tor: true,
+            proxy: Some(crate::model::settings::ParsedProxy {
+                scheme: "socks5".into(),
+                host: "127.0.0.1".into(),
+                port: 54321,
+                auth: None,
+            }),
+            ..Default::default()
+        };
+        let tor_args = browser_args(EngineFlags::default(), &tor_net);
+        assert!(!tor_args.contains("--enable-quic"));
+        assert!(tor_args.contains("--disable-quic"));
+        assert!(tor_args.contains("--proxy-server=socks5://127.0.0.1:54321"));
+        assert!(tor_args.contains("--host-resolver-rules=\"MAP * ~NOTFOUND, EXCLUDE 127.0.0.1\""));
+        assert!(tor_args.contains("DnsOverHttps"));
+        assert!(!tor_args.contains("EncryptedClientHello"));
+        assert_eq!(local_state_doh_json(&tor_net), r#"{"dns_over_https":{"mode":"off"}}"#);
     }
 }

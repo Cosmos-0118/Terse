@@ -13,7 +13,8 @@ use tokio::runtime::Handle;
 use crate::engine::adblock::AdblockShield;
 use crate::engine::favicon::FaviconCache;
 use crate::engine::suggest::SuggestClient;
-use crate::engine::webview::{PhysicalRect, StartView, WebEvent, WebViewHost};
+use crate::engine::tor::{TorSession, TorState};
+use crate::engine::webview::{IncognitoNetConfig, PhysicalRect, StartView, WebEvent, WebViewHost};
 use crate::model::autocomplete::{AutocompleteIndex, QueryResult};
 use crate::model::blocklog::{self, BlockEntry, BlockLog};
 use crate::model::bookmarks::Bookmarks;
@@ -21,7 +22,9 @@ use crate::model::downloads::{DownloadState, Downloads, default_downloads_dir};
 use crate::model::history::{History, now_secs};
 use crate::model::omnibox::{self, host_of};
 use crate::model::session::{SavedTab, Session};
-use crate::model::settings::{AppSettings, EngineFlags, MAX_SHORTCUTS};
+use crate::model::settings::{
+    AppSettings, EngineFlags, MAX_SHORTCUTS, ParsedProxy, parse_incognito_proxy,
+};
 use crate::model::shortcuts::Shortcut;
 use crate::model::tab::{
     BOOKMARKS_URL, DOWNLOADS_URL, HISTORY_URL, INCOGNITO_URL, NEW_TAB_URL, Page, Tab,
@@ -78,6 +81,10 @@ struct PendingSync {
 pub struct TerseApp {
     rt: Handle,
     incognito: bool,
+    tor_mode: bool,
+    tor: Option<TorSession>,
+    pending_tor_url: Option<String>,
+    incognito_net: IncognitoNetConfig,
     notice: Option<Notice>,
     toast: Option<(String, Instant)>,
     shield: Rc<AdblockShield>,
@@ -88,6 +95,8 @@ pub struct TerseApp {
     session: Session,
     session_dirty: bool,
     last_session_save: Instant,
+    /// This window restores and saves `session.json` (see `platform::session_owner`).
+    owns_session: bool,
     history: History,
     /// Bumped on every change to `history`, so the History page knows when to regroup.
     history_rev: u64,
@@ -107,6 +116,7 @@ pub struct TerseApp {
     /// Cached New Tab tiles; cleared whenever visit data changes.
     top_sites: Option<Vec<Tile>>,
     adding_shortcut: bool,
+    editing_proxy: bool,
 
     tabs: Vec<Tab>,
     active: u64,
@@ -167,7 +177,8 @@ pub struct TerseApp {
 
 impl TerseApp {
     pub fn new(hwnd: isize, rt: Handle, launch: LaunchConfig) -> Self {
-        let incognito = launch.incognito;
+        let tor_mode = launch.tor;
+        let incognito = launch.incognito || tor_mode;
         crate::model::storage::set_incognito(incognito);
         let waker = Waker(hwnd);
         let settings = AppSettings::load();
@@ -188,6 +199,37 @@ impl TerseApp {
             engine_at_boot.preload_pages = false;
             engine_at_boot.casting = false;
         }
+        let custom_proxy = if incognito && !tor_mode {
+            settings
+                .incognito
+                .proxy_url
+                .as_deref()
+                .and_then(|raw| parse_incognito_proxy(raw).ok())
+        } else {
+            None
+        };
+        let incognito_net = IncognitoNetConfig {
+            incognito,
+            tor: tor_mode,
+            doh_mode: settings.incognito.doh_provider.template().map(|_| {
+                if settings.incognito.doh_strict {
+                    "secure"
+                } else {
+                    "automatic"
+                }
+            }),
+            doh_templates: settings
+                .incognito
+                .doh_provider
+                .template()
+                .map(str::to_string),
+            https_first: settings.incognito.https_first,
+            strict_tracking: settings.incognito.strict_tracking,
+            webrtc_block: settings.incognito.webrtc_block,
+            gpc_and_referer: settings.incognito.gpc_and_referer,
+            anti_fingerprint: settings.incognito.anti_fingerprint,
+            proxy: custom_proxy,
+        };
         let webview = WebViewHost::new(
             hwnd,
             Rc::clone(&shield),
@@ -195,8 +237,17 @@ impl TerseApp {
             engine_at_boot,
             settings.download_dir.clone(),
             downloads.next_id(),
-            incognito,
+            incognito_net.clone(),
         );
+        let tor = if tor_mode {
+            let work_dir = webview
+                .ephemeral_udd()
+                .cloned()
+                .unwrap_or_else(std::env::temp_dir);
+            Some(TorSession::start(rt.clone(), waker, work_dir))
+        } else {
+            None
+        };
         webview.set_appearance(crate::ui::theme::is_dark(), settings.force_dark_pages);
         webview.set_autofill(
             !incognito && settings.save_passwords,
@@ -223,6 +274,10 @@ impl TerseApp {
         shield.set_disabled_sites(settings.shield_off_sites.clone());
         let mut app = Self {
             incognito,
+            tor_mode,
+            tor,
+            pending_tor_url: None,
+            incognito_net,
             notice: None,
             toast: None,
             favicons,
@@ -233,8 +288,10 @@ impl TerseApp {
             settings,
             session,
             session_dirty: false,
+            owns_session: !incognito && crate::platform::session_owner::try_claim(),
             top_sites: None,
             adding_shortcut: false,
+            editing_proxy: false,
             last_session_save: Instant::now(),
             history,
             history_rev: 0,
@@ -308,16 +365,22 @@ impl TerseApp {
             .and_then(|u| omnibox::resolve_input(u, app.settings.search_engine));
 
         if incognito {
-            let target = initial_url.as_deref().unwrap_or(NEW_TAB_URL);
-            app.open_tab(target, 0);
+            if tor_mode {
+                app.pending_tor_url = initial_url;
+                app.open_tab(NEW_TAB_URL, 0);
+            } else {
+                let target = initial_url.as_deref().unwrap_or(NEW_TAB_URL);
+                app.open_tab(target, 0);
+            }
             app.session_dirty = false;
             return app;
         }
 
-        // Restore the previous session (tabs load lazily when first selected).
+        // Restore the previous session (tabs load lazily when first selected). Another open
+        // window owns it, so a second window starts fresh instead of duplicating those tabs.
         let saved = std::mem::take(&mut app.session.tabs);
         let saved_active = app.session.active;
-        if app.settings.restore_session && !saved.is_empty() {
+        if app.owns_session && app.settings.restore_session && !saved.is_empty() {
             for s in &saved {
                 let id = app.alloc_id();
                 let mut tab = Tab::new(id, &s.url);
@@ -371,6 +434,19 @@ impl TerseApp {
     // ------------------------------------------------------------ events
 
     pub fn poll_events(&mut self) {
+        if let Some(socks_port) = self.tor.as_mut().and_then(TorSession::poll) {
+            self.incognito_net.proxy = Some(ParsedProxy {
+                scheme: "socks5".into(),
+                host: "127.0.0.1".into(),
+                port: socks_port,
+                auth: None,
+            });
+            self.webview.activate_tor_proxy(socks_port);
+            self.show_toast("Connected to Tor");
+            if let Some(url) = self.pending_tor_url.take() {
+                self.navigate_active(url);
+            }
+        }
         for ev in self.webview.poll_events() {
             match ev {
                 WebEvent::Ready(id) => {
@@ -488,7 +564,10 @@ impl TerseApp {
                     self.open_tab(&url, at);
                 }
                 WebEvent::OpenInIncognito(url) => {
-                    crate::platform::window::spawn_window(true, Some(&url));
+                    crate::platform::window::spawn_window(true, false, Some(&url));
+                }
+                WebEvent::OpenInTor(url) => {
+                    crate::platform::window::spawn_window(true, true, Some(&url));
                 }
                 WebEvent::Blocked { tab, popup, url } => {
                     self.notice = Some(Notice {
@@ -664,7 +743,10 @@ impl TerseApp {
                 self.open_tab(NEW_TAB_URL, self.tabs.len());
             }
             Shortcut::NewIncognitoWindow => {
-                crate::platform::window::spawn_window(true, None);
+                crate::platform::window::spawn_window(true, false, None);
+            }
+            Shortcut::NewTorWindow => {
+                crate::platform::window::spawn_window(true, true, None);
             }
             Shortcut::CloseTab => self.close_tab_guarded(self.active),
             Shortcut::ReopenClosedTab => self.reopen_closed_tab(),
@@ -796,8 +878,9 @@ impl TerseApp {
             item(
                 "Open in Incognito window",
                 is_web,
-                AppAction::OpenInIncognito(url),
+                AppAction::OpenInIncognito(url.clone()),
             ),
+            item("Open in Tor window", is_web, AppAction::OpenInTor(url)),
             item(
                 if pinned { "Unpin tab" } else { "Pin tab" },
                 true,
@@ -916,6 +999,12 @@ impl TerseApp {
                 action: AppAction::OpenInIncognito(bm.url.clone()),
             },
             ContextMenuEntry::Item {
+                label: "Open in Tor window".into(),
+                enabled: true,
+                checked: false,
+                action: AppAction::OpenInTor(bm.url.clone()),
+            },
+            ContextMenuEntry::Item {
                 label: "Copy URL".into(),
                 enabled: true,
                 checked: false,
@@ -1000,6 +1089,59 @@ impl TerseApp {
     }
 
     fn show_incognito_menu(&mut self, pos: Pt) {
+        let item = |label: &str, enabled: bool, action: AppAction| ContextMenuEntry::Item {
+            label: label.to_string(),
+            enabled,
+            checked: false,
+            action,
+        };
+        let mut entries = Vec::new();
+        if self.tor_mode {
+            let can_cycle = self.tor.as_ref().is_some_and(TorSession::can_new_circuit);
+            entries.push(item("New Tor circuit", can_cycle, AppAction::NewTorCircuit));
+            entries.push(ContextMenuEntry::Separator);
+            entries.push(item(
+                "New Incognito with Tor",
+                true,
+                AppAction::NewTorWindow,
+            ));
+            entries.push(item(
+                "New Incognito window",
+                true,
+                AppAction::NewIncognitoWindow,
+            ));
+        } else {
+            entries.push(item(
+                "New Incognito window",
+                true,
+                AppAction::NewIncognitoWindow,
+            ));
+            entries.push(item(
+                "New Incognito with Tor",
+                true,
+                AppAction::NewTorWindow,
+            ));
+        }
+        entries.push(item("New normal window", true, AppAction::NewWindow));
+        entries.push(item(
+            "Incognito details",
+            true,
+            AppAction::Open(INCOGNITO_URL.to_string()),
+        ));
+        entries.push(ContextMenuEntry::Separator);
+        entries.push(item(
+            if self.tor_mode {
+                "Close Tor window"
+            } else {
+                "Close Incognito window"
+            },
+            true,
+            AppAction::CloseWindow,
+        ));
+        self.win_cmds.push(WinCmd::PopupMenu { pos, entries });
+    }
+
+    fn show_incognito_launcher_menu(&mut self, pos: Pt) {
         let item = |label: &str, action: AppAction| ContextMenuEntry::Item {
             label: label.to_string(),
             enabled: true,
@@ -1007,14 +1149,13 @@ impl TerseApp {
             action,
         };
         let entries = vec![
-            item("New Incognito window", AppAction::NewIncognitoWindow),
-            item("New normal window", AppAction::NewWindow),
-            item(
-                "How Incognito works",
-                AppAction::Open(INCOGNITO_URL.to_string()),
-            ),
+            item("New Incognito window (Ctrl+Shift+N)", AppAction::NewIncognitoWindow),
+            item("New Incognito with Tor (Alt+Shift+N)", AppAction::NewTorWindow),
             ContextMenuEntry::Separator,
-            item("Close Incognito window", AppAction::CloseWindow),
+            item(
+                "Incognito privacy settings",
+                AppAction::Open(crate::model::tab::PRIVACY_URL.to_string()),
+            ),
         ];
         self.win_cmds.push(WinCmd::PopupMenu { pos, entries });
     }
@@ -1050,12 +1191,103 @@ impl TerseApp {
     pub fn handle_action(&mut self, action: AppAction) {
         match action {
             AppAction::NewTab => self.handle_shortcut(Shortcut::NewTab),
-            AppAction::NewWindow => crate::platform::window::spawn_window(false, None),
-            AppAction::NewIncognitoWindow => crate::platform::window::spawn_window(true, None),
+            AppAction::NewWindow => crate::platform::window::spawn_window(false, false, None),
+            AppAction::NewIncognitoWindow => crate::platform::window::spawn_window(true, false, None),
+            AppAction::NewTorWindow => crate::platform::window::spawn_window(true, true, None),
             AppAction::OpenInIncognito(url) => {
-                crate::platform::window::spawn_window(true, Some(&url));
+                crate::platform::window::spawn_window(true, false, Some(&url));
+            }
+            AppAction::OpenInTor(url) => {
+                crate::platform::window::spawn_window(true, true, Some(&url));
             }
             AppAction::IncognitoMenu { pos } => self.show_incognito_menu(pos),
+            AppAction::IncognitoLauncherMenu { pos } => self.show_incognito_launcher_menu(pos),
+            AppAction::NewTorCircuit => {
+                if let Some(tor) = &mut self.tor {
+                    match tor.new_circuit() {
+                        Ok(()) => {
+                            self.show_toast("Switched to a new Tor circuit");
+                            if self
+                                .tabs
+                                .iter()
+                                .any(|t| t.id == self.active && t.page() == Page::Web)
+                            {
+                                self.webview.reload(self.active);
+                            }
+                        }
+                        Err(msg) => self.show_toast(msg),
+                    }
+                }
+            }
+            AppAction::RetryTor => {
+                if self.tor_mode {
+                    if let Some(old) = &mut self.tor {
+                        old.stop();
+                    }
+                    let work_dir = self
+                        .webview
+                        .ephemeral_udd()
+                        .cloned()
+                        .unwrap_or_else(std::env::temp_dir);
+                    self.tor = Some(TorSession::start(self.rt.clone(), self.waker, work_dir));
+                }
+            }
+            AppAction::RemoveTorBundle => {
+                if !self.incognito {
+                    match crate::engine::tor::remove_bundle() {
+                        Ok(()) => self.show_toast("Tor bundle removed"),
+                        Err(e) => self.show_toast(e),
+                    }
+                }
+            }
+            AppAction::SetIncognitoDoh(p) => {
+                self.settings.incognito.doh_provider = p;
+                self.settings.save();
+            }
+            AppAction::SetIncognitoDohStrict(on) => {
+                self.settings.incognito.doh_strict = on;
+                self.settings.save();
+            }
+            AppAction::SetIncognitoHttpsFirst(on) => {
+                self.settings.incognito.https_first = on;
+                self.settings.save();
+            }
+            AppAction::SetIncognitoStrictTracking(on) => {
+                self.settings.incognito.strict_tracking = on;
+                self.settings.save();
+            }
+            AppAction::SetIncognitoWebRtcBlock(on) => {
+                self.settings.incognito.webrtc_block = on;
+                self.settings.save();
+            }
+            AppAction::SetIncognitoGpcReferer(on) => {
+                self.settings.incognito.gpc_and_referer = on;
+                self.settings.save();
+            }
+            AppAction::SetIncognitoAntiFingerprint(on) => {
+                self.settings.incognito.anti_fingerprint = on;
+                self.settings.save();
+            }
+            AppAction::SetIncognitoProxyPrompt => {
+                if !self.incognito {
+                    self.adding_shortcut = false;
+                    self.editing_proxy = true;
+                    self.omni.begin = Some(
+                        self.settings
+                            .incognito
+                            .proxy_url
+                            .clone()
+                            .unwrap_or_else(|| "socks5://127.0.0.1:1080".into()),
+                    );
+                }
+            }
+            AppAction::ClearIncognitoProxy => {
+                if !self.incognito {
+                    self.settings.incognito.proxy_url = None;
+                    self.settings.save();
+                    self.show_toast("Incognito proxy cleared");
+                }
+            }
             AppAction::CloseTab(id) => self.close_tab(id),
             AppAction::CloseTabForce(id) => self.close_tab(id),
             AppAction::CloseOtherTabs(id) => self.close_other_tabs(id),
@@ -1069,13 +1301,39 @@ impl TerseApp {
             AppAction::TabContextMenu { id, pos } => self.show_tab_context_menu(id, pos),
             AppAction::MoveTab { id, to } => self.move_tab(id, to),
             AppAction::Submit(text) => {
-                if std::mem::take(&mut self.adding_shortcut) {
+                if std::mem::take(&mut self.editing_proxy) {
+                    let trimmed = text.trim();
+                    if trimmed.is_empty() {
+                        self.settings.incognito.proxy_url = None;
+                        self.settings.save();
+                        self.show_toast("Incognito proxy cleared");
+                    } else {
+                        match parse_incognito_proxy(trimmed) {
+                            Ok(parsed) => {
+                                self.settings.incognito.proxy_url = Some(trimmed.to_string());
+                                self.settings.save();
+                                self.show_toast(format!("Proxy set: {}", parsed.display()));
+                            }
+                            Err(msg) => self.show_toast(msg),
+                        }
+                    }
+                } else if std::mem::take(&mut self.adding_shortcut) {
                     if self.settings.add_shortcut(&text) {
                         self.settings.save();
                         self.top_sites = None;
                     }
                 } else if let Some(url) = omnibox::resolve_input(&text, self.settings.search_engine) {
-                    self.navigate_active(url);
+                    if self.tor_mode
+                        && !matches!(
+                            self.tor.as_ref().map(|t| &t.state),
+                            Some(TorState::Ready { .. })
+                        )
+                    {
+                        self.pending_tor_url = Some(url);
+                        self.show_toast("Waiting for Tor to connect...");
+                    } else {
+                        self.navigate_active(url);
+                    }
                 }
             }
             AppAction::Open(url) => self.navigate_active(url),
@@ -1200,6 +1458,7 @@ impl TerseApp {
             AppAction::ClearBlockLog => self.blocklog.clear(),
             AppAction::FocusPage => {
                 self.adding_shortcut = false;
+                self.editing_proxy = false;
                 if self.tabs[self.active_index()].page() == Page::Web {
                     self.webview.focus(self.active);
                 }
@@ -1512,24 +1771,54 @@ impl TerseApp {
         self.last_session_save = Instant::now();
     }
 
+    /// Whether this window may write `session.json`. A second window becomes the owner once the
+    /// one that owned it has closed, folding in the top sites that window saved.
+    fn claim_session(&mut self) -> bool {
+        if self.incognito {
+            return false;
+        }
+        if !self.owns_session && crate::platform::session_owner::try_claim() {
+            self.owns_session = true;
+            self.session.adopt_sites(Session::load());
+            self.top_sites = None;
+        }
+        self.owns_session
+    }
+
     /// Write the session on a blocking worker so disk/antivirus latency never stalls painting.
     fn save_session_in_background(&mut self) {
-        if self.incognito {
+        if !self.claim_session() {
             self.session_dirty = false;
             return;
         }
+        // Stamped now, on the UI thread: if workers finish out of order (or the shutdown save
+        // overtakes this one), an older snapshot never overwrites a newer one.
+        let generation = Session::next_generation();
         self.snapshot_session();
         let session = self.session.clone();
-        self.rt.spawn_blocking(move || session.save());
+        self.rt.spawn_blocking(move || session.save_generation(generation));
     }
 
-    /// Synchronous save, for shutdown.
+    /// Full graceful shutdown called on `WM_CLOSE`: saves normal session, shuts down WebView2,
+    /// stops any window-scoped Tor daemon, and deletes the ephemeral incognito temp folder.
+    pub fn shutdown(&mut self) {
+        self.save_session();
+        self.webview.shutdown_controllers();
+        if let Some(tor) = &mut self.tor {
+            tor.stop();
+        }
+        self.webview.delete_ephemeral_udd();
+    }
+
+    /// Synchronous save, for shutdown, Windows log-off/restart and sleep.
     pub fn save_session(&mut self) {
         if self.incognito {
             return;
         }
-        self.snapshot_session();
-        self.session.save();
+        if self.claim_session() {
+            self.snapshot_session();
+            self.session.save();
+        }
         if std::mem::take(&mut self.history_dirty) {
             self.history.save();
         }
@@ -1608,9 +1897,8 @@ impl TerseApp {
             if let Some(t) = self.tab_mut(id) {
                 t.loading = false;
                 t.load.reset();
+                // Zoom and mute are kept: the web view re-applies them when the tab reloads.
                 t.playing_audio = false;
-                t.muted = false;
-                t.zoom = 1.0;
             }
         }
         ui.request_frame_after(
@@ -1739,6 +2027,13 @@ impl TerseApp {
                     download_done_badge,
                     bookmarked: page == Page::Web && self.bookmarks.is_bookmarked(&self.tabs[idx].url),
                     incognito: self.incognito,
+                    tor_mode: self.tor_mode,
+                    tor_connecting: self.tor_mode
+                        && !matches!(
+                            self.tor.as_ref().map(|t| &t.state),
+                            Some(TorState::Ready { .. })
+                        ),
+                    proxy_active: self.incognito && !self.tor_mode && self.incognito_net.proxy.is_some(),
                 },
                 &mut actions,
             );
@@ -1778,7 +2073,19 @@ impl TerseApp {
                 });
             }
             Page::NewTab if self.incognito => {
-                newtab::render_incognito(ui, content, &mut actions);
+                let tor_state = self.tor.as_ref().map(|t| &t.state);
+                let proxy_label = if !self.tor_mode {
+                    self.incognito_net.proxy.as_ref().map(ParsedProxy::display)
+                } else {
+                    None
+                };
+                newtab::render_incognito(
+                    ui,
+                    content,
+                    tor_state,
+                    proxy_label.as_deref(),
+                    &mut actions,
+                );
             }
             Page::NewTab => {
                 let tiles = &*self
@@ -1815,6 +2122,8 @@ impl TerseApp {
                     media: &self.media_status,
                     wallpaper: self.start_wallpaper.as_ref(),
                     incognito: self.incognito,
+                    editing_proxy: self.editing_proxy,
+                    tor_installed: crate::engine::tor::is_bundle_installed(),
                     top_bar_theme: self
                         .start_theme
                         .as_deref()
@@ -1873,6 +2182,9 @@ impl TerseApp {
                 &mut self.incognito_ui,
                 IncognitoData {
                     adblock_on: self.shield.is_enabled(),
+                    net: &self.incognito_net,
+                    tor_state: self.tor.as_ref().map(|t| &t.state),
+                    can_new_circuit: self.tor.as_ref().is_some_and(TorSession::can_new_circuit),
                 },
                 &mut actions,
             ),
@@ -1923,12 +2235,16 @@ impl TerseApp {
 
         // Window title follows the active tab (avoid per-frame formatting when unchanged).
         let t = &self.tabs[self.active_index()];
-        let suffix = if self.incognito {
+        let suffix = if self.tor_mode {
+            " - Terse (Tor)"
+        } else if self.incognito {
             " - Terse (Incognito)"
         } else {
             " - Terse"
         };
-        let home_title = if self.incognito {
+        let home_title = if self.tor_mode {
+            "Terse (Tor)"
+        } else if self.incognito {
             "Terse (Incognito)"
         } else {
             "Terse"

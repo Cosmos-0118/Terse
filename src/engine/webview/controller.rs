@@ -4,7 +4,7 @@ use std::rc::Rc;
 
 use super::PhysicalRect;
 use std::cell::{Cell, RefCell};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 
 use webview2_com::Microsoft::Web::WebView2::Win32::{
@@ -229,6 +229,8 @@ pub(super) struct TabNav {
     /// The tab's web view, for scripts registered from frame events. Cleared on close so the
     /// handlers don't keep it alive.
     pub(super) webview: RefCell<Option<ICoreWebView2>>,
+    /// In-flight HTTPS-First upgrade: `(upgraded_https_url, original_http_url)`.
+    pub(super) https_upgrade: RefCell<Option<(String, String)>>,
 }
 
 pub(super) struct Slot {
@@ -273,6 +275,8 @@ pub(super) struct Shared {
     /// Where hidden tabs were scrolled to (address, offset), kept past a discard so the page
     /// can be put back where it was left.
     pub(super) scroll: HashMap<u64, (String, f64)>,
+    /// Zoom factor and mute state of discarded tabs, re-applied when their view is recreated.
+    pub(super) parked: HashMap<u64, (f64, bool)>,
     /// The shared Start Page web view (custom New Tab themes).
     pub(super) start: super::startpage::StartPage,
     /// Live WebView2 download operations and default download directory.
@@ -281,6 +285,8 @@ pub(super) struct Shared {
     pub(super) browser_exited: Cell<bool>,
     /// PID of the WebView2 browser process hosting this environment (for clean shutdown waits).
     pub(super) browser_pid: Cell<u32>,
+    /// Hosts allowed to stay on plain HTTP for this session after an HTTPS-First fallback.
+    pub(super) http_allowlist: HashSet<String>,
 }
 /// Page script run when a tab is hidden: its address and vertical scroll offset.
 pub(super) const SCROLL_PROBE: &str =

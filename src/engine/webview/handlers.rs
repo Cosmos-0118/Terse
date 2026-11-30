@@ -14,21 +14,23 @@ use webview2_com::Microsoft::Web::WebView2::Win32::{
     COREWEBVIEW2_CONTEXT_MENU_ITEM_KIND_COMMAND, COREWEBVIEW2_FAVICON_IMAGE_FORMAT_PNG,
     COREWEBVIEW2_KEY_EVENT_KIND, COREWEBVIEW2_KEY_EVENT_KIND_KEY_DOWN,
     COREWEBVIEW2_KEY_EVENT_KIND_SYSTEM_KEY_DOWN, COREWEBVIEW2_PHYSICAL_KEY_STATUS,
+    COREWEBVIEW2_WEB_ERROR_STATUS, COREWEBVIEW2_WEB_ERROR_STATUS_OPERATION_CANCELED,
     COREWEBVIEW2_WEB_RESOURCE_CONTEXT, COREWEBVIEW2_WEB_RESOURCE_CONTEXT_ALL,
     COREWEBVIEW2_WEB_RESOURCE_CONTEXT_DOCUMENT, COREWEBVIEW2_WEB_RESOURCE_CONTEXT_FETCH,
     COREWEBVIEW2_WEB_RESOURCE_CONTEXT_IMAGE, COREWEBVIEW2_WEB_RESOURCE_CONTEXT_MEDIA,
     COREWEBVIEW2_WEB_RESOURCE_CONTEXT_SCRIPT, COREWEBVIEW2_WEB_RESOURCE_CONTEXT_STYLESHEET,
     COREWEBVIEW2_WEB_RESOURCE_CONTEXT_XML_HTTP_REQUEST, ICoreWebView2, ICoreWebView2_2,
-    ICoreWebView2_8, ICoreWebView2_11, ICoreWebView2_15, ICoreWebView2Controller,
-    ICoreWebView2Environment, ICoreWebView2Environment9, ICoreWebView2WebResourceResponse,
-    COREWEBVIEW2_NAVIGATION_KIND_NEW_DOCUMENT, ICoreWebView2Deferral,
-    ICoreWebView2NavigationStartingEventArgs, ICoreWebView2NavigationStartingEventArgs3,
-    ICoreWebView2NewWindowRequestedEventArgs, ICoreWebView2NewWindowRequestedEventArgs3,
+    ICoreWebView2_8, ICoreWebView2_10, ICoreWebView2_11, ICoreWebView2_15,
+    ICoreWebView2Controller, ICoreWebView2Environment, ICoreWebView2Environment9,
+    ICoreWebView2WebResourceResponse, COREWEBVIEW2_NAVIGATION_KIND_NEW_DOCUMENT,
+    ICoreWebView2Deferral, ICoreWebView2NavigationStartingEventArgs,
+    ICoreWebView2NavigationStartingEventArgs3, ICoreWebView2NewWindowRequestedEventArgs,
+    ICoreWebView2NewWindowRequestedEventArgs3,
 };
 use webview2_com::{
     AcceleratorKeyPressedEventHandler, AddScriptToExecuteOnDocumentCreatedCompletedHandler,
-    ContainsFullScreenElementChangedEventHandler, ContentLoadingEventHandler,
-    ContextMenuRequestedEventHandler, CustomItemSelectedEventHandler,
+    BasicAuthenticationRequestedEventHandler, ContainsFullScreenElementChangedEventHandler,
+    ContentLoadingEventHandler, ContextMenuRequestedEventHandler, CustomItemSelectedEventHandler,
     DOMContentLoadedEventHandler, DocumentTitleChangedEventHandler, FaviconChangedEventHandler,
     GetFaviconCompletedHandler, IsDocumentPlayingAudioChangedEventHandler,
     IsMutedChangedEventHandler,
@@ -499,9 +501,12 @@ impl ControllerCtx {
             // the host side of its generic class/id lookup.
             let cosmetic = Rc::new(CosmeticState::default());
 
-            // Ad & tracker blocking.
-            if self.shield.is_enabled() {
+            // Ad & tracker blocking (and Incognito Sec-GPC / Referer trimming).
+            let gpc_referer = self.net.incognito && self.net.gpc_and_referer;
+            if self.shield.is_enabled() || gpc_referer {
                 set_request_filters(webview, true);
+            }
+            if self.shield.is_enabled() {
                 guards::set_guard_script(webview, &nav, true);
             }
             {
@@ -521,6 +526,25 @@ impl ControllerCtx {
                             return Ok(());
                         }
                         let uri = take_pwstr(uri);
+                        if gpc_referer
+                            && let Ok(headers) = req.Headers()
+                        {
+                            let _ = headers.SetHeader(w!("Sec-GPC"), w!("1"));
+                            let mut ref_raw = PWSTR::null();
+                            if headers.GetHeader(w!("Referer"), &mut ref_raw).is_ok() {
+                                let ref_val = take_pwstr(ref_raw);
+                                match trim_cross_origin_referer(&ref_val, &uri) {
+                                    Some(Some(trimmed)) => {
+                                        let h = HSTRING::from(trimmed);
+                                        let _ = headers.SetHeader(w!("Referer"), PCWSTR(h.as_ptr()));
+                                    }
+                                    Some(None) => {
+                                        let _ = headers.RemoveHeader(w!("Referer"));
+                                    }
+                                    None => {}
+                                }
+                            }
+                        }
                         let mut kind = COREWEBVIEW2_WEB_RESOURCE_CONTEXT_ALL;
                         let _ = args.ResourceContext(&mut kind);
                         let src = source.borrow();
@@ -533,6 +557,9 @@ impl ControllerCtx {
                             {
                                 cosmetic.waiters.borrow_mut().push(deferral);
                             }
+                            return Ok(());
+                        }
+                        if !shield.is_enabled() {
                             return Ok(());
                         }
                         let mut method = PWSTR::null();
@@ -661,6 +688,8 @@ impl ControllerCtx {
                 let shield = Rc::clone(&self.shield);
                 let cosmetic = Rc::clone(&cosmetic);
                 let nav = Rc::clone(&nav);
+                let shared = Rc::clone(&self.shared);
+                let https_first = self.net.incognito && self.net.https_first;
                 let _ = webview.add_NavigationStarting(
                     &NavigationStartingEventHandler::create(Box::new(move |sender, args| {
                         if let Some(args) = args {
@@ -747,6 +776,37 @@ impl ControllerCtx {
                                     policy.no_top_nav = false;
                                     nav.sandbox.borrow_mut().insert(host, policy);
                                 }
+                                // HTTPS-First in Incognito: detect an upgraded HTTPS site redirecting
+                                // back to HTTP and allowlist that host for this session to avoid loops.
+                                if https_first
+                                    && redirected.as_bool()
+                                    && uri.starts_with("http://")
+                                    && let Some((ref upgraded, _)) = *nav.https_upgrade.borrow()
+                                    && host_of(upgraded) == host_of(&uri)
+                                    && let Some(h) = host_of(&uri)
+                                {
+                                    shared.borrow_mut().http_allowlist.insert(h);
+                                    nav.https_upgrade.borrow_mut().take();
+                                }
+
+                                // HTTPS-First in Incognito: upgrade eligible `http://` GET navigations
+                                // to `https://` with automatic fallback on TLS/connection failure.
+                                if https_first
+                                    && !redirected.as_bool()
+                                    && let Some(upgraded) = https_first_upgrade_url(&uri)
+                                    && let Some(host) = host_of(&uri)
+                                    && !shared.borrow().http_allowlist.contains(&host)
+                                    && !has_request_body(&args)
+                                    && let Some(wv) = sender.as_ref()
+                                {
+                                    *nav.https_upgrade.borrow_mut() = Some((upgraded.clone(), uri.clone()));
+                                    let _ = args.SetCancel(true);
+                                    nav.host_nav.set(true);
+                                    let h = HSTRING::from(upgraded);
+                                    let _ = wv.Navigate(PCWSTR(h.as_ptr()));
+                                    return Ok(());
+                                }
+
                                 // `$removeparam`: restart the navigation without tracking params.
                                 // Never on server redirects, and never twice for the same URL:
                                 // a site that re-adds the params would otherwise loop forever.
@@ -819,10 +879,40 @@ impl ControllerCtx {
                 let tx = self.tx.clone();
                 let nav = Rc::clone(&nav);
                 let shared = Rc::clone(&self.shared);
+                let https_first = self.net.incognito && self.net.https_first;
                 let _ = webview.add_NavigationCompleted(
                     &NavigationCompletedEventHandler::create(Box::new(move |sender, args| {
                         // Covers failed loads that never reach ContentLoading.
                         super::controller::reveal_if_held(&shared, tab);
+                        let mut ok = BOOL(1);
+                        let mut status = COREWEBVIEW2_WEB_ERROR_STATUS::default();
+                        let failed = args.as_ref().is_some_and(|a| {
+                            a.IsSuccess(&mut ok).is_ok()
+                                && !ok.as_bool()
+                                && a.WebErrorStatus(&mut status).is_ok()
+                        });
+                        if https_first {
+                            let pending = nav.https_upgrade.borrow_mut().take();
+                            if failed && status == COREWEBVIEW2_WEB_ERROR_STATUS_OPERATION_CANCELED {
+                                // Our own `SetCancel(true)` on the original `http://` request:
+                                // keep the pending upgrade slot alive for the incoming `https://` load.
+                                *nav.https_upgrade.borrow_mut() = pending;
+                                return Ok(());
+                            }
+                            if failed
+                                && is_https_fallback_error(status)
+                                && let Some((_, orig_http)) = pending
+                                && let Some(wv) = sender.as_ref()
+                            {
+                                if let Some(host) = host_of(&orig_http) {
+                                    shared.borrow_mut().http_allowlist.insert(host);
+                                }
+                                nav.host_nav.set(true);
+                                let h = HSTRING::from(orig_http);
+                                let _ = wv.Navigate(PCWSTR(h.as_ptr()));
+                                return Ok(());
+                            }
+                        }
                         if let Some(wv) = sender.as_ref() {
                             let mut src = PWSTR::null();
                             if wv.Source(&mut src).is_ok() {
@@ -830,12 +920,7 @@ impl ControllerCtx {
                                 if is_web(&src) {
                                     nav.committed_web.set(true);
                                     // Network failure: replace the browser's error page with ours.
-                                    let mut ok = BOOL(1);
-                                    let mut status = Default::default();
-                                    if let Some(a) = args.as_ref()
-                                        && a.IsSuccess(&mut ok).is_ok()
-                                        && !ok.as_bool()
-                                        && a.WebErrorStatus(&mut status).is_ok()
+                                    if failed
                                         && let Some(f) = super::neterror::failure(status)
                                     {
                                         super::controller::run_script(
@@ -1105,7 +1190,39 @@ impl ControllerCtx {
                     tab,
                 },
             );
-            guards::register_extra_guards(webview, &self.shield, &source);
+            guards::register_extra_guards(webview, &self.shield, &source, &self.net);
+            // Custom HTTP/HTTPS proxy credentials (answered once per proxy URI to prevent 407 loops).
+            if let Some(proxy) = &self.net.proxy
+                && let Some((user, pass)) = proxy.auth.clone()
+                && let Ok(wv10) = webview.cast::<ICoreWebView2_10>()
+            {
+                let proxy_host = proxy.host.clone();
+                let tried: Rc<Cell<bool>> = Rc::new(Cell::new(false));
+                let _ = wv10.add_BasicAuthenticationRequested(
+                    &BasicAuthenticationRequestedEventHandler::create(Box::new(move |_, args| {
+                        let Some(args) = args else { return Ok(()) };
+                        let mut uri_raw = PWSTR::null();
+                        if args.Uri(&mut uri_raw).is_err() {
+                            return Ok(());
+                        }
+                        let uri = take_pwstr(uri_raw);
+                        if !uri.to_ascii_lowercase().contains(&proxy_host.to_ascii_lowercase()) {
+                            return Ok(());
+                        }
+                        if tried.replace(true) {
+                            return Ok(());
+                        }
+                        if let Ok(resp) = args.Response() {
+                            let u = HSTRING::from(&user);
+                            let p = HSTRING::from(&pass);
+                            let _ = resp.SetUserName(PCWSTR(u.as_ptr()));
+                            let _ = resp.SetPassword(PCWSTR(p.as_ptr()));
+                        }
+                        Ok(())
+                    })),
+                    &mut token,
+                );
+            }
             super::downloads::register_download_handler(
                 webview,
                 &self.shared,
@@ -1186,11 +1303,12 @@ impl ControllerCtx {
             // Browser shortcuts pressed while the page has focus.
             forward_shortcuts(controller, self.tx.clone());
 
-            // Add "Open link in Incognito window" to the native right-click menu on links.
+            // Add "Open link in Incognito/Tor window" to the native right-click menu on links.
             if let Ok(wv11) = webview.cast::<ICoreWebView2_11>()
                 && let Ok(env9) = env.cast::<ICoreWebView2Environment9>()
             {
                 let tx = self.tx.clone();
+                let is_tor = self.net.tor;
                 let _ = wv11.add_ContextMenuRequested(
                     &ContextMenuRequestedEventHandler::create(Box::new(move |_, args| {
                         let Some(args) = args else { return Ok(()) };
@@ -1208,8 +1326,13 @@ impl ControllerCtx {
                             return Ok(());
                         }
                         let Ok(items) = args.MenuItems() else { return Ok(()) };
+                        let label = if is_tor {
+                            w!("Open link in Tor window")
+                        } else {
+                            w!("Open link in Incognito window")
+                        };
                         let Ok(custom) = env9.CreateContextMenuItem(
-                            w!("Open link in Incognito window"),
+                            label,
                             None,
                             COREWEBVIEW2_CONTEXT_MENU_ITEM_KIND_COMMAND,
                         ) else {
@@ -1219,7 +1342,12 @@ impl ControllerCtx {
                         let mut item_token = 0i64;
                         let _ = custom.add_CustomItemSelected(
                             &CustomItemSelectedEventHandler::create(Box::new(move |_, _| {
-                                let _ = tx_click.send(WebEvent::OpenInIncognito(uri.clone()));
+                                let ev = if is_tor {
+                                    WebEvent::OpenInTor(uri.clone())
+                                } else {
+                                    WebEvent::OpenInIncognito(uri.clone())
+                                };
+                                let _ = tx_click.send(ev);
                                 Ok(())
                             })),
                             &mut item_token,
@@ -1336,4 +1464,120 @@ fn is_pdf_url(uri: &str) -> bool {
     url::Url::parse(uri)
         .ok()
         .is_some_and(|u| u.path().to_ascii_lowercase().ends_with(".pdf"))
+}
+
+/// Returns `Some(None)` to strip `Referer` (HTTPS -> HTTP downgrade), `Some(Some(origin))` to
+/// trim a cross-origin `Referer` down to its origin, or `None` to leave it untouched.
+pub(super) fn trim_cross_origin_referer(referer: &str, target: &str) -> Option<Option<String>> {
+    let ref_url = url::Url::parse(referer).ok()?;
+    let target_url = url::Url::parse(target).ok()?;
+    if ref_url.origin() == target_url.origin() {
+        return None;
+    }
+    if ref_url.scheme() == "https" && target_url.scheme() == "http" {
+        return Some(None);
+    }
+    let origin = ref_url.origin().ascii_serialization();
+    if origin == "null" {
+        return Some(None);
+    }
+    let trimmed = format!("{origin}/");
+    if referer == trimmed {
+        None
+    } else {
+        Some(Some(trimmed))
+    }
+}
+
+/// Upgrades an eligible public `http://` URL to `https://` for HTTPS-First mode.
+/// Skips loopback, RFC1918 LAN IPs, `.onion`, `.local`, `.localhost`, and non-`http://` schemes.
+pub(super) fn https_first_upgrade_url(uri: &str) -> Option<String> {
+    let mut parsed = url::Url::parse(uri).ok()?;
+    if parsed.scheme() != "http" {
+        return None;
+    }
+    let host = parsed.host_str()?.to_ascii_lowercase();
+    if host == "localhost"
+        || host.ends_with(".localhost")
+        || host.ends_with(".onion")
+        || host.ends_with(".local")
+    {
+        return None;
+    }
+    if let Ok(ip) = host.trim_matches(['[', ']']).parse::<std::net::IpAddr>() {
+        let exempt = match ip {
+            std::net::IpAddr::V4(v4) => {
+                v4.is_loopback() || v4.is_private() || v4.is_link_local() || v4.is_unspecified()
+            }
+            std::net::IpAddr::V6(v6) => {
+                v6.is_loopback() || v6.is_unspecified() || (v6.segments()[0] & 0xfe00) == 0xfc00
+            }
+        };
+        if exempt {
+            return None;
+        }
+    }
+    parsed.set_scheme("https").ok()?;
+    Some(parsed.to_string())
+}
+
+/// True when a `NavigationStarting` request carries a body (e.g. form POST), so HTTPS-First
+/// must not cancel and re-issue it as a GET.
+unsafe fn has_request_body(args: &ICoreWebView2NavigationStartingEventArgs) -> bool {
+    let Ok(headers) = (unsafe { args.RequestHeaders() }) else {
+        return false;
+    };
+    let mut has_ct = BOOL(0);
+    let mut has_cl = BOOL(0);
+    let _ = unsafe { headers.Contains(w!("Content-Type"), &mut has_ct) };
+    let _ = unsafe { headers.Contains(w!("Content-Length"), &mut has_cl) };
+    has_ct.as_bool() || has_cl.as_bool()
+}
+
+/// WebView2 error statuses that warrant falling back from an auto-upgraded `https://` URL to the
+/// original `http://` URL (TLS cert errors, unreachable TLS port, reset/timeout, bad response).
+fn is_https_fallback_error(status: COREWEBVIEW2_WEB_ERROR_STATUS) -> bool {
+    matches!(status.0, 1..=10 | 12 | 15)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn trims_cross_origin_referer_and_strips_downgrades() {
+        // Same-origin: leave untouched.
+        assert_eq!(
+            trim_cross_origin_referer("https://a.com/secret/page?x=1", "https://a.com/api"),
+            None
+        );
+        // Cross-origin HTTPS -> HTTPS: trim to origin only.
+        assert_eq!(
+            trim_cross_origin_referer("https://a.com/secret/page?x=1", "https://b.com/img.png"),
+            Some(Some("https://a.com/".into()))
+        );
+        // HTTPS -> HTTP downgrade: strip completely.
+        assert_eq!(
+            trim_cross_origin_referer("https://a.com/secret", "http://b.com/"),
+            Some(None)
+        );
+    }
+
+    #[test]
+    fn https_first_upgrades_public_http_and_exempts_local_and_onion() {
+        assert_eq!(
+            https_first_upgrade_url("http://example.com/path?a=1"),
+            Some("https://example.com/path?a=1".into())
+        );
+        assert_eq!(https_first_upgrade_url("https://example.com/"), None);
+        assert_eq!(https_first_upgrade_url("http://localhost:8080/"), None);
+        assert_eq!(https_first_upgrade_url("http://127.0.0.1:3000/"), None);
+        assert_eq!(https_first_upgrade_url("http://[::1]:8000/"), None);
+        assert_eq!(https_first_upgrade_url("http://192.168.1.1/admin"), None);
+        assert_eq!(https_first_upgrade_url("http://printer.local/"), None);
+        assert_eq!(
+            https_first_upgrade_url("http://duckduckgogg42xjoc72x3sjasowoarfbgcmvfimaftt6twagswzczad.onion/"),
+            None
+        );
+    }
 }

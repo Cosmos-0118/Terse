@@ -10,7 +10,10 @@ use crate::platform::gfx::{Align, Color, Gfx, Pt, Rect, pt};
 use crate::model::blocklog::{BlockEntry, BlockKind, BlockLog, MAX_ENTRIES};
 use crate::model::datetime::clock24;
 use crate::model::omnibox::host_of;
-use crate::model::settings::{AppSettings, EngineFlags, MAX_SHORTCUTS, SearchEngine, ThemeId};
+use crate::model::settings::{
+    AppSettings, DohProvider, EngineFlags, MAX_SHORTCUTS, SearchEngine, ThemeId,
+    parse_incognito_proxy,
+};
 use crate::model::storage;
 use crate::model::themes::Wallpaper;
 use std::time::Instant;
@@ -63,6 +66,10 @@ pub struct SettingsData<'a> {
     /// The active theme's wallpaper.
     pub wallpaper: Option<&'a Wallpaper>,
     pub incognito: bool,
+    /// Waiting for the user to type a custom Incognito proxy URL in the address bar.
+    pub editing_proxy: bool,
+    /// True when the official Tor Expert Bundle is already downloaded on disk.
+    pub tor_installed: bool,
     /// The custom Start Page theme whose colours currently paint the top bar, if any.
     pub top_bar_theme: Option<&'a str>,
 }
@@ -258,6 +265,7 @@ const SHORTCUTS: &[(&str, &[Shortcut])] = &[
         "Browser",
         &[
             ("New Incognito window", &[&["Ctrl", "Shift", "N"]]),
+            ("New Incognito with Tor", &[&["Alt", "Shift", "N"]]),
             ("History", &[&["Ctrl", "H"]]),
             ("Downloads", &[&["Ctrl", "J"]]),
             ("Bookmark this tab", &[&["Ctrl", "D"]]),
@@ -820,6 +828,206 @@ fn privacy_section(
         },
         actions,
     );
+
+    let inc = &s.incognito;
+    group(
+        ui,
+        c,
+        "Incognito encrypted DNS (DoH)",
+        "Encrypts DNS lookups and enables ECH in Incognito windows when browsing directly (disabled under Tor or custom proxy).",
+    );
+    let card = list_card(ui, c, &[ROW_H; 4], false);
+    for (i, prov) in DohProvider::ALL.into_iter().enumerate() {
+        let y = card.rows[i];
+        let row = Rect::xywh(c.x, y, c.w, ROW_H);
+        let on = inc.doh_provider == prov;
+        if choice_row(ui, id_of(("incog-doh", i)), row, on) && !on {
+            actions.push(AppAction::SetIncognitoDoh(prov));
+        }
+        row_text(
+            ui,
+            c.x + PAD_X,
+            c.right() - PAD_X - 36.0,
+            y,
+            ROW_H,
+            prov.name(),
+            prov.desc(),
+            theme::text_dim(),
+        );
+    }
+
+    group(
+        ui,
+        c,
+        "Incognito hardening",
+        "Applies to new Incognito windows.",
+    );
+    let card = list_card(ui, c, &[ROW_H; 6], false);
+    switch_row(
+        ui,
+        c,
+        card.rows[0],
+        &Switch {
+            title: "Strict encrypted DNS (no fallback)",
+            desc: "Never fall back to plaintext ISP DNS; turn off if hotel/airport Wi-Fi portals fail to load",
+            id: "incog-doh-strict",
+            on: inc.doh_strict,
+            action: AppAction::SetIncognitoDohStrict(!inc.doh_strict),
+            badge: None,
+        },
+        actions,
+    );
+    switch_row(
+        ui,
+        c,
+        card.rows[1],
+        &Switch {
+            title: "HTTPS-First in Incognito",
+            desc: "Automatically upgrade public http:// links to https:// with safe session fallback",
+            id: "incog-https-first",
+            on: inc.https_first,
+            action: AppAction::SetIncognitoHttpsFirst(!inc.https_first),
+            badge: None,
+        },
+        actions,
+    );
+    switch_row(
+        ui,
+        c,
+        card.rows[2],
+        &Switch {
+            title: "Strict tracking prevention",
+            desc: "Block known third-party trackers and restrict cross-site cookies and storage",
+            id: "incog-strict-tracking",
+            on: inc.strict_tracking,
+            action: AppAction::SetIncognitoStrictTracking(!inc.strict_tracking),
+            badge: None,
+        },
+        actions,
+    );
+    switch_row(
+        ui,
+        c,
+        card.rows[3],
+        &Switch {
+            title: "Block WebRTC IP leaks",
+            desc: "Disable non-proxied UDP so WebRTC STUN cannot expose local or real IP addresses",
+            id: "incog-webrtc",
+            on: inc.webrtc_block,
+            action: AppAction::SetIncognitoWebRtcBlock(!inc.webrtc_block),
+            badge: None,
+        },
+        actions,
+    );
+    switch_row(
+        ui,
+        c,
+        card.rows[4],
+        &Switch {
+            title: "Global Privacy Control & Referer trimming",
+            desc: "Send Sec-GPC: 1 and strip URL paths from cross-origin Referer headers",
+            id: "incog-gpc",
+            on: inc.gpc_and_referer,
+            action: AppAction::SetIncognitoGpcReferer(!inc.gpc_and_referer),
+            badge: None,
+        },
+        actions,
+    );
+    switch_row(
+        ui,
+        c,
+        card.rows[5],
+        &Switch {
+            title: "Anti-fingerprinting hardening",
+            desc: "Clamp hardware/memory precision and block Battery, WebUSB, WebBluetooth, and WebHID",
+            id: "incog-antifp",
+            on: inc.anti_fingerprint,
+            action: AppAction::SetIncognitoAntiFingerprint(!inc.anti_fingerprint),
+            badge: None,
+        },
+        actions,
+    );
+
+    group(
+        ui,
+        c,
+        "Incognito ISP protection (Tor & custom proxy)",
+        "Hide destination IPs from your ISP by routing Incognito windows through Tor or your own SOCKS5/HTTP proxy.",
+    );
+    let card = list_card(ui, c, &[ROW_H, ROW_H], false);
+    // Row 0: Custom Incognito proxy
+    {
+        let y = card.rows[0];
+        let mut rx = c.right() - PAD_X;
+        let has_proxy = inc.proxy_url.as_deref().is_some_and(|p| !p.trim().is_empty());
+        if has_proxy && !data.incognito {
+            let (cb, hit) = btn(ui, id_of("incog-proxy-clear"), rx, y + ROW_H / 2.0, "Clear", Btn::Secondary, true);
+            if hit {
+                actions.push(AppAction::ClearIncognitoProxy);
+            }
+            rx = cb.l - 8.0;
+        }
+        let set_lbl = if data.editing_proxy {
+            "Type in address bar"
+        } else if has_proxy {
+            "Change"
+        } else {
+            "Set proxy"
+        };
+        let (sb, hit) = btn(
+            ui,
+            id_of("incog-proxy-set"),
+            rx,
+            y + ROW_H / 2.0,
+            set_lbl,
+            Btn::Secondary,
+            !data.incognito && !data.editing_proxy,
+        );
+        if hit {
+            actions.push(AppAction::SetIncognitoProxyPrompt);
+        }
+        let proxy_desc = match inc.proxy_url.as_deref().filter(|p| !p.trim().is_empty()) {
+            Some(raw) => match parse_incognito_proxy(raw) {
+                Ok(parsed) => format!("Active for new Incognito windows: {} (DNS & WebRTC leak-locked)", parsed.display()),
+                Err(e) => format!("Invalid proxy ({e})"),
+            },
+            None => "None — enter socks5://host:port or http://host:port for Incognito-only proxying".into(),
+        };
+        row_text(ui, c.x + PAD_X, sb.l - 16.0, y, ROW_H, "Custom Incognito proxy", &proxy_desc, theme::text_dim());
+    }
+    // Row 1: Tor mode
+    {
+        let y = card.rows[1];
+        let mut rx = c.right() - PAD_X;
+        if data.tor_installed && !data.incognito {
+            let (rb, hit) = btn(ui, id_of("incog-tor-remove"), rx, y + ROW_H / 2.0, "Remove", Btn::Secondary, true);
+            if hit {
+                actions.push(AppAction::RemoveTorBundle);
+            }
+            rx = rb.l - 8.0;
+        }
+        let (ob, hit) = btn(
+            ui,
+            id_of("incog-tor-open"),
+            rx,
+            y + ROW_H / 2.0,
+            "Open Tor window",
+            Btn::Primary,
+            true,
+        );
+        if hit {
+            actions.push(AppAction::NewTorWindow);
+        }
+        let tor_desc = if data.tor_installed {
+            format!("Tor Expert Bundle {} installed · Alt+Shift+N to launch", crate::engine::tor::TOR_VERSION)
+        } else {
+            format!(
+                "Downloads SHA-256 verified Tor {} on first use (keeps Terse lightweight) · Alt+Shift+N",
+                crate::engine::tor::TOR_VERSION
+            )
+        };
+        row_text(ui, c.x + PAD_X, ob.l - 16.0, y, ROW_H, "Incognito with Tor", &tor_desc, theme::text_dim());
+    }
 
     activity_log(ui, c, pane, state, data, actions);
 }

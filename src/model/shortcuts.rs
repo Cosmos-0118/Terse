@@ -4,6 +4,7 @@
 pub enum Shortcut {
     NewTab,
     NewIncognitoWindow,
+    NewTorWindow,
     CloseTab,
     ReopenClosedTab,
     FocusAddressBar,
@@ -44,6 +45,9 @@ pub fn from_virtual_key(vk: u32, ctrl: bool, shift: bool, alt: bool) -> Option<S
 
     if ctrl && shift && alt && vk == b'R' as u32 {
         return Some(Shortcut::ResetCustomization);
+    }
+    if alt && shift && !ctrl && vk == b'N' as u32 {
+        return Some(Shortcut::NewTorWindow);
     }
     if alt || (!ctrl && vk != VK_F11 && vk != VK_F6) {
         return None;
@@ -119,6 +123,10 @@ mod tests {
         assert_eq!(
             from_virtual_key(b'N' as u32, true, true, false),
             Some(Shortcut::NewIncognitoWindow)
+        );
+        assert_eq!(
+            from_virtual_key(b'N' as u32, false, true, true),
+            Some(Shortcut::NewTorWindow)
         );
         assert_eq!(
             from_virtual_key(b'N' as u32, true, false, false),

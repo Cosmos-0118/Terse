@@ -72,17 +72,42 @@ pub fn save_json_explicit<T: Serialize>(name: &str, value: &T) {
 }
 
 fn save_json_unconditional<T: Serialize>(name: &str, value: &T) {
-    // Background and shutdown saves must not interleave on the temp file.
-    static WRITE_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
     let Ok(json) = serde_json::to_string_pretty(value) else {
         return;
     };
-    let _guard = WRITE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let _guard = write_lock();
+    let _ = write_atomic_locked(name, json.as_bytes(), false);
+}
+
+/// Serializes every write to the data directory, so background and shutdown saves never
+/// interleave on a temp file.
+pub fn write_lock() -> std::sync::MutexGuard<'static, ()> {
+    static WRITE_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    WRITE_LOCK.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// Replace `<data dir>/<name>` with `bytes` via a PID-unique temp file + rename, so readers see
+/// either the old or the new file, never a truncated one. `durable` also flushes the data to
+/// disk before the rename, so a power cut or OS crash cannot leave the renamed file empty or
+/// zero-filled (NTFS journals the rename, not the data). Caller must hold [`write_lock`] when
+/// other writers of `name` may run concurrently; `save_json*` take it themselves.
+pub fn write_atomic_locked(name: &str, bytes: &[u8], durable: bool) -> std::io::Result<()> {
+    use std::io::Write;
     let dir = data_dir();
     let _ = std::fs::create_dir_all(&dir);
     let path = dir.join(name);
     let tmp = dir.join(format!("{name}.{}.tmp", std::process::id()));
-    if std::fs::write(&tmp, json).is_ok() && std::fs::rename(&tmp, &path).is_err() {
+    let written = (|| {
+        let mut file = std::fs::File::create(&tmp)?;
+        file.write_all(bytes)?;
+        if durable {
+            file.sync_all()?;
+        }
+        Ok(())
+    })();
+    let result = written.and_then(|()| std::fs::rename(&tmp, &path));
+    if result.is_err() {
         let _ = std::fs::remove_file(&tmp);
     }
+    result
 }

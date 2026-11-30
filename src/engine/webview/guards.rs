@@ -8,11 +8,16 @@ use std::rc::Rc;
 use std::time::{Duration, Instant};
 
 use webview2_com::Microsoft::Web::WebView2::Win32::{
-    COREWEBVIEW2_PERMISSION_KIND, COREWEBVIEW2_PERMISSION_KIND_NOTIFICATIONS,
-    COREWEBVIEW2_PERMISSION_STATE_DENY, ICoreWebView2, ICoreWebView2Controller,
+    COREWEBVIEW2_PERMISSION_KIND, COREWEBVIEW2_PERMISSION_KIND_CLIPBOARD_READ,
+    COREWEBVIEW2_PERMISSION_KIND_FILE_READ_WRITE, COREWEBVIEW2_PERMISSION_KIND_GEOLOCATION,
+    COREWEBVIEW2_PERMISSION_KIND_LOCAL_FONTS,
+    COREWEBVIEW2_PERMISSION_KIND_MIDI_SYSTEM_EXCLUSIVE_MESSAGES,
+    COREWEBVIEW2_PERMISSION_KIND_MULTIPLE_AUTOMATIC_DOWNLOADS,
+    COREWEBVIEW2_PERMISSION_KIND_NOTIFICATIONS, COREWEBVIEW2_PERMISSION_KIND_OTHER_SENSORS,
+    COREWEBVIEW2_PERMISSION_KIND_WINDOW_MANAGEMENT, COREWEBVIEW2_PERMISSION_STATE_DENY,
+    ICoreWebView2, ICoreWebView2_4, ICoreWebView2_18, ICoreWebView2Controller,
     ICoreWebView2Environment, ICoreWebView2Frame, ICoreWebView2Frame2, ICoreWebView2Frame7,
     ICoreWebView2NavigationStartingEventArgs, ICoreWebView2NewWindowRequestedEventArgs,
-    ICoreWebView2_4, ICoreWebView2_18,
 };
 use webview2_com::{
     AddScriptToExecuteOnDocumentCreatedCompletedHandler,
@@ -236,14 +241,50 @@ pub(super) fn risky_download(url: &str) -> bool {
         .is_some_and(|(_, ext)| RISKY_DOWNLOADS.contains(&ext.to_ascii_lowercase().as_str()))
 }
 
-/// Notification prompts nobody asked for and external-app launches.
+/// Builds lightweight per-frame JS privacy hardening injected in Incognito documents.
+fn incognito_privacy_script(gpc: bool, anti_fp: bool) -> String {
+    let mut body = String::from("(function(){if(document.contentType==='application/pdf')return;try{");
+    if gpc {
+        body.push_str(
+            "Object.defineProperty(Navigator.prototype,'globalPrivacyControl',{get:function(){return true;},configurable:true});",
+        );
+    }
+    if anti_fp {
+        body.push_str(
+            "Object.defineProperty(Navigator.prototype,'hardwareConcurrency',{get:function(){return 4;},configurable:true});\
+             if('deviceMemory' in Navigator.prototype){Object.defineProperty(Navigator.prototype,'deviceMemory',{get:function(){return 4;},configurable:true});}\
+             if('getBattery' in Navigator.prototype){Navigator.prototype.getBattery=function(){return Promise.reject(new DOMException('Blocked in Incognito','NotAllowedError'));};}\
+             ['usb','bluetooth','hid','serial'].forEach(function(k){if(k in Navigator.prototype){try{Object.defineProperty(Navigator.prototype,k,{get:function(){return undefined;},configurable:true});}catch(_){}}});",
+        );
+    }
+    body.push_str("}catch(_){}})();");
+    body
+}
+
+/// Notification prompts nobody asked for, sensitive permissions in Incognito, external-app
+/// launches, and lightweight anti-fingerprinting / GPC JS injection.
 pub(super) fn register_extra_guards(
     webview: &ICoreWebView2,
     shield: &Rc<AdblockShield>,
     source: &Rc<RefCell<String>>,
+    net: &super::IncognitoNetConfig,
 ) {
     let mut token = 0i64;
+    let incognito = net.incognito;
+    let proxied = net.tor || net.proxy.is_some();
     unsafe {
+        if incognito && (net.gpc_and_referer || net.anti_fingerprint) {
+            let js = HSTRING::from(incognito_privacy_script(
+                net.gpc_and_referer,
+                net.anti_fingerprint,
+            ));
+            let handler =
+                AddScriptToExecuteOnDocumentCreatedCompletedHandler::create(Box::new(|_, _| {
+                    Ok(())
+                }));
+            let _ = webview.AddScriptToExecuteOnDocumentCreated(PCWSTR(js.as_ptr()), &handler);
+        }
+
         {
             let shield = Rc::clone(shield);
             let source = Rc::clone(source);
@@ -253,6 +294,23 @@ pub(super) fn register_extra_guards(
                 let mut user = BOOL(0);
                 let _ = args.PermissionKind(&mut kind);
                 let _ = args.IsUserInitiated(&mut user);
+                if incognito
+                    && matches!(
+                        kind,
+                        COREWEBVIEW2_PERMISSION_KIND_NOTIFICATIONS
+                            | COREWEBVIEW2_PERMISSION_KIND_GEOLOCATION
+                            | COREWEBVIEW2_PERMISSION_KIND_CLIPBOARD_READ
+                            | COREWEBVIEW2_PERMISSION_KIND_LOCAL_FONTS
+                            | COREWEBVIEW2_PERMISSION_KIND_OTHER_SENSORS
+                            | COREWEBVIEW2_PERMISSION_KIND_MIDI_SYSTEM_EXCLUSIVE_MESSAGES
+                            | COREWEBVIEW2_PERMISSION_KIND_FILE_READ_WRITE
+                            | COREWEBVIEW2_PERMISSION_KIND_MULTIPLE_AUTOMATIC_DOWNLOADS
+                            | COREWEBVIEW2_PERMISSION_KIND_WINDOW_MANAGEMENT
+                    )
+                {
+                    let _ = args.SetState(COREWEBVIEW2_PERMISSION_STATE_DENY);
+                    return Ok(());
+                }
                 // "Click Allow to continue" traps ask for notifications with no gesture.
                 if kind == COREWEBVIEW2_PERMISSION_KIND_NOTIFICATIONS
                     && !user.as_bool()
@@ -272,6 +330,12 @@ pub(super) fn register_extra_guards(
             let handler = LaunchingExternalUriSchemeEventHandler::create(Box::new(
                 move |_, args| {
                     let Some(args) = args else { return Ok(()) };
+                    // Never allow external apps to launch from a Tor or proxied window: they
+                    // bypass the browser tunnel and can leak the user's real IP address.
+                    if proxied {
+                        let _ = args.SetCancel(true);
+                        return Ok(());
+                    }
                     let mut user = BOOL(0);
                     let mut uri = PWSTR::null();
                     let _ = args.IsUserInitiated(&mut user);
