@@ -44,6 +44,11 @@ pub enum AppAction {
     ToggleBookmark,
     SetShowBookmarksBar(bool),
     RemoveBookmark(u64),
+    BeginRenameBookmark(u64),
+    RenameBookmark {
+        id: u64,
+        title: String,
+    },
     CopyBookmarkUrl(u64),
     AddBookmarkFolder(String),
     RemoveBookmarkFolder(String),

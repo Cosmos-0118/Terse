@@ -160,6 +160,21 @@ impl Bookmarks {
         self.items.len() != before
     }
 
+    pub fn rename(&mut self, id: u64, title: &str) -> bool {
+        let trimmed = title.trim();
+        if trimmed.is_empty() {
+            return false;
+        }
+        let Some(item) = self.items.iter_mut().find(|b| b.id == id) else {
+            return false;
+        };
+        if item.title == trimmed {
+            return false;
+        }
+        item.title = trimmed.to_string();
+        true
+    }
+
     pub fn set_folder(&mut self, id: u64, folder: Option<String>) -> bool {
         let folder = folder
             .map(|f| f.trim().to_string())
@@ -257,5 +272,16 @@ mod tests {
         assert_eq!(bm.folder_items("Docs").count(), 1);
         assert!(bm.set_folder(id, None));
         assert_eq!(bm.root_items().count(), 1);
+    }
+
+    #[test]
+    fn renames_bookmark_and_rejects_blank() {
+        let mut bm = Bookmarks::default();
+        let id = bm.add("https://docs.rs", "Docs", None, None, 1);
+        assert!(!bm.rename(id, "   "));
+        assert_eq!(bm.get(id).unwrap().title, "Docs");
+        assert!(bm.rename(id, "  Rust Docs  "));
+        assert_eq!(bm.get(id).unwrap().title, "Rust Docs");
+        assert!(!bm.rename(id, "Rust Docs"));
     }
 }

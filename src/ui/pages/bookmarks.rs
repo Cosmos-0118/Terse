@@ -38,12 +38,21 @@ pub struct BookmarksState {
     filter: Filter,
     creating_folder: bool,
     new_folder: String,
+    renaming: Option<(u64, String)>,
     copied: Option<(u64, Instant)>,
 }
 
 impl BookmarksState {
     pub fn mark_copied(&mut self, id: u64) {
         self.copied = Some((id, Instant::now()));
+    }
+
+    pub fn begin_rename(&mut self, id: u64, current_title: String) {
+        self.creating_folder = false;
+        self.new_folder.clear();
+        self.query.clear();
+        self.filter = Filter::All;
+        self.renaming = Some((id, current_title));
     }
 }
 
@@ -59,6 +68,44 @@ pub fn render(
     let (x, w) = kit::column(pane, CONTENT_MAX);
     let top = pane.t + kit::TOP_PAD - state.scroll.offset;
     let mut y = top;
+
+    // Drop inline rename if its bookmark was deleted.
+    if state
+        .renaming
+        .as_ref()
+        .is_some_and(|(id, _)| data.bookmarks.get(*id).is_none())
+    {
+        state.renaming = None;
+    }
+
+    // While renaming inline, consume typed characters before `search_field` sees them.
+    if let Some((rid, ref mut draft)) = state.renaming {
+        let mut commit = false;
+        let mut cancel = false;
+        for ch in std::mem::take(&mut ui.typed).chars() {
+            match ch {
+                '\r' | '\n' => commit = true,
+                '\u{8}' => {
+                    draft.pop();
+                }
+                '\u{1b}' => cancel = true,
+                c if !c.is_control() && draft.chars().count() < 120 => draft.push(c),
+                _ => {}
+            }
+        }
+        if cancel {
+            state.renaming = None;
+        } else if commit {
+            let trimmed = draft.trim().to_string();
+            if !trimmed.is_empty() {
+                actions.push(AppAction::RenameBookmark {
+                    id: rid,
+                    title: trimmed,
+                });
+                state.renaming = None;
+            }
+        }
+    }
 
     // Keep the selected folder filter valid if that folder was removed.
     if let Filter::Folder(ref f) = state.filter
@@ -96,6 +143,7 @@ pub fn render(
         if button(ui, id_of("bm-new-folder-btn"), folder_r, "+ New folder", true) {
             state.creating_folder = !state.creating_folder;
             state.new_folder.clear();
+            state.renaming = None;
         }
         if button(ui, id_of("bm-toggle-bar-btn"), bar_r, bar_label, true) {
             actions.push(AppAction::SetShowBookmarksBar(!data.show_bar));
@@ -244,47 +292,101 @@ pub fn render(
             }
             let cy = row.center().y;
             let row_id = id_of(("bm-row", bm.id));
+            let ic = pt(row.l + PAD_X + 10.0, cy);
+            let paint_favicon = |ui: &mut Ui, favicons: &mut FaviconCache| {
+                let icon = bm
+                    .favicon_url
+                    .as_deref()
+                    .and_then(|u| favicons.get(u).map(|ic| (u, ic)));
+                match icon {
+                    Some((url, icon)) => ui.g.image(
+                        url,
+                        icon.w,
+                        icon.h,
+                        &icon.rgba,
+                        Rect::center_size(ic, 16.0, 16.0),
+                    ),
+                    None => {
+                        let fallback = host_of(&bm.url).unwrap_or_else(|| bm.title.clone());
+                        icons::letter_badge(&mut ui.g, ic, 18.0, &fallback);
+                    }
+                }
+            };
+
+            // Inline rename editor for this bookmark.
+            if state.renaming.as_ref().is_some_and(|(rid, _)| *rid == bm.id) {
+                paint_favicon(ui, favicons);
+                let draft = state
+                    .renaming
+                    .as_ref()
+                    .map(|(_, d)| d.as_str())
+                    .unwrap_or("");
+                let cancel_w = 68.0;
+                let save_w = 60.0;
+                let cancel_r = Rect::xywh(row.r - PAD_X - cancel_w, cy - 15.0, cancel_w, 30.0);
+                let save_r = Rect::xywh(cancel_r.l - 6.0 - save_w, cy - 15.0, save_w, 30.0);
+                let field_l = row.l + PAD_X + 32.0;
+                let field_r = (save_r.l - 8.0).max(field_l + 80.0);
+                let field = Rect::ltrb(field_l, cy - 16.0, field_r, cy + 16.0);
+
+                ui.g.fill_rect(field, 8.0, theme::field());
+                ui.g.stroke_rect(field, 8.0, theme::accent().mul_alpha(0.85), 1.5);
+                let inner_l = field.l + 10.0;
+                let inner_r = field.r - 10.0;
+                let line = Rect::ltrb(inner_l, cy - 11.0, inner_r, cy + 11.0);
+                if draft.is_empty() {
+                    ui.g.text_ex(line, "Bookmark name…", 13.5, theme::text_faint(), Align::Left, false, true);
+                } else {
+                    ui.g.text_ex(line, draft, 13.5, theme::text(), Align::Left, false, true);
+                }
+                let caret_x = (inner_l + ui.g.measure(draft, 13.5, false)).min(inner_r);
+                if ((ui.time / 0.5) as u64).is_multiple_of(2) {
+                    ui.g.line(pt(caret_x + 1.0, cy - 8.0), pt(caret_x + 1.0, cy + 8.0), theme::text(), 1.2);
+                }
+                ui.request_frame_after(Duration::from_millis(500));
+
+                let can_save = !draft.trim().is_empty();
+                if button(ui, id_of(("bm-rename-save", bm.id)), save_r, "Save", can_save) {
+                    actions.push(AppAction::RenameBookmark {
+                        id: bm.id,
+                        title: draft.trim().to_string(),
+                    });
+                    state.renaming = None;
+                }
+                if button(ui, id_of(("bm-rename-cancel", bm.id)), cancel_r, "Cancel", true) {
+                    state.renaming = None;
+                }
+                continue;
+            }
 
             // Action buttons on the right (registered before the row so clicks don't open the URL).
             let del_r = Rect::center_size(pt(row.r - 24.0, cy), 28.0, 28.0);
             let copy_r = Rect::center_size(pt(del_r.l - 18.0, cy), 28.0, 28.0);
-            let menu_r = Rect::center_size(pt(copy_r.l - 18.0, cy), 28.0, 28.0);
+            let rename_r = Rect::center_size(pt(copy_r.l - 18.0, cy), 28.0, 28.0);
+            let menu_r = Rect::center_size(pt(rename_r.l - 18.0, cy), 28.0, 28.0);
 
             let del_id = id_of(("bm-del", bm.id));
             let copy_id = id_of(("bm-copy", bm.id));
+            let rename_id = id_of(("bm-rename", bm.id));
             let menu_id = id_of(("bm-menu", bm.id));
 
             let del_resp = ui.interact(del_id, del_r);
             let copy_resp = ui.interact(copy_id, copy_r);
+            let rename_resp = ui.interact(rename_id, rename_r);
             let menu_resp = ui.interact(menu_id, menu_r);
 
             let row_resp = ui.interact(row_id, row);
             let (rh, rp) = ui.hover_press(row_id, &row_resp);
-            let any_hover = row_resp.hovered || del_resp.hovered || copy_resp.hovered || menu_resp.hovered;
+            let any_hover = row_resp.hovered
+                || del_resp.hovered
+                || copy_resp.hovered
+                || rename_resp.hovered
+                || menu_resp.hovered;
             if rh > 0.0 || any_hover {
                 let inset = Rect::ltrb(row.l + 4.0, row.t + 3.0, row.r - 4.0, row.b - 3.0);
                 ui.g.fill_rect(inset, 8.0, wash(rh.max(if any_hover { 0.8 } else { 0.0 }), rp));
             }
-
-            // Favicon.
-            let ic = pt(row.l + PAD_X + 10.0, cy);
-            let icon = bm
-                .favicon_url
-                .as_deref()
-                .and_then(|u| favicons.get(u).map(|ic| (u, ic)));
-            match icon {
-                Some((url, icon)) => ui.g.image(
-                    url,
-                    icon.w,
-                    icon.h,
-                    &icon.rgba,
-                    Rect::center_size(ic, 16.0, 16.0),
-                ),
-                None => {
-                    let fallback = host_of(&bm.url).unwrap_or_else(|| bm.title.clone());
-                    icons::letter_badge(&mut ui.g, ic, 18.0, &fallback);
-                }
-            }
+            paint_favicon(ui, favicons);
 
             // Optional folder tag pill when viewing "All".
             let mut text_r = menu_r.l - 12.0;
@@ -338,6 +440,13 @@ pub fn render(
                 icons::folder(&mut ui.g, menu_r.center(), 13.0, theme::text_dim().lerp(theme::text(), mh));
                 ui.tooltip(menu_id, menu_r, "Move to folder / actions");
 
+                let (enh, enp) = ui.hover_press(rename_id, &rename_resp);
+                if enh > 0.0 {
+                    ui.g.fill_circle(rename_r.center(), 13.0, wash(enh, enp));
+                }
+                icons::pencil(&mut ui.g, rename_r.center(), 13.0, theme::text_dim().lerp(theme::text(), enh));
+                ui.tooltip(rename_id, rename_r, "Rename");
+
                 let (ch, cp) = ui.hover_press(copy_id, &copy_resp);
                 if ch > 0.0 {
                     ui.g.fill_circle(copy_r.center(), 13.0, wash(ch, cp));
@@ -361,6 +470,10 @@ pub fn render(
                 actions.push(AppAction::RemoveBookmark(bm.id));
             } else if copy_resp.clicked {
                 actions.push(AppAction::CopyBookmarkUrl(bm.id));
+            } else if rename_resp.clicked {
+                state.creating_folder = false;
+                state.new_folder.clear();
+                state.renaming = Some((bm.id, bm.title.clone()));
             } else if menu_resp.clicked {
                 actions.push(AppAction::BookmarkContextMenu {
                     id: bm.id,

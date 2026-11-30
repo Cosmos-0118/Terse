@@ -801,6 +801,12 @@ impl TerseApp {
                 checked: false,
                 action: AppAction::CopyBookmarkUrl(id),
             },
+            ContextMenuEntry::Item {
+                label: "Rename".into(),
+                enabled: true,
+                checked: false,
+                action: AppAction::BeginRenameBookmark(id),
+            },
         ];
         if !self.bookmarks.folders.is_empty() || bm.folder.is_some() {
             entries.push(ContextMenuEntry::Separator);
@@ -964,6 +970,18 @@ impl TerseApp {
             AppAction::RemoveBookmark(id) => {
                 if self.bookmarks.remove(id) {
                     self.bookmarks.save();
+                }
+            }
+            AppAction::BeginRenameBookmark(id) => {
+                if let Some(title) = self.bookmarks.get(id).map(|b| b.title.clone()) {
+                    self.bookmarks_ui.begin_rename(id, title);
+                    self.open_internal(BOOKMARKS_URL);
+                }
+            }
+            AppAction::RenameBookmark { id, title } => {
+                if self.bookmarks.rename(id, &title) {
+                    self.bookmarks.save();
+                    self.toast = Some(("Bookmark renamed".into(), Instant::now()));
                 }
             }
             AppAction::CopyBookmarkUrl(id) => {
