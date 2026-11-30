@@ -10,7 +10,7 @@ use std::ffi::c_void;
 use webview2_com::Microsoft::Web::WebView2::Win32::{
     CreateCoreWebView2EnvironmentWithOptions, ICoreWebView2Controller, ICoreWebView2Controller2,
     ICoreWebView2Environment,
-    ICoreWebView2EnvironmentOptions,
+    ICoreWebView2EnvironmentOptions, ICoreWebView2Settings4, ICoreWebView2Settings8,
 };
 use webview2_com::{
     CoreWebView2EnvironmentOptions, CreateCoreWebView2ControllerCompletedHandler,
@@ -21,6 +21,21 @@ use windows_core::{HSTRING, Interface, PCWSTR};
 
 use super::WebViewHost;
 use super::controller::*;
+
+const BROWSER_ARGS: &str = concat!(
+    "--disable-component-update ",
+    "--disable-domain-reliability ",
+    "--disable-breakpad ",
+    "--disable-sync ",
+    "--disable-default-apps ",
+    "--no-pings ",
+    "--no-default-browser-check ",
+    "--no-first-run ",
+    "--disable-features=Prerender2,OptimizationGuideModelDownloading,OptimizationHints,",
+    "OptimizationTargetPrediction,MediaRouter,DialMediaRouteProvider,",
+    "Translate,NetworkTimeServiceQuerying,AutofillServerCommunication,AttributionReporting,",
+    "PrivacySandboxSettings4,InterestFeedContentSuggestions",
+);
 
 /// Everything a controller-completion callback needs, cloned out of the host.
 #[derive(Clone)]
@@ -37,14 +52,14 @@ impl WebViewHost {
         let _ = std::fs::create_dir_all(&user_data_dir);
         let user_data = HSTRING::from(user_data_dir.as_os_str());
         let env_options = CoreWebView2EnvironmentOptions::default();
-        // Drop background subsystems a plain browser shell doesn't use (speculative prerender,
-        // on-device ML model downloads, Cast discovery). Back/forward cache and autoplay stay
-        // at Chromium defaults so page behaviour matches Chrome/Edge.
+        // Drop everything a plain browser shell doesn't need: background network traffic,
+        // component updates, crash/domain-reliability reporting, hyperlink-audit pings, sync,
+        // speculative prerender, on-device ML model downloads, Cast discovery, translate and
+        // ads-measurement APIs. SmartScreen phishing/malware protection stays on, and so does
+        // background networking it may depend on. Back/forward cache and autoplay stay at
+        // Chromium defaults so page behaviour matches Chrome/Edge.
         unsafe {
-            env_options.set_additional_browser_arguments(
-                "--disable-features=Prerender2,OptimizationGuideModelDownloading,MediaRouter,DialMediaRouteProvider"
-                    .to_string(),
-            );
+            env_options.set_additional_browser_arguments(BROWSER_ARGS.to_string());
         }
         let options: ICoreWebView2EnvironmentOptions = env_options.into();
 
@@ -220,6 +235,14 @@ impl ControllerCtx {
                 let _ = settings.SetIsStatusBarEnabled(true);
                 let _ = settings.SetAreDefaultContextMenusEnabled(true);
                 let _ = settings.SetIsZoomControlEnabled(true);
+                // No Edge-hosted autofill/password store; SmartScreen reputation checks stay on.
+                if let Ok(s4) = settings.cast::<ICoreWebView2Settings4>() {
+                    let _ = s4.SetIsPasswordAutosaveEnabled(false);
+                    let _ = s4.SetIsGeneralAutofillEnabled(false);
+                }
+                if let Ok(s8) = settings.cast::<ICoreWebView2Settings8>() {
+                    let _ = s8.SetIsReputationCheckingRequired(true);
+                }
             }
             if let Ok(c2) = controller.cast::<ICoreWebView2Controller2>() {
                 let _ = c2.SetDefaultBackgroundColor(WEB_CANVAS);
