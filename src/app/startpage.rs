@@ -20,7 +20,11 @@ impl TerseApp {
             .start_page
             .clone()
             .filter(|id| self.themes.contains(id));
-        let chrome = self.start_theme.as_deref().map(|id| themes::manifest(id).chrome);
+        let chrome = self
+            .start_theme
+            .as_deref()
+            .filter(|_| self.settings.start_page_chrome)
+            .map(|id| themes::manifest(id).chrome);
         theme::set_overrides(chrome.as_ref().filter(|c| !c.is_empty()));
         self.can_undo = self
             .start_theme
@@ -212,6 +216,11 @@ impl TerseApp {
         if let Some(id) = self.start_theme.clone()
             && themes::match_chrome(&id).unwrap_or(false)
         {
+            // Asking for matching colours means wanting them on the bar.
+            if !self.settings.start_page_chrome {
+                self.settings.start_page_chrome = true;
+                self.settings.save();
+            }
             self.refresh_start();
         }
     }
@@ -257,7 +266,9 @@ impl TerseApp {
             }
             WebEvent::StartCustomize => self.open_customize(),
             WebEvent::StartChrome(json) => {
-                if let Ok(o) = serde_json::from_str::<ChromeOverrides>(&json) {
+                if self.settings.start_page_chrome
+                    && let Ok(o) = serde_json::from_str::<ChromeOverrides>(&json)
+                {
                     theme::set_overrides(Some(&o));
                     self.start_dirty = true;
                 }

@@ -1281,8 +1281,22 @@ impl TerseApp {
             }
             AppAction::SetTheme(id) => {
                 self.settings.theme = id;
+                // A Start Page theme's top-bar colours would hide the pick: the user just chose
+                // this one, so hand the bar back to it.
+                let reclaim = self.settings.start_page_chrome && theme::has_overrides();
+                if reclaim {
+                    self.settings.start_page_chrome = false;
+                }
                 self.settings.save();
                 self.apply_theme();
+                if reclaim {
+                    self.refresh_start();
+                }
+            }
+            AppAction::SetStartPageChrome(on) => {
+                self.settings.start_page_chrome = on;
+                self.settings.save();
+                self.refresh_start();
             }
             AppAction::SystemThemeChanged => {
                 if self.settings.theme == crate::model::settings::ThemeId::System {
@@ -1801,6 +1815,10 @@ impl TerseApp {
                     media: &self.media_status,
                     wallpaper: self.start_wallpaper.as_ref(),
                     incognito: self.incognito,
+                    top_bar_theme: self
+                        .start_theme
+                        .as_deref()
+                        .filter(|_| !self.incognito && theme::has_overrides()),
                 },
                 &mut self.favicons,
                 &mut actions,

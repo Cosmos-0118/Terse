@@ -186,6 +186,9 @@ pub struct AppSettings {
     pub shield_off_sites: Vec<String>,
     /// Id of the active Start Page theme under `<data dir>/themes`; `None` keeps the native page.
     pub start_page: Option<String>,
+    /// Let the Start Page theme recolour the tab strip and toolbar (its `chrome` colours).
+    /// Picking a built-in theme in Appearance turns this off so the pick actually shows.
+    pub start_page_chrome: bool,
     /// Custom folder for downloads (`None` uses the system Downloads folder).
     pub download_dir: Option<String>,
     /// Enable Chromium's built-in multi-stream parallel downloading for large files.
@@ -239,6 +242,7 @@ impl Default for AppSettings {
             shortcuts: Vec::new(),
             shield_off_sites: Vec::new(),
             start_page: None,
+            start_page_chrome: true,
             download_dir: None,
             parallel_downloads: true,
             save_passwords: false,
@@ -305,5 +309,13 @@ mod tests {
         assert!(!s.force_dark_pages);
         let s: AppSettings = serde_json::from_str(r#"{"theme":"Nord"}"#).unwrap();
         assert_eq!(s.theme, ThemeId::Nord);
+    }
+
+    #[test]
+    fn start_page_colours_the_top_bar_unless_turned_off() {
+        let s: AppSettings = serde_json::from_str(r#"{"start_page":"theme-1"}"#).unwrap();
+        assert!(s.start_page_chrome);
+        let s: AppSettings = serde_json::from_str(r#"{"start_page_chrome":false}"#).unwrap();
+        assert!(!s.start_page_chrome);
     }
 }

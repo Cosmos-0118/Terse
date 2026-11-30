@@ -93,6 +93,8 @@ pub enum AppAction {
     UpdateFilterLists,
     SetSearchEngine(SearchEngine),
     SetTheme(ThemeId),
+    /// Let the Start Page theme colour the top bar (or hand it back to the Appearance theme).
+    SetStartPageChrome(bool),
     SetForceDarkPages(bool),
     /// Windows switched between light and dark mode.
     SystemThemeChanged,

@@ -63,6 +63,8 @@ pub struct SettingsData<'a> {
     /// The active theme's wallpaper.
     pub wallpaper: Option<&'a Wallpaper>,
     pub incognito: bool,
+    /// The custom Start Page theme whose colours currently paint the top bar, if any.
+    pub top_bar_theme: Option<&'a str>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -591,6 +593,24 @@ fn search_section(
 
 fn appearance_section(ui: &mut Ui, c: &mut Col, data: &SettingsData<'_>, actions: &mut Vec<AppAction>) {
     group(ui, c, "Theme", "Colours for the tab strip, the toolbar and Terse's own pages.");
+    // A custom Start Page theme that recolours the top bar wins over the tiles below; say so,
+    // and let any pick (or this button) hand the colours back.
+    if let Some(name) = data.top_bar_theme {
+        let card = list_card(ui, c, &[ROW_H], false);
+        let title = format!("Using colours from \u{201c}{name}\u{201d}");
+        let label = format!("Use {}", data.settings.theme.name());
+        action_row(
+            ui,
+            c,
+            card.rows[0],
+            "theme-override",
+            &title,
+            "Your custom Start Page theme is colouring the top bar. Pick a theme to use it instead.",
+            &[(&label, Btn::Secondary, true, AppAction::SetTheme(data.settings.theme))],
+            actions,
+        );
+        c.y += 12.0;
+    }
     let themes = ThemeId::ALL;
     let cols = if c.w >= 560.0 { 3 } else { 2 };
     let gap = 12.0;
@@ -600,7 +620,7 @@ fn appearance_section(ui: &mut Ui, c: &mut Col, data: &SettingsData<'_>, actions
     for (i, t) in themes.into_iter().enumerate() {
         let (cx, cy) = ((i % cols) as f32, (i / cols) as f32);
         let r = Rect::xywh(c.x + cx * (tile_w + gap), c.y + cy * (tile_h + gap), tile_w, tile_h);
-        let on = t == data.settings.theme;
+        let on = data.top_bar_theme.is_none() && t == data.settings.theme;
         if theme_tile(ui, id_of(("theme", i)), r, preview_h, t, on) && !on {
             actions.push(AppAction::SetTheme(t));
         }
@@ -1245,7 +1265,7 @@ fn customize_section(
     // Tools for the selected custom page.
     let blurb = if has { "Edit and dress up the custom page selected above." } else { "Select a custom page above to edit it." };
     group(ui, c, "Selected page", blurb);
-    let card = list_card(ui, c, &[ROW_H; 4], false);
+    let card = list_card(ui, c, &[ROW_H; 5], false);
     action_row(
         ui,
         c,
@@ -1310,6 +1330,20 @@ fn customize_section(
     if working {
         ui.request_animation();
     }
+    switch_row(
+        ui,
+        c,
+        card.rows[4],
+        &Switch {
+            title: "Colour the top bar",
+            desc: "Use this page's colours for the tabs and toolbar instead of your Appearance theme",
+            id: "start-chrome-toggle",
+            on: data.settings.start_page_chrome,
+            action: AppAction::SetStartPageChrome(!data.settings.start_page_chrome),
+            badge: None,
+        },
+        actions,
+    );
 
     group(ui, c, "Effects and tools", "");
     let card = list_card(ui, c, &[ROW_H; 2], false);

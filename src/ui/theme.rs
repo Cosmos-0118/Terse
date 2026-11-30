@@ -428,6 +428,11 @@ fn luminance(c: Color) -> f32 {
     0.2126 * c.r + 0.7152 * c.g + 0.0722 * c.b
 }
 
+/// True while a Start Page theme replaces any of the browser theme's colours.
+pub fn has_overrides() -> bool {
+    OVERRIDES.iter().any(|o| o.load(Ordering::Relaxed) != 0)
+}
+
 /// Applies a theme's colour overrides (`None` clears them). A text colour that would be hard to
 /// read on the toolbar or page is ignored. Returns whether anything changed.
 pub fn set_overrides(o: Option<&crate::model::themes::ChromeOverrides>) -> bool {
