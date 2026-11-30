@@ -91,8 +91,11 @@ pub struct TerseApp {
     pub win_cmds: Vec<WinCmd>,
     waker: Waker,
 
-    filter_tx: Sender<Result<(), String>>,
-    filter_rx: Receiver<Result<(), String>>,
+    /// `Ok(n)`: the check finished and `n` lists changed.
+    filter_tx: Sender<Result<usize, String>>,
+    filter_rx: Receiver<Result<usize, String>>,
+    /// When a background filter check last started; paces the automatic re-checks.
+    last_filter_check: Instant,
 }
 
 impl TerseApp {
@@ -144,10 +147,11 @@ impl TerseApp {
             waker,
             filter_tx,
             filter_rx,
+            last_filter_check: Instant::now(),
         };
 
         // The full lists carry the `$popup` / redirect rules; fetch them on first run and
-        // refresh them every few days instead of waiting for a manual update.
+        // refresh them daily (see `maybe_refresh_filters`) instead of waiting for a manual update.
         if app.settings.adblock_enabled && AdblockShield::lists_stale() {
             app.start_filter_update();
         }
@@ -322,8 +326,11 @@ impl TerseApp {
 
         while let Ok(res) = self.filter_rx.try_recv() {
             self.filter_status = match res {
-                Ok(()) => {
-                    self.shield.reload_from_disk();
+                Ok(changed) => {
+                    // Nothing changed upstream: keep the compiled engine as is.
+                    if changed > 0 {
+                        self.shield.reload_from_disk();
+                    }
                     FilterStatus::Updated
                 }
                 Err(e) => FilterStatus::Failed(e),
@@ -360,13 +367,31 @@ impl TerseApp {
             return;
         }
         self.filter_status = FilterStatus::Updating;
+        self.last_filter_check = Instant::now();
         let tx = self.filter_tx.clone();
         let waker = self.waker;
         self.rt.spawn(async move {
-            let res = AdblockShield::download_community_lists().await.map(|_| ());
+            let res = AdblockShield::download_community_lists().await;
             let _ = tx.send(res);
             waker.wake();
         });
+    }
+
+    /// Keep the lists current in a long-running session: re-check once a day while shields are
+    /// on. A failed check is retried after an hour.
+    fn maybe_refresh_filters(&mut self, ui: &mut Ui) {
+        const POLL: Duration = Duration::from_secs(3600);
+        if !self.settings.adblock_enabled || matches!(self.filter_status, FilterStatus::Updating) {
+            return;
+        }
+        if self.last_filter_check.elapsed() >= POLL {
+            if AdblockShield::lists_stale() {
+                self.start_filter_update();
+                return;
+            }
+            self.last_filter_check = Instant::now();
+        }
+        ui.request_frame_after(POLL.saturating_sub(self.last_filter_check.elapsed()));
     }
 
     pub fn handle_shortcut(&mut self, s: Shortcut) {
@@ -829,6 +854,7 @@ impl TerseApp {
         } else if self.session_dirty {
             ui.request_frame_after(Duration::from_secs(2));
         }
+        self.maybe_refresh_filters(ui);
         if self.history_dirty {
             if self.last_history_save.elapsed() >= Duration::from_secs(3) {
                 self.save_history_in_background();

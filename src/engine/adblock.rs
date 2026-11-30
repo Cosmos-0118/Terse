@@ -315,8 +315,21 @@ fn build_engine(with_lists: bool) -> (Engine, Engine, u64) {
 const SNAPSHOT_FILE: &str = "engine-v3.dat";
 const LEGACY_SNAPSHOT_FILES: [&str; 2] = ["engine.dat", "engine-v2.dat"];
 
-/// Lists older than this are re-downloaded in the background at startup.
-const LIST_MAX_AGE: std::time::Duration = std::time::Duration::from_secs(3 * 24 * 3600);
+/// The lists are re-checked in the background once the last successful check is this old.
+/// Checks are conditional (ETag), so an unchanged list costs a `304` and no recompile.
+const LIST_MAX_AGE: std::time::Duration = std::time::Duration::from_secs(24 * 3600);
+
+/// Touched after every successful check, including ones where every list was unchanged. Not a
+/// `.txt`, so it never invalidates the compiled snapshot.
+const CHECKED_FILE: &str = "last-check.stamp";
+
+fn last_check_time() -> Option<std::time::SystemTime> {
+    std::fs::metadata(AdblockShield::cache_dir().join(CHECKED_FILE))
+        .ok()?
+        .modified()
+        .ok()
+        .or_else(newest_list_mtime)
+}
 
 fn newest_list_mtime() -> Option<std::time::SystemTime> {
     std::fs::read_dir(AdblockShield::cache_dir())
@@ -434,10 +447,10 @@ impl AdblockShield {
         shield
     }
 
-    /// No community lists cached yet, or the newest one is older than [`LIST_MAX_AGE`].
+    /// No community lists cached yet, or the last successful check is older than [`LIST_MAX_AGE`].
     pub fn lists_stale() -> bool {
         !has_cached_lists()
-            || newest_list_mtime()
+            || last_check_time()
                 .and_then(|t| t.elapsed().ok())
                 .is_none_or(|age| age > LIST_MAX_AGE)
     }
@@ -741,7 +754,8 @@ impl AdblockShield {
     }
 
     /// Async fetch of the community lists into `%LOCALAPPDATA%\Terse\adblock\`. A list that
-    /// fails is skipped; the call only fails when none could be fetched.
+    /// fails is skipped; the call only fails when none could be fetched. Returns how many lists
+    /// actually changed (unchanged ones answer `304` and are left untouched).
     pub async fn download_community_lists() -> Result<usize, String> {
         let client = reqwest::Client::builder()
             .user_agent("TerseBrowser/0.1")
@@ -750,11 +764,25 @@ impl AdblockShield {
 
         let dir = Self::cache_dir();
         let mut downloaded = 0usize;
+        let mut checked = 0usize;
         let mut first_error = None;
         for (filename, url) in LISTS {
-            match Self::fetch_list(&client, filename, url).await {
-                Ok(text) => match tokio::fs::write(dir.join(filename), text).await {
-                    Ok(()) => downloaded += 1,
+            match Self::fetch_list(&client, &dir, filename, url).await {
+                Ok((None, _)) => checked += 1,
+                Ok((Some(text), etag)) => match tokio::fs::write(dir.join(filename), text).await {
+                    Ok(()) => {
+                        let tag = dir.join(format!("{filename}.etag"));
+                        match etag {
+                            Some(t) => {
+                                let _ = tokio::fs::write(tag, t).await;
+                            }
+                            None => {
+                                let _ = tokio::fs::remove_file(tag).await;
+                            }
+                        }
+                        downloaded += 1;
+                        checked += 1;
+                    }
                     Err(e) => {
                         first_error.get_or_insert(format!("Failed writing {filename}: {e}"));
                     }
@@ -764,31 +792,51 @@ impl AdblockShield {
                 }
             }
         }
-        match (downloaded, first_error) {
-            (0, Some(e)) => Err(e),
-            _ => Ok(downloaded),
+        if checked == 0 {
+            return Err(first_error.unwrap_or_else(|| "no filter lists configured".into()));
         }
+        let _ = tokio::fs::write(dir.join(CHECKED_FILE), b"").await;
+        Ok(downloaded)
     }
 
+    /// `Ok((None, _))` means the server says our cached copy is current.
     async fn fetch_list(
         client: &reqwest::Client,
+        dir: &std::path::Path,
         filename: &str,
         url: &str,
-    ) -> Result<String, String> {
-        let resp = client
-            .get(url)
+    ) -> Result<(Option<String>, Option<String>), String> {
+        let mut req = client.get(url);
+        // Only revalidate when the list and its ETag are both on disk.
+        if dir.join(filename).exists() {
+            if let Ok(tag) = tokio::fs::read_to_string(dir.join(format!("{filename}.etag"))).await {
+                let tag = tag.trim();
+                if !tag.is_empty() {
+                    req = req.header(reqwest::header::IF_NONE_MATCH, tag);
+                }
+            }
+        }
+        let resp = req
             .send()
             .await
             .map_err(|e| format!("Failed fetching {filename}: {e}"))?;
+        if resp.status() == reqwest::StatusCode::NOT_MODIFIED {
+            return Ok((None, None));
+        }
         if !resp.status().is_success() {
             return Err(format!("HTTP {} fetching {filename}", resp.status()));
         }
+        let etag = resp
+            .headers()
+            .get(reqwest::header::ETAG)
+            .and_then(|v| v.to_str().ok())
+            .map(str::to_owned);
         let text = resp.text().await.map_err(|e| e.to_string())?;
         // An HTML error page would otherwise be cached as a "list" and compile to nothing.
         if count_valid_lines(&text) == 0 || text.trim_start().starts_with('<') {
             return Err(format!("{filename} is not a filter list"));
         }
-        Ok(text)
+        Ok((Some(text), etag))
     }
 }
 
