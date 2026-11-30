@@ -55,6 +55,8 @@ impl NetShield {
 
 thread_local! {
     static NET: RefCell<HashMap<u64, Rc<NetShield>>> = RefCell::new(HashMap::new());
+    /// Listeners of the telemetry-only events, per tab; present only while telemetry is on.
+    static TAP_TOKENS: RefCell<HashMap<u64, Vec<(&'static str, i64)>>> = RefCell::new(HashMap::new());
 }
 
 fn net_for(tab: u64) -> Option<Rc<NetShield>> {
@@ -145,7 +147,7 @@ fn call(wv: &ICoreWebView2, session: &str, tab: u64, method: &'static str, param
     let p = HSTRING::from(params);
     let done = CallDevToolsProtocolMethodCompletedHandler::create(Box::new(move |res, out| {
         if res.is_err() {
-            telemetry::log(tab, "CDP-ERR", format_args!("{method} failed: {out}"));
+            telemetry::log!(tab, "CDP-ERR", format_args!("{method} failed: {out}"));
         }
         Ok(())
     }));
@@ -164,59 +166,88 @@ fn call(wv: &ICoreWebView2, session: &str, tab: u64, method: &'static str, param
     }
 }
 
+/// Listens to one DevTools event of a tab; returns the token that removes the listener.
+fn subscribe(webview: &ICoreWebView2, tab: u64, name: &'static str) -> Option<i64> {
+    let receiver = unsafe {
+        let n = HSTRING::from(name);
+        webview.GetDevToolsProtocolEventReceiver(PCWSTR(n.as_ptr()))
+    }
+    .ok()?;
+    let handler = DevToolsProtocolEventReceivedEventHandler::create(Box::new(move |sender, args| {
+        let (Some(wv), Some(args)) = (sender, args) else {
+            return Ok(());
+        };
+        let _perf = crate::perf::scope(name, 0);
+        let tap = telemetry::enabled();
+        if !tap && !NET_EVENTS.contains(&name) {
+            return Ok(());
+        }
+        let mut json = PWSTR::null();
+        let _pj = crate::perf::scope("cdp.read-json", 0);
+        if unsafe { args.ParameterObjectAsJson(&mut json) }.is_err() {
+            return Ok(());
+        }
+        let json = take_pwstr(json);
+        drop(_pj);
+        let mut session = String::new();
+        if let Ok(a2) = args.cast::<ICoreWebView2DevToolsProtocolEventReceivedEventArgs2>() {
+            let mut s = PWSTR::null();
+            if unsafe { a2.SessionId(&mut s) }.is_ok() {
+                session = take_pwstr(s);
+            }
+        }
+        let parsed = {
+            let _p = crate::perf::scope("cdp.parse", json.len() as u32);
+            serde_json::from_str::<Value>(&json)
+        };
+        if let Ok(v) = parsed {
+            on_event(&wv, tab, name, &session, &v, tap);
+        }
+        Ok(())
+    }));
+    let mut token = 0i64;
+    unsafe { receiver.add_DevToolsProtocolEventReceived(&handler, &mut token) }.ok()?;
+    Some(token)
+}
+
+/// Subscribes the telemetry-only events of a tab (idempotent).
+fn subscribe_tap(webview: &ICoreWebView2, tab: u64) {
+    if TAP_TOKENS.with(|t| t.borrow().contains_key(&tab)) {
+        return;
+    }
+    let tokens: Vec<(&'static str, i64)> = EVENTS
+        .iter()
+        .filter(|n| !NET_EVENTS.contains(n))
+        .filter_map(|&n| subscribe(webview, tab, n).map(|t| (n, t)))
+        .collect();
+    TAP_TOKENS.with(|t| t.borrow_mut().insert(tab, tokens));
+}
+
+/// Removes the telemetry-only listeners of a tab, so those events are no longer delivered.
+fn unsubscribe_tap(webview: &ICoreWebView2, tab: u64) {
+    let Some(tokens) = TAP_TOKENS.with(|t| t.borrow_mut().remove(&tab)) else { return };
+    for (name, token) in tokens {
+        unsafe {
+            let n = HSTRING::from(name);
+            if let Ok(receiver) = webview.GetDevToolsProtocolEventReceiver(PCWSTR(n.as_ptr())) {
+                let _ = receiver.remove_DevToolsProtocolEventReceived(token);
+            }
+        }
+    }
+}
+
 /// Starts the tap for one tab's WebView.
 pub(super) fn attach(webview: &ICoreWebView2, tab: u64, net: NetShield) {
     let tap_allowed = std::env::var_os("TERSE_NO_CDP").is_none();
     let tap = telemetry::enabled() && tap_allowed;
     NET.with(|n| n.borrow_mut().insert(tab, Rc::new(net)));
-    // The tap's events only arrive while its domains are on, so subscribing is free; the
-    // handler drops them before parsing whenever telemetry is off.
-    let names: &[&str] = if tap_allowed { &EVENTS } else { &NET_EVENTS };
-    for &name in names {
-        let Ok(receiver) = (unsafe {
-            let n = HSTRING::from(name);
-            webview.GetDevToolsProtocolEventReceiver(PCWSTR(n.as_ptr()))
-        }) else {
-            continue;
-        };
-        let handler = DevToolsProtocolEventReceivedEventHandler::create(Box::new(
-            move |sender, args| {
-                let (Some(wv), Some(args)) = (sender, args) else {
-                    return Ok(());
-                };
-                let _perf = crate::perf::scope(name, 0);
-                let tap = telemetry::enabled();
-                if !tap && !NET_EVENTS.contains(&name) {
-                    return Ok(());
-                }
-                let mut json = PWSTR::null();
-                let _pj = crate::perf::scope("cdp.read-json", 0);
-                if unsafe { args.ParameterObjectAsJson(&mut json) }.is_err() {
-                    return Ok(());
-                }
-                let json = take_pwstr(json);
-                drop(_pj);
-                let mut session = String::new();
-                if let Ok(a2) = args.cast::<ICoreWebView2DevToolsProtocolEventReceivedEventArgs2>() {
-                    let mut s = PWSTR::null();
-                    if unsafe { a2.SessionId(&mut s) }.is_ok() {
-                        session = take_pwstr(s);
-                    }
-                }
-                let parsed = {
-                    let _p = crate::perf::scope("cdp.parse", json.len() as u32);
-                    serde_json::from_str::<Value>(&json)
-                };
-                if let Ok(v) = parsed {
-                    on_event(&wv, tab, name, &session, &v, tap);
-                }
-                Ok(())
-            },
-        ));
-        let mut token = 0i64;
-        unsafe {
-            let _ = receiver.add_DevToolsProtocolEventReceived(&handler, &mut token);
-        }
+    // Only the blocker's events are subscribed while telemetry is off, so the tap costs the
+    // browser nothing: no callbacks, no JSON, no parsing.
+    for &name in &NET_EVENTS {
+        subscribe(webview, tab, name);
+    }
+    if tap {
+        subscribe_tap(webview, tab);
     }
     if tap {
         call(webview, "", tab, "Target.setDiscoverTargets", r#"{"discover":true}"#);
@@ -243,6 +274,11 @@ pub(super) fn set_tap(webview: &ICoreWebView2, tab: u64, on: bool) {
         return;
     }
     let Some(net) = net_for(tab) else { return };
+    if on {
+        subscribe_tap(webview, tab);
+    } else {
+        unsubscribe_tap(webview, tab);
+    }
     let discover = if on { r#"{"discover":true}"# } else { r#"{"discover":false}"# };
     call(webview, "", tab, "Target.setDiscoverTargets", discover);
     tap_domains(webview, "", tab, true, on);
@@ -312,7 +348,7 @@ fn on_request_paused(wv: &ICoreWebView2, tab: u64, session: &str, v: &Value) {
         static EVENTS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
         let n = EVENTS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         if n < 30 || n % 200 == 0 {
-            telemetry::log(
+            telemetry::log!(
                 tab,
                 "SHIELD-EVT",
                 format_args!(
@@ -332,7 +368,7 @@ fn on_request_paused(wv: &ICoreWebView2, tab: u64, session: &str, v: &Value) {
     match verdict {
         Verdict::Allow => proceed(wv),
         Verdict::Block => {
-            telemetry::log(
+            telemetry::log!(
                 tab,
                 "SHIELD-BLOCK",
                 format_args!("{method} type={rtype} url={:?} page={page:?}", cut(url, 300)),
@@ -348,7 +384,7 @@ fn on_request_paused(wv: &ICoreWebView2, tab: u64, session: &str, v: &Value) {
             );
         }
         Verdict::Redirect { mime, body } => {
-            telemetry::log(
+            telemetry::log!(
                 tab,
                 "SHIELD-BLOCK",
                 format_args!("{method} type={rtype} surrogate={mime} url={:?}", cut(url, 300)),
@@ -453,7 +489,7 @@ fn on_event(wv: &ICoreWebView2, tab: u64, name: &str, session: &str, v: &Value, 
         "Target.attachedToTarget" => {
             let kind = st(v, "/targetInfo/type");
             let sid = st(v, "/sessionId");
-            telemetry::log(
+            telemetry::log!(
                 tab,
                 "CDP-ATTACH",
                 format_args!(
@@ -493,10 +529,10 @@ fn on_event(wv: &ICoreWebView2, tab: u64, name: &str, session: &str, v: &Value, 
             if let Some(net) = net_for(tab) {
                 net.sessions.borrow_mut().remove(st(v, "/sessionId"));
             }
-            telemetry::log(tab, "CDP-DETACH", format_args!("session={}", cut(st(v, "/sessionId"), 6)));
+            telemetry::log!(tab, "CDP-DETACH", format_args!("session={}", cut(st(v, "/sessionId"), 6)));
         }
         "Target.targetCreated" | "Target.targetInfoChanged" | "Target.targetDestroyed" => {
-            telemetry::log(
+            telemetry::log!(
                 tab,
                 "CDP-TARGET",
                 format_args!(
@@ -520,7 +556,7 @@ fn on_event(wv: &ICoreWebView2, tab: u64, name: &str, session: &str, v: &Value, 
                 String::new()
             };
             let init = v.pointer("/initiator/stack").map(stack).unwrap_or_else(|| "-".into());
-            telemetry::log(
+            telemetry::log!(
                 tab,
                 "NET-REQ",
                 format_args!(
@@ -549,7 +585,7 @@ fn on_event(wv: &ICoreWebView2, tab: u64, name: &str, session: &str, v: &Value, 
             } else {
                 String::new()
             };
-            telemetry::log(
+            telemetry::log!(
                 tab,
                 "NET-RES",
                 format_args!(
@@ -564,7 +600,7 @@ fn on_event(wv: &ICoreWebView2, tab: u64, name: &str, session: &str, v: &Value, 
             );
         }
         "Network.loadingFailed" => {
-            telemetry::log(
+            telemetry::log!(
                 tab,
                 "NET-FAIL",
                 format_args!(
@@ -578,7 +614,7 @@ fn on_event(wv: &ICoreWebView2, tab: u64, name: &str, session: &str, v: &Value, 
             );
         }
         "Page.windowOpen" => {
-            telemetry::log(
+            telemetry::log!(
                 tab,
                 "CDP-WINDOW-OPEN",
                 format_args!(
@@ -591,7 +627,7 @@ fn on_event(wv: &ICoreWebView2, tab: u64, name: &str, session: &str, v: &Value, 
             );
         }
         "Page.frameRequestedNavigation" => {
-            telemetry::log(
+            telemetry::log!(
                 tab,
                 "FRAME-REQ-NAV",
                 format_args!(
@@ -604,7 +640,7 @@ fn on_event(wv: &ICoreWebView2, tab: u64, name: &str, session: &str, v: &Value, 
             );
         }
         "Page.frameScheduledNavigation" => {
-            telemetry::log(
+            telemetry::log!(
                 tab,
                 "FRAME-SCHED-NAV",
                 format_args!(
@@ -617,7 +653,7 @@ fn on_event(wv: &ICoreWebView2, tab: u64, name: &str, session: &str, v: &Value, 
             );
         }
         "Page.frameAttached" => {
-            telemetry::log(
+            telemetry::log!(
                 tab,
                 "FRAME-ATTACHED",
                 format_args!(
@@ -629,7 +665,7 @@ fn on_event(wv: &ICoreWebView2, tab: u64, name: &str, session: &str, v: &Value, 
             );
         }
         "Page.frameNavigated" => {
-            telemetry::log(
+            telemetry::log!(
                 tab,
                 "FRAME-NAVIGATED",
                 format_args!(
@@ -644,21 +680,21 @@ fn on_event(wv: &ICoreWebView2, tab: u64, name: &str, session: &str, v: &Value, 
             );
         }
         "Page.frameDetached" => {
-            telemetry::log(
+            telemetry::log!(
                 tab,
                 "FRAME-DETACHED",
                 format_args!("[{ses}] frame={} reason={}", cut(st(v, "/frameId"), 8), st(v, "/reason")),
             );
         }
         "Page.navigatedWithinDocument" => {
-            telemetry::log(
+            telemetry::log!(
                 tab,
                 "NAV-IN-DOC",
                 format_args!("[{ses}] frame={} url={:?}", cut(st(v, "/frameId"), 8), cut(st(v, "/url"), 300)),
             );
         }
         "Page.javascriptDialogOpening" => {
-            telemetry::log(
+            telemetry::log!(
                 tab,
                 "DIALOG",
                 format_args!(
@@ -670,14 +706,14 @@ fn on_event(wv: &ICoreWebView2, tab: u64, name: &str, session: &str, v: &Value, 
             );
         }
         "Page.downloadWillBegin" => {
-            telemetry::log(
+            telemetry::log!(
                 tab,
                 "CDP-DOWNLOAD",
                 format_args!("[{ses}] url={:?} file={:?}", cut(st(v, "/url"), 300), st(v, "/suggestedFilename")),
             );
         }
         "Page.lifecycleEvent" => {
-            telemetry::log(
+            telemetry::log!(
                 tab,
                 "LIFECYCLE",
                 format_args!("[{ses}] frame={} {}", cut(st(v, "/frameId"), 8), st(v, "/name")),
@@ -701,7 +737,7 @@ fn on_event(wv: &ICoreWebView2, tab: u64, name: &str, session: &str, v: &Value, 
                             .join(" ")
                     })
                     .unwrap_or_default();
-                telemetry::log(
+                telemetry::log!(
                     tab,
                     "CONSOLE",
                     format_args!(
@@ -713,7 +749,7 @@ fn on_event(wv: &ICoreWebView2, tab: u64, name: &str, session: &str, v: &Value, 
             }
         }
         "Runtime.exceptionThrown" => {
-            telemetry::log(
+            telemetry::log!(
                 tab,
                 "EXCEPTION",
                 format_args!(
@@ -726,7 +762,7 @@ fn on_event(wv: &ICoreWebView2, tab: u64, name: &str, session: &str, v: &Value, 
             );
         }
         "Log.entryAdded" => {
-            telemetry::log(
+            telemetry::log!(
                 tab,
                 "BROWSER-LOG",
                 format_args!(
@@ -739,7 +775,7 @@ fn on_event(wv: &ICoreWebView2, tab: u64, name: &str, session: &str, v: &Value, 
             );
         }
         _ => {
-            telemetry::log(tab, "CDP", format_args!("[{ses}] {name} {}", cut(&v.to_string(), 300)));
+            telemetry::log!(tab, "CDP", format_args!("[{ses}] {name} {}", cut(&v.to_string(), 300)));
         }
     }
 }

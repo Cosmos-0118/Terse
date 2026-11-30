@@ -135,42 +135,62 @@ pub fn search(g: &mut Gfx, c: Pt, s: f32, col: Color) {
 
 pub fn clock(g: &mut Gfx, c: Pt, s: f32, col: Color) {
     g.stroke_circle(c, s * 0.44, col, 1.5);
-    g.polyline(&[pt(c.x, c.y - s * 0.24), c, pt(c.x + s * 0.18, c.y + s * 0.1)], col, 1.5);
+    g.polyline(&[pt(c.x, c.y - s * 0.22), c, pt(c.x + s * 0.17, c.y + s * 0.1)], col, 1.5);
+}
+
+/// Quadratic Bezier from `a` to `c` (control `b`), excluding the start point.
+fn quad(a: Pt, b: Pt, c: Pt, n: usize) -> impl Iterator<Item = Pt> {
+    (1..=n).map(move |i| {
+        let t = i as f32 / n as f32;
+        let u = 1.0 - t;
+        pt(
+            u * u * a.x + 2.0 * u * t * b.x + t * t * c.x,
+            u * u * a.y + 2.0 * u * t * b.y + t * t * c.y,
+        )
+    })
 }
 
 pub fn shield(g: &mut Gfx, c: Pt, s: f32, col: Color, filled: bool) {
-    let w = s * 0.42;
-    let pts = [
-        pt(c.x, c.y - s * 0.5),
-        pt(c.x + w, c.y - s * 0.32),
-        pt(c.x + w * 0.9, c.y + s * 0.05),
-        pt(c.x + w * 0.45, c.y + s * 0.36),
-        pt(c.x, c.y + s * 0.5),
-        pt(c.x - w * 0.45, c.y + s * 0.36),
-        pt(c.x - w * 0.9, c.y + s * 0.05),
-        pt(c.x - w, c.y - s * 0.32),
-    ];
+    // Smooth crest: domed top, straight flanks, rounded point.
+    let p = |x: f32, y: f32| pt(c.x + x * s, c.y + y * s);
+    let mut pts = vec![p(0.0, -0.47)];
+    pts.extend(quad(p(0.0, -0.47), p(0.2, -0.34), p(0.4, -0.34), 10));
+    pts.push(p(0.4, 0.0));
+    pts.extend(quad(p(0.4, 0.0), p(0.4, 0.3), p(0.0, 0.5), 14));
+    pts.extend(quad(p(0.0, 0.5), p(-0.4, 0.3), p(-0.4, 0.0), 14));
+    pts.push(p(-0.4, -0.34));
+    pts.extend(quad(p(-0.4, -0.34), p(-0.2, -0.34), p(0.0, -0.47), 10));
+    pts.pop();
     if filled {
         g.polygon_fill(&pts, col);
     } else {
-        g.polygon_stroke(&pts, col, 1.4);
+        g.polygon_stroke(&pts, col, 1.5);
     }
 }
 
+/// Eight softly rounded teeth around a hub, traced as one smooth outline (no faceting).
 pub fn gear(g: &mut Gfx, c: Pt, s: f32, col: Color) {
-    let teeth = 8;
-    let (r_out, r_in) = (s * 0.48, s * 0.36);
-    let mut pts = Vec::with_capacity(teeth * 4);
-    for i in 0..teeth {
-        let a0 = TAU * i as f32 / teeth as f32;
-        let step = TAU / teeth as f32;
-        for (frac, r) in [(0.0, r_in), (0.18, r_out), (0.5, r_out), (0.68, r_in)] {
-            let a = a0 + step * frac;
-            pts.push(pt(c.x + a.cos() * r, c.y + a.sin() * r));
-        }
-    }
-    g.polygon_stroke(&pts, col, 1.4);
-    g.stroke_circle(c, s * 0.15, col, 1.4);
+    const TEETH: f32 = 8.0;
+    const N: usize = 160;
+    let (r_in, r_out) = (s * 0.35, s * 0.47);
+    let pts: Vec<Pt> = (0..N)
+        .map(|i| {
+            let a = TAU * i as f32 / N as f32;
+            let t = 0.5 + 0.5 * (2.4 * (TEETH * a).cos()).tanh();
+            let r = r_in + (r_out - r_in) * t;
+            pt(c.x + a.cos() * r, c.y + a.sin() * r)
+        })
+        .collect();
+    g.polygon_stroke(&pts, col, 1.5);
+    g.stroke_circle(c, s * 0.16, col, 1.5);
+}
+
+/// Heartbeat trace (diagnostics).
+pub fn activity(g: &mut Gfx, c: Pt, s: f32, col: Color) {
+    let u = s / 24.0;
+    let p = |x: f32, y: f32| pt(c.x + x * u, c.y + y * u);
+    let pts = [p(-10.5, 0.5), p(-6.0, 0.5), p(-3.2, -8.5), p(1.2, 9.0), p(3.8, 0.5), p(10.5, 0.5)];
+    g.polyline(&pts, col, 1.6);
 }
 
 pub fn power(g: &mut Gfx, c: Pt, s: f32, col: Color) {

@@ -329,6 +329,7 @@ impl Gfx {
             self.rt().FillRectangle(&d2d_rect(r), &brush);
         }
     }
+
     /// Rect whose top corners are rounded (tab shape); the bottom stays square.
     pub fn fill_rect_top_rounded(&mut self, r: Rect, radius: f32, c: Color) {
         self.fill_rect(r, radius, c);

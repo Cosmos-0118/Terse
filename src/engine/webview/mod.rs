@@ -52,6 +52,8 @@ pub enum WebEvent {
     /// Initial HTML has been parsed and the DOM is ready.
     DomReady(u64),
     FaviconChanged(u64, String),
+    /// PNG bytes of the favicon at the given URI, as rendered by WebView2 itself.
+    FaviconData(String, Vec<u8>),
     AdBlocked(u64),
     /// What the shield just stopped, for the Ad blocking page (`resource` is an engine type).
     BlockLog {

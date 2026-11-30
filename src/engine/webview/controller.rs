@@ -49,7 +49,7 @@ pub(super) const FILTER_URIS: [PCWSTR; 2] = [w!("http://*"), w!("https://*")];
 /// shared-worker requests through the filter; older ones only see document-initiated requests.
 pub(super) fn set_request_filters(webview: &ICoreWebView2, enabled: bool) {
     let all_sources = webview.cast::<ICoreWebView2_22>().ok();
-    crate::engine::telemetry::log(
+    crate::engine::telemetry::log!(
         0,
         "SHIELD-FILTERS",
         format_args!("enabled={enabled} has_icorewebview2_22={}", all_sources.is_some()),
@@ -79,7 +79,7 @@ pub(super) fn set_request_filters(webview: &ICoreWebView2, enabled: bool) {
                     _ => Ok(()),
                 };
                 if wide.is_err() || result.is_err() {
-                    crate::engine::telemetry::log(
+                    crate::engine::telemetry::log!(
                         0,
                         "SHIELD-FILTERS",
                         format_args!(

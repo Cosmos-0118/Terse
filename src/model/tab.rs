@@ -5,7 +5,12 @@ use super::omnibox::host_of;
 pub const NEW_TAB_URL: &str = "terse://newtab";
 pub const SETTINGS_URL: &str = "terse://settings";
 pub const HISTORY_URL: &str = "terse://history";
-pub const ADBLOCK_URL: &str = "terse://adblock";
+/// Settings opened on Privacy and security (ad blocking and the activity log).
+pub const PRIVACY_URL: &str = "terse://settings/privacy";
+/// Settings opened on Diagnostics (opt-in logging).
+pub const DIAGNOSTICS_URL: &str = "terse://settings/diagnostics";
+/// Pages that became Settings sections; old sessions may still hold them.
+const LEGACY_SETTINGS_URLS: [&str; 2] = ["terse://adblock", "terse://diagnostics"];
 
 /// What occupies a tab's content area.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -13,7 +18,6 @@ pub enum Page {
     NewTab,
     Settings,
     History,
-    Adblock,
     Web,
 }
 
@@ -21,9 +25,9 @@ impl Page {
     pub fn of(url: &str) -> Page {
         match url {
             "" | NEW_TAB_URL | "about:blank" => Page::NewTab,
-            SETTINGS_URL => Page::Settings,
+            SETTINGS_URL | PRIVACY_URL | DIAGNOSTICS_URL => Page::Settings,
+            u if LEGACY_SETTINGS_URLS.contains(&u) => Page::Settings,
             HISTORY_URL => Page::History,
-            ADBLOCK_URL => Page::Adblock,
             _ => Page::Web,
         }
     }
@@ -224,7 +228,6 @@ impl Tab {
             Page::NewTab => "New Tab".to_string(),
             Page::Settings => "Settings".to_string(),
             Page::History => "History".to_string(),
-            Page::Adblock => "Ad blocking".to_string(),
             Page::Web => host_of(&self.url).unwrap_or_else(|| self.url.clone()),
         }
     }
@@ -247,7 +250,10 @@ mod tests {
         assert_eq!(Page::of(NEW_TAB_URL), Page::NewTab);
         assert_eq!(Page::of(SETTINGS_URL), Page::Settings);
         assert_eq!(Page::of(HISTORY_URL), Page::History);
-        assert_eq!(Page::of(ADBLOCK_URL), Page::Adblock);
+        assert_eq!(Page::of(PRIVACY_URL), Page::Settings);
+        assert_eq!(Page::of("terse://adblock"), Page::Settings);
+        assert_eq!(Page::of(DIAGNOSTICS_URL), Page::Settings);
+        assert_eq!(Page::of("terse://diagnostics"), Page::Settings);
         assert_eq!(Page::of("https://example.com"), Page::Web);
     }
 

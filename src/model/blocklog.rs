@@ -38,16 +38,6 @@ impl BlockKind {
         }
     }
 
-    /// Why it was stopped, in plain words.
-    pub fn reason(self) -> &'static str {
-        match self {
-            BlockKind::Blocked => "Matched an ad or tracker filter",
-            BlockKind::Replaced => "Swapped for a harmless stand-in",
-            BlockKind::Popup => "Unrequested or listed popup",
-            BlockKind::Redirect => "Unrequested jump to another site",
-            BlockKind::Download => "Unrequested or listed download",
-        }
-    }
 }
 
 /// Readable name of a filter-engine resource type ("xmlhttprequest" -> "XHR").

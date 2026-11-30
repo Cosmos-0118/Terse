@@ -145,7 +145,6 @@ pub fn render(
                 Page::NewTab => icons::app_icon(&mut ui.g, Rect::center_size(icon_c, 16.0, 16.0)),
                 Page::Settings => icons::gear(&mut ui.g, icon_c, 14.0, theme::TEXT_DIM),
                 Page::History => icons::clock(&mut ui.g, icon_c, 14.0, theme::TEXT_DIM),
-                Page::Adblock => icons::shield(&mut ui.g, icon_c, 14.0, theme::TEXT_DIM, false),
                 Page::Web => {
                     let icon = tab.favicon_url.as_deref().and_then(|u| favicons.get(u).map(|i| (u, i)));
                     match icon {

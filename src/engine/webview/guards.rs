@@ -175,7 +175,7 @@ fn frame_navigating(cx: &FrameCtx, args: &ICoreWebView2NavigationStartingEventAr
         return;
     }
     let verdict = cx.shield.check(&uri, &page, "subdocument", "GET");
-    telemetry::log(
+    telemetry::log!(
         cx.tab,
         "FRAME-NAV",
         format_args!("uri={uri:?} page={page:?} => {}", if verdict == Verdict::Block { "BLOCK" } else { "allow" }),
@@ -325,7 +325,7 @@ pub(super) fn register_extra_guards(
                             || nav.popup_child.get()));
                 let listed = shield.check(&url, &page, "other", "GET") == Verdict::Block;
                 let drive_by = !asked && risky_download(&url) && shield.cross_site(&url, &page);
-                telemetry::log(
+                telemetry::log!(
                     tab,
                     "DOWNLOAD",
                     format_args!("url={url:?} asked={asked} listed={listed} drive_by={drive_by}"),
@@ -369,7 +369,7 @@ impl ControllerCtx {
             sh.next_popup += 1;
             POPUP_ID_BASE + sh.next_popup
         };
-        telemetry::log(
+        telemetry::log!(
             opener,
             "POPUP-HOSTED",
             format_args!("new_tab={id} uri={uri:?} opener_url={opener_url:?}"),

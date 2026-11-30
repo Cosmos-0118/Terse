@@ -51,11 +51,6 @@ fn weekday(day: i64) -> usize {
     (day + 4).rem_euclid(7) as usize // 1970-01-01 was a Thursday
 }
 
-/// "Nov 29, 2026".
-pub fn short_date(day: i64) -> String {
-    let (y, m, d) = civil(day);
-    format!("{} {d}, {y}", &MONTHS[m - 1][..3])
-}
 
 /// "Sunday, November 29, 2026".
 pub fn long_date(day: i64) -> String {
@@ -82,7 +77,6 @@ mod tests {
         let ts = 1_795_992_091;
         assert_eq!(local_day(ts, 0), 20_786);
         assert_eq!(long_date(20_786), "Sunday, November 29, 2026");
-        assert_eq!(short_date(20_786), "Nov 29, 2026");
         assert_eq!(clock24(ts, 0), "22:41:31");
         assert_eq!(clock12(ts, 0), "10:41 PM");
         assert_eq!(day_heading(20_786, 20_786), "Today - Sunday, November 29, 2026");

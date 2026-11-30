@@ -1,7 +1,7 @@
 //! Tab management: open, select, close, move, cycle and navigate.
 
 use crate::model::session::SavedTab;
-use crate::model::tab::{NEW_TAB_URL, Page, SETTINGS_URL, Tab};
+use crate::model::tab::{DIAGNOSTICS_URL, NEW_TAB_URL, PRIVACY_URL, Page, SETTINGS_URL, Tab};
 
 use super::TerseApp;
 
@@ -116,6 +116,13 @@ impl TerseApp {
 
     /// Load `url` in the active tab (web page or internal page).
     pub(super) fn navigate_active(&mut self, url: String) {
+        // Deep links: Settings, opened on one section.
+        let url = if url == PRIVACY_URL || url == DIAGNOSTICS_URL {
+            self.settings_ui.deep_link(&url);
+            SETTINGS_URL.to_string()
+        } else {
+            url
+        };
         let id = self.active;
         let page = Page::of(&url);
         let Some(tab) = self.tab_mut(id) else { return };

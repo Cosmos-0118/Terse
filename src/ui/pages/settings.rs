@@ -4,9 +4,14 @@
 //! (collapsing to an icon rail when the window is narrow) and the selected category in a
 //! centred, scrollable column on the right.
 
+use super::kit;
 use crate::platform::gfx::{Align, Color, Gfx, Pt, Rect, pt};
+use crate::model::blocklog::{BlockEntry, BlockKind, BlockLog, MAX_ENTRIES};
+use crate::model::datetime::clock24;
 use crate::model::omnibox::host_of;
 use crate::model::settings::{AppSettings, MAX_SHORTCUTS, SearchEngine};
+use crate::model::storage;
+use crate::model::tab::{DIAGNOSTICS_URL, PRIVACY_URL};
 use crate::app::actions::AppAction;
 use crate::engine::favicon::FaviconCache;
 use crate::ui::widgets::{button, toggle, wash};
@@ -29,6 +34,12 @@ pub struct SettingsData<'a> {
     pub top_site_count: usize,
     /// Waiting for the user to type a site to pin in the address bar.
     pub adding_shortcut: bool,
+    /// What the shield stopped this session (Privacy and security > Activity).
+    pub log: &'a BlockLog,
+    /// Local UTC offset in seconds.
+    pub offset: i64,
+    pub telemetry: bool,
+    pub perf_log: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -38,16 +49,22 @@ enum Section {
     Privacy,
     Startup,
     NewTab,
+    /// Not a pane: opens the History page in its own tab.
+    History,
+    /// Opt-in logging switches and where log files go.
+    Diagnostics,
     Shortcuts,
     About,
 }
 
 impl Section {
-    const ALL: [Section; 6] = [
+    const ALL: [Section; 8] = [
         Section::Search,
         Section::Privacy,
         Section::Startup,
         Section::NewTab,
+        Section::History,
+        Section::Diagnostics,
         Section::Shortcuts,
         Section::About,
     ];
@@ -58,6 +75,8 @@ impl Section {
             Section::Privacy => "Privacy and security",
             Section::Startup => "On startup",
             Section::NewTab => "New tab page",
+            Section::History => "History",
+            Section::Diagnostics => "Diagnostics",
             Section::Shortcuts => "Keyboard shortcuts",
             Section::About => "About Terse",
         }
@@ -66,9 +85,11 @@ impl Section {
     fn blurb(self) -> &'static str {
         match self {
             Section::Search => "Used for searches typed in the address bar and on the New Tab page.",
-            Section::Privacy => "Block ads and trackers, keep filter lists up to date, and control diagnostics.",
+            Section::Privacy => "Block ads and trackers, and see what was stopped.",
             Section::Startup => "Choose what Terse shows when it starts.",
             Section::NewTab => "Choose the sites shown on the New Tab page.",
+            Section::Diagnostics => "Off by default. While a switch is off, nothing is measured, collected or written.",
+            Section::History => "",
             Section::Shortcuts => "Shortcuts that work everywhere in Terse.",
             Section::About => "Version and build information.",
         }
@@ -79,6 +100,14 @@ impl Section {
         matches!(self, Section::Shortcuts | Section::About)
     }
 
+    /// Sidebar entries that open their own tab instead of showing a pane here.
+    fn opens_tab(self) -> Option<AppAction> {
+        match self {
+            Section::History => Some(AppAction::OpenHistory),
+            _ => None,
+        }
+    }
+
     fn icon(self, g: &mut Gfx, c: Pt, col: Color) {
         let s = 18.0;
         match self {
@@ -86,6 +115,8 @@ impl Section {
             Section::Privacy => icons::shield(g, c, s, col, false),
             Section::Startup => icons::power(g, c, s, col),
             Section::NewTab => icons::grid(g, c, s, col),
+            Section::History => icons::clock(g, c, s, col),
+            Section::Diagnostics => icons::activity(g, c, s, col),
             Section::Shortcuts => icons::keyboard(g, c, s, col),
             Section::About => icons::info(g, c, s, col),
         }
@@ -97,6 +128,23 @@ pub struct SettingsState {
     section: Section,
     scroll: f32,
     content_h: f32,
+    /// Activity log: search text and kind filter (`None` shows every kind).
+    log_query: String,
+    log_filter: Option<BlockKind>,
+    /// Resolved the first time Diagnostics is shown, not on every frame.
+    logs_dir: Option<String>,
+}
+
+impl SettingsState {
+    /// Show the section a deep link names (terse://settings/privacy, .../diagnostics), from the top.
+    pub fn deep_link(&mut self, url: &str) {
+        self.section = match url {
+            PRIVACY_URL => Section::Privacy,
+            DIAGNOSTICS_URL => Section::Diagnostics,
+            _ => return,
+        };
+        self.scroll = 0.0;
+    }
 }
 
 /// (action, alternatives); each alternative is a key combination drawn as keycaps.
@@ -129,6 +177,14 @@ const ROW_H: f32 = 64.0;
 const PAD_X: f32 = 20.0;
 const RADIUS: f32 = 12.0;
 
+// Activity log table.
+const LOG_HEAD_H: f32 = 36.0;
+const LOG_ROW_H: f32 = 40.0;
+const TIME_W: f32 = 80.0;
+const KIND_W: f32 = 108.0;
+const PAGE_W: f32 = 168.0;
+/// Below this column width the "Page" column is dropped.
+const PAGE_MIN_W: f32 = 600.0;
 const CARD_BORDER: Color = Color::rgba(255, 255, 255, 0.06);
 const SELECTED: Color = Color::rgba(138, 180, 248, 0.14);
 const KEYCAP: Color = Color::rgb(56, 57, 62);
@@ -161,7 +217,7 @@ pub fn render(
     let compact = full.w() < COMPACT_BELOW;
     let side_w = if compact { RAIL_W } else { SIDEBAR_W };
     let pane = Rect::ltrb(full.l + side_w, full.t, full.r, full.b);
-    sidebar(ui, Rect::ltrb(full.l, full.t, pane.l, full.b), state, compact);
+    sidebar(ui, Rect::ltrb(full.l, full.t, pane.l, full.b), state, compact, actions);
 
     // The pane only reacts to the pointer while it is over the pane, so rows scrolled up
     // under the toolbar can't be clicked through it.
@@ -189,11 +245,13 @@ pub fn render(
 
     match sec {
         Section::Search => search_section(ui, &mut c, &data, favicons, actions),
-        Section::Privacy => privacy_section(ui, &mut c, &data, actions),
+        Section::Privacy => privacy_section(ui, &mut c, pane, state, &data, actions),
         Section::Startup => startup_section(ui, &mut c, &data, actions),
         Section::NewTab => newtab_section(ui, &mut c, &data, favicons, actions),
         Section::Shortcuts => shortcuts_section(ui, &mut c),
         Section::About => about_section(ui, &mut c),
+        Section::Diagnostics => diagnostics_section(ui, &mut c, state, &data, actions),
+        Section::History => {}
     }
     state.content_h = c.y - top + 2.0 * TOP_PAD;
 
@@ -210,11 +268,10 @@ pub fn render(
 
 // ------------------------------------------------------------------ sidebar
 
-fn sidebar(ui: &mut Ui, side: Rect, state: &mut SettingsState, compact: bool) {
+fn sidebar(ui: &mut Ui, side: Rect, state: &mut SettingsState, compact: bool, actions: &mut Vec<AppAction>) {
     let logo_x = if compact { side.l + (side.w() - 36.0) / 2.0 } else { side.l + 24.0 };
     let logo = Rect::xywh(logo_x, side.t + 20.0, 36.0, 36.0);
-    ui.g.fill_rect(logo, 10.0, theme::ACCENT_STRONG.mul_alpha(0.2));
-    icons::gear(&mut ui.g, logo.center(), 20.0, theme::ACCENT);
+    icons::gear(&mut ui.g, logo.center(), 24.0, theme::ACCENT);
     if !compact {
         ui.g.text_ex(
             Rect::ltrb(logo.r + 12.0, logo.t, side.r - 16.0, logo.b),
@@ -256,7 +313,9 @@ fn sidebar(ui: &mut Ui, side: Rect, state: &mut SettingsState, compact: bool) {
             let label = Rect::ltrb(r.l + 44.0, r.t, r.r - 8.0, r.b);
             ui.g.text_ex(label, sec.title(), 13.5, text_col, Align::Left, on, true);
         }
-        if resp.clicked && !on {
+        if resp.clicked && let Some(action) = sec.opens_tab() {
+            actions.push(action);
+        } else if resp.clicked && !on {
             state.section = sec;
             state.scroll = 0.0;
         }
@@ -308,61 +367,32 @@ fn search_section(
     c.y += engines.len() as f32 * h;
 }
 
-fn privacy_section(ui: &mut Ui, c: &mut Col, data: &SettingsData<'_>, actions: &mut Vec<AppAction>) {
+fn privacy_section(
+    ui: &mut Ui,
+    c: &mut Col,
+    pane: Rect,
+    state: &mut SettingsState,
+    data: &SettingsData<'_>,
+    actions: &mut Vec<AppAction>,
+) {
     let s = data.settings;
+    let text_r = c.right() - PAD_X - 110.0;
+    let toggle_at = |c: &Col, y: f32| pt(c.right() - PAD_X - 36.0, y + (ROW_H - 20.0) / 2.0);
 
-    // Stat tiles.
-    let gap = 12.0;
-    let tw = (c.w - gap) / 2.0;
-    let th = 92.0;
-    let tiles = [
-        (
-            "Blocked this session",
-            thousands(data.blocked_total),
-            if s.adblock_enabled { "Ads and trackers" } else { "Blocking is turned off" },
-        ),
-        ("Filter rules", thousands(data.rule_count), "EasyList, EasyPrivacy, uBlock"),
-    ];
-    for (i, (label, value, note)) in tiles.iter().enumerate() {
-        let r = Rect::xywh(c.x + i as f32 * (tw + gap), c.y, tw, th);
-        panel(ui, r);
-        let tx = r.l + PAD_X;
-        let tr = r.r - PAD_X;
-        ui.g.text_ex(Rect::ltrb(tx, r.t + 14.0, tr, r.t + 32.0), label, 12.5, theme::TEXT_DIM, Align::Left, false, true);
-        ui.g.text_ex(Rect::ltrb(tx, r.t + 32.0, tr, r.t + 64.0), value, 26.0, theme::TEXT, Align::Left, true, true);
-        ui.g.text_ex(Rect::ltrb(tx, r.t + 64.0, tr, r.t + 80.0), note, 12.0, theme::TEXT_FAINT, Align::Left, false, true);
-    }
-    c.y += th;
-
-    group_label(ui, c, "Ad blocking");
+    // Protection: the switch and the lists behind it.
     let card_y = c.y;
     card(ui, c, ROW_H * 2.0);
-    let text_r = c.right() - PAD_X - 110.0;
-    row_text(
-        ui,
-        c.x + PAD_X,
-        text_r,
-        card_y,
-        ROW_H,
-        "Block ads and trackers",
-        "Applies to every site you visit",
-        theme::TEXT_DIM,
-    );
-    if toggle(
-        ui,
-        id_of("adblock-toggle"),
-        pt(c.right() - PAD_X - 36.0, card_y + (ROW_H - 20.0) / 2.0),
-        s.adblock_enabled,
-    ) {
+    row_text(ui, c.x + PAD_X, text_r, card_y, ROW_H, "Block ads and trackers", "Applies to every site you visit", theme::TEXT_DIM);
+    if toggle(ui, id_of("adblock-toggle"), toggle_at(c, card_y), s.adblock_enabled) {
         actions.push(AppAction::ToggleAdblock);
     }
-
     let row2 = card_y + ROW_H;
     divider(ui, c, row2);
+    let rules = thousands(data.rule_count);
     let (status, color) = match data.filter_status {
-        FilterStatus::Idle => ("Downloaded once and kept on disk".to_string(), theme::TEXT_DIM),
+        FilterStatus::Idle => (format!("{rules} rules from EasyList, EasyPrivacy and uBlock"), theme::TEXT_DIM),
         FilterStatus::Updating => ("Downloading…".to_string(), theme::TEXT_DIM),
-        FilterStatus::Updated => ("Filter lists are up to date".to_string(), theme::SUCCESS),
+        FilterStatus::Updated => (format!("Up to date · {rules} rules"), theme::SUCCESS),
         FilterStatus::Failed(e) => (format!("Update failed: {e}"), theme::DANGER),
     };
     row_text(ui, c.x + PAD_X, text_r, row2, ROW_H, "Filter lists", &status, color);
@@ -373,79 +403,237 @@ fn privacy_section(ui: &mut Ui, c: &mut Col, data: &SettingsData<'_>, actions: &
     }
     c.y += ROW_H * 2.0;
 
-    group_label(ui, c, "Activity");
+    activity_log(ui, c, pane, state, data, actions);
+}
+
+/// What the shield stopped this session: search, kind filters and a compact table.
+fn activity_log(
+    ui: &mut Ui,
+    c: &mut Col,
+    pane: Rect,
+    state: &mut SettingsState,
+    data: &SettingsData<'_>,
+    actions: &mut Vec<AppAction>,
+) {
+    let log = data.log;
+
+    // Heading, with the session total on the right.
+    c.y += 28.0;
+    let head = Rect::xywh(c.x + 4.0, c.y, c.w - 4.0, 20.0);
+    ui.g.text_ex(head, "Activity", 13.0, theme::TEXT_DIM, Align::Left, true, false);
+    let total = match data.blocked_total {
+        0 => "Nothing stopped yet".to_string(),
+        n => format!("{} stopped this session", thousands(n)),
+    };
+    ui.g.text_ex(head, &total, 12.5, theme::TEXT_FAINT, Align::Right, false, true);
+    c.y += 20.0 + 10.0;
+
+    kit::search_field(
+        ui,
+        id_of("log-search"),
+        Rect::xywh(c.x, c.y, c.w, 38.0),
+        &mut state.log_query,
+        "Filter by domain or page",
+    );
+    c.y += 38.0 + 12.0;
+
+    // Kind filters with counts (kinds that never happened are left out), Clear on the right.
+    let clear_w = 76.0;
+    let mut chips = vec![(format!("All  {}", log.len()), state.log_filter.is_none())];
+    let mut targets = vec![None];
+    for kind in BlockKind::ALL {
+        let n = log.count(kind);
+        if n > 0 || state.log_filter == Some(kind) {
+            chips.push((format!("{}  {n}", kind.label()), state.log_filter == Some(kind)));
+            targets.push(Some(kind));
+        }
+    }
+    let (chips_b, hit) = kit::chip_row(ui, "log-filter", c.x, c.y, c.w - clear_w - 12.0, &chips);
+    if let Some(i) = hit {
+        state.log_filter = targets[i];
+    }
+    let clear = Rect::xywh(c.right() - clear_w, c.y, clear_w, 32.0);
+    if button(ui, id_of("log-clear"), clear, "Clear", !log.is_empty()) {
+        actions.push(AppAction::ClearBlockLog);
+    }
+    c.y = chips_b + 12.0;
+
+    let needle = state.log_query.trim().to_lowercase();
+    let shown: Vec<&BlockEntry> = log
+        .iter_newest()
+        .filter(|e| state.log_filter.is_none_or(|k| e.kind == k))
+        .filter(|e| {
+            needle.is_empty()
+                || e.host.contains(&needle)
+                || e.page_host.contains(&needle)
+                || e.url.to_lowercase().contains(&needle)
+        })
+        .collect();
+
+    let show_page = c.w >= PAGE_MIN_W;
+    let body_h = if shown.is_empty() { 112.0 } else { shown.len() as f32 * LOG_ROW_H };
+    let table = Rect::xywh(c.x, c.y, c.w, LOG_HEAD_H + body_h);
+    panel(ui, table);
+    let cols = LogCols::new(table, show_page);
+
+    let (t, b) = (table.t, table.t + LOG_HEAD_H);
+    let mut head = |l: f32, r: f32, s: &str| {
+        ui.g.text_ex(Rect::ltrb(l, t, r, b), s, 12.0, theme::TEXT_FAINT, Align::Left, false, true);
+    };
+    head(cols.time, cols.kind, "Time");
+    head(cols.kind, cols.request, "Status");
+    head(cols.request, cols.request_r, "Request");
+    if show_page {
+        head(cols.page, cols.right, "Page");
+    }
+    let body = Rect::ltrb(table.l, b, table.r, table.b);
+    let ly = b.round() + 0.5;
+    ui.g.line(pt(table.l, ly), pt(table.r, ly), theme::DIVIDER, 1.0);
+
+    if shown.is_empty() {
+        let (title, note) = if !data.settings.adblock_enabled && log.is_empty() {
+            ("Blocking is off", "Turn on Block ads and trackers to start.")
+        } else if log.is_empty() {
+            ("Nothing blocked yet", "Ads, trackers and popups appear here as pages load.")
+        } else if !needle.is_empty() {
+            ("No matches", "Nothing in the log matches your search.")
+        } else {
+            ("Nothing of this kind", "Choose another filter.")
+        };
+        let mid = body.center().y;
+        ui.g.text_ex(Rect::ltrb(body.l, mid - 20.0, body.r, mid), title, 14.0, theme::TEXT, Align::Center, false, true);
+        ui.g.text_ex(Rect::ltrb(body.l, mid, body.r, mid + 20.0), note, 12.5, theme::TEXT_DIM, Align::Center, false, true);
+    }
+    for (i, e) in shown.iter().enumerate() {
+        let row = Rect::xywh(body.l, body.t + i as f32 * LOG_ROW_H, body.w(), LOG_ROW_H);
+        if row.b < pane.t || row.t > pane.b {
+            continue;
+        }
+        if i > 0 {
+            divider(ui, c, row.t);
+        }
+        log_row(ui, row, &cols, e, data.offset);
+    }
+    c.y = table.b + 10.0;
+
+    let note = format!("Kept in memory for this session only, up to the latest {} entries.", thousands(MAX_ENTRIES as u64));
+    ui.g.text_ex(Rect::xywh(c.x + 4.0, c.y, c.w - 4.0, 18.0), &note, 12.0, theme::TEXT_FAINT, Align::Left, false, true);
+    c.y += 18.0;
+}
+
+/// Left edges of the activity table's columns, and the right end of the request column.
+struct LogCols {
+    time: f32,
+    kind: f32,
+    request: f32,
+    request_r: f32,
+    page: f32,
+    right: f32,
+}
+
+impl LogCols {
+    fn new(table: Rect, show_page: bool) -> LogCols {
+        let time = table.l + PAD_X;
+        let kind = time + TIME_W;
+        let request = kind + KIND_W;
+        let right = table.r - PAD_X;
+        let page = if show_page { right - PAGE_W } else { right };
+        LogCols { time, kind, request, request_r: (page - 16.0).max(request + 60.0), page, right }
+    }
+}
+
+fn log_row(ui: &mut Ui, row: Rect, cols: &LogCols, e: &BlockEntry, offset: i64) {
+    let (t, b) = (row.t, row.b);
+    ui.g.text_ex(Rect::ltrb(cols.time, t, cols.kind, b), &clock24(e.time, offset), 12.5, theme::TEXT_DIM, Align::Left, false, true);
+
+    // Status: a coloured dot and the kind.
+    let color = if e.kind == BlockKind::Replaced { kit::WARN } else { theme::DANGER };
+    ui.g.fill_circle(pt(cols.kind + 3.5, row.center().y), 3.5, color);
+    ui.g.text_ex(Rect::ltrb(cols.kind + 15.0, t, cols.request - 8.0, b), e.kind.label(), 13.0, theme::TEXT, Align::Left, false, true);
+
+    // Request: the host, then its resource type in faint text when there is room.
+    let name = if e.host.is_empty() { e.url.as_str() } else { e.host.as_str() };
+    ui.g.text_ex(Rect::ltrb(cols.request, t, cols.request_r, b), name, 13.5, theme::TEXT, Align::Left, false, true);
+    if !e.resource.is_empty() {
+        let rx = cols.request + ui.g.measure(name, 13.5, false) + 8.0;
+        if rx + 48.0 < cols.request_r {
+            ui.g.text_ex(Rect::ltrb(rx, t, cols.request_r, b), &e.resource, 12.0, theme::TEXT_FAINT, Align::Left, false, true);
+        }
+    }
+
+    if cols.page < cols.right {
+        let page = if e.page_host.is_empty() { "–" } else { e.page_host.as_str() };
+        ui.g.text_ex(Rect::ltrb(cols.page, t, cols.right, b), page, 13.0, theme::TEXT_DIM, Align::Left, false, true);
+    }
+}
+
+fn diagnostics_section(
+    ui: &mut Ui,
+    c: &mut Col,
+    state: &mut SettingsState,
+    data: &SettingsData<'_>,
+    actions: &mut Vec<AppAction>,
+) {
+    let text_r = c.right() - PAD_X - 110.0;
+
+    // Logging switches.
     let card_y = c.y;
     card(ui, c, ROW_H * 2.0);
-    let btn_w = 104.0;
-    let rows = [
-        ("Blocked requests", "See what the shield has stopped", "View log", "open-adblock", AppAction::OpenAdblock),
-        ("Browsing history", "Pages you have visited, with search", "Open", "open-history", AppAction::OpenHistory),
+    let switches = [
+        (
+            "Write a diagnostics log",
+            "Records blocking decisions in telemetry.log",
+            "telemetry-toggle",
+            data.telemetry,
+            AppAction::SetTelemetry(!data.telemetry),
+        ),
+        (
+            "Record slow frames",
+            "Records interface stalls over 4 ms in perf.log",
+            "perf-toggle",
+            data.perf_log,
+            AppAction::SetPerfLog(!data.perf_log),
+        ),
     ];
-    for (i, (title, desc, label, id, action)) in rows.into_iter().enumerate() {
+    for (i, (title, desc, id, on, action)) in switches.into_iter().enumerate() {
         let y = card_y + i as f32 * ROW_H;
         if i > 0 {
             divider(ui, c, y);
         }
         row_text(ui, c.x + PAD_X, text_r, y, ROW_H, title, desc, theme::TEXT_DIM);
-        let btn = Rect::xywh(c.right() - PAD_X - btn_w, y + (ROW_H - 32.0) / 2.0, btn_w, 32.0);
-        if button(ui, id_of(id), btn, label, true) {
+        if toggle(ui, id_of(id), pt(c.right() - PAD_X - 36.0, y + (ROW_H - 20.0) / 2.0), on) {
             actions.push(action);
         }
     }
     c.y += ROW_H * 2.0;
 
-    group_label(ui, c, "Diagnostics");
+    // Blocked requests are listed under Privacy and security.
+    group_label(ui, c, "Activity");
     let card_y = c.y;
-    card(ui, c, ROW_H * 2.0);
-    row_text(
-        ui,
-        c.x + PAD_X,
-        text_r,
-        card_y,
-        ROW_H,
-        "Write a diagnostics log",
-        if s.telemetry {
-            "Logging blocking decisions to telemetry.log"
-        } else {
-            "Off. Nothing is logged or collected"
-        },
-        theme::TEXT_DIM,
-    );
-    if toggle(
-        ui,
-        id_of("telemetry-toggle"),
-        pt(c.right() - PAD_X - 36.0, card_y + (ROW_H - 20.0) / 2.0),
-        s.telemetry,
-    ) {
-        actions.push(AppAction::SetTelemetry(!s.telemetry));
+    card(ui, c, ROW_H);
+    let desc = match data.log.len() {
+        0 => "Nothing stopped yet this session".to_string(),
+        1 => "1 request in this session's log".to_string(),
+        n => format!("{} requests in this session's log", thousands(n as u64)),
+    };
+    row_text(ui, c.x + PAD_X, text_r, card_y, ROW_H, "Blocked requests", &desc, theme::TEXT_DIM);
+    let btn = Rect::xywh(c.right() - PAD_X - 92.0, card_y + (ROW_H - 32.0) / 2.0, 92.0, 32.0);
+    if button(ui, id_of("view-log"), btn, "View log", true) {
+        state.section = Section::Privacy;
+        state.scroll = 0.0;
     }
-    let y = card_y + ROW_H;
-    divider(ui, c, y);
-    row_text(
-        ui,
-        c.x + PAD_X,
-        text_r,
-        y,
-        ROW_H,
-        "Record slow frames",
-        if s.perf_log {
-            "Logging UI stalls over 4 ms to perf.log"
-        } else {
-            "Off. Nothing is measured"
-        },
-        theme::TEXT_DIM,
-    );
-    if toggle(
-        ui,
-        id_of("perf-toggle"),
-        pt(c.right() - PAD_X - 36.0, y + (ROW_H - 20.0) / 2.0),
-        s.perf_log,
-    ) {
-        actions.push(AppAction::SetPerfLog(!s.perf_log));
-    }
-    c.y += ROW_H * 2.0;
-}
+    c.y += ROW_H;
 
+    // Where files go.
+    group_label(ui, c, "Log files");
+    let card_y = c.y;
+    card(ui, c, ROW_H);
+    let dir = state
+        .logs_dir
+        .get_or_insert_with(|| storage::logs_dir().display().to_string());
+    row_text(ui, c.x + PAD_X, c.right() - PAD_X, card_y, ROW_H, "Saved to", dir, theme::TEXT_DIM);
+    c.y += ROW_H;
+}
 fn startup_section(ui: &mut Ui, c: &mut Col, data: &SettingsData<'_>, actions: &mut Vec<AppAction>) {
     let options = [
         (false, "Open the New Tab page", "Start with a single, fresh tab"),

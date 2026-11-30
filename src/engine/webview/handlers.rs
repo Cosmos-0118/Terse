@@ -11,7 +11,8 @@ use std::collections::HashSet;
 use crate::engine::adblock::{AdblockShield, CosmeticPage, RedirectHit, Verdict};
 
 use webview2_com::Microsoft::Web::WebView2::Win32::{
-    COREWEBVIEW2_KEY_EVENT_KIND, COREWEBVIEW2_KEY_EVENT_KIND_KEY_DOWN,
+    COREWEBVIEW2_FAVICON_IMAGE_FORMAT_PNG, COREWEBVIEW2_KEY_EVENT_KIND,
+    COREWEBVIEW2_KEY_EVENT_KIND_KEY_DOWN,
     COREWEBVIEW2_KEY_EVENT_KIND_SYSTEM_KEY_DOWN,
     COREWEBVIEW2_PHYSICAL_KEY_STATUS, COREWEBVIEW2_WEB_RESOURCE_CONTEXT,
     COREWEBVIEW2_WEB_RESOURCE_CONTEXT_ALL, COREWEBVIEW2_WEB_RESOURCE_CONTEXT_DOCUMENT,
@@ -29,6 +30,7 @@ use webview2_com::{
     AcceleratorKeyPressedEventHandler, AddScriptToExecuteOnDocumentCreatedCompletedHandler,
     ContainsFullScreenElementChangedEventHandler, ContentLoadingEventHandler,
     DOMContentLoadedEventHandler, DocumentTitleChangedEventHandler, FaviconChangedEventHandler,
+    GetFaviconCompletedHandler,
     NavigationCompletedEventHandler, NavigationStartingEventHandler,
     NewWindowRequestedEventHandler, SourceChangedEventHandler, WebMessageReceivedEventHandler,
     WebResourceRequestedEventHandler, WindowCloseRequestedEventHandler, take_pwstr,
@@ -51,6 +53,38 @@ use super::controller::{TabNav, set_request_filters};
 use crate::engine::telemetry;
 use super::environment::ControllerCtx;
 use super::guards::{self, FrameCtx, TAB_UNDER_WINDOW, host_of, is_web};
+
+/// Ask WebView2 for the page's favicon as PNG. The browser has already fetched, decoded and
+/// rasterised it (SVG, redirects, cookies, CSP all handled), so this is far more reliable than
+/// downloading the URL ourselves.
+fn request_favicon_png(wv: &ICoreWebView2_15, uri: String, tx: super::EventTx) {
+    const MAX: usize = 512 * 1024;
+    let handler = GetFaviconCompletedHandler::create(Box::new(move |res, stream| {
+        if res.is_ok()
+            && let Some(stream) = stream
+        {
+            let mut bytes: Vec<u8> = Vec::new();
+            let mut buf = [0u8; 8192];
+            loop {
+                let mut read = 0u32;
+                let hr = unsafe {
+                    stream.Read(buf.as_mut_ptr().cast(), buf.len() as u32, Some(&mut read))
+                };
+                if hr.is_err() || read == 0 || bytes.len() + read as usize > MAX {
+                    break;
+                }
+                bytes.extend_from_slice(&buf[..read as usize]);
+            }
+            if !bytes.is_empty() {
+                let _ = tx.send(WebEvent::FaviconData(uri, bytes));
+            }
+        }
+        Ok(())
+    }));
+    unsafe {
+        let _ = wv.GetFavicon(COREWEBVIEW2_FAVICON_IMAGE_FORMAT_PNG, &handler);
+    }
+}
 
 /// Per-tab state for the cosmetic bootstrap script.
 #[derive(Default)]
@@ -470,7 +504,7 @@ impl ControllerCtx {
                                 std::sync::atomic::AtomicUsize::new(0);
                             let n = EVENTS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                             if n < 40 || n % 100 == 0 {
-                                telemetry::log(
+                                telemetry::log!(
                                     tab,
                                     "SHIELD-EVT",
                                     format_args!(
@@ -501,7 +535,7 @@ impl ControllerCtx {
                                 .ok()
                         });
                         if let Some(resp) = response {
-                            telemetry::log(
+                            telemetry::log!(
                                 tab,
                                 "SHIELD-BLOCK",
                                 format_args!("{method} type={} url={uri:?} page={:?}", resource_type(kind), *src),
@@ -519,7 +553,7 @@ impl ControllerCtx {
                     })),
                     &mut token,
                 );
-                telemetry::log(tab, "SHIELD-HANDLER", format_args!("registered={added:?}"));
+                telemetry::log!(tab, "SHIELD-HANDLER", format_args!("registered={added:?}"));
             }
 
             {
@@ -538,7 +572,7 @@ impl ControllerCtx {
                         }
                         let msg = take_pwstr(msg);
                         if let Some((href, glass, interactive)) = parse_click(&msg) {
-                            telemetry::log(
+                            telemetry::log!(
                                 tab,
                                 "CLICK",
                                 format_args!("href={href:?} glass={glass} interactive={interactive}"),
@@ -552,16 +586,16 @@ impl ControllerCtx {
                             return Ok(());
                         }
                         if let Some(line) = parse_log(&msg) {
-                            telemetry::log(tab, "JS", format_args!("{line}"));
+                            telemetry::log!(tab, "JS", format_args!("{line}"));
                             return Ok(());
                         }
                         if parse_ad(&msg) {
-                            telemetry::log(tab, "AD-ZAPPED", format_args!("by page guard"));
+                            telemetry::log!(tab, "AD-ZAPPED", format_args!("by page guard"));
                             let _ = tx.send(WebEvent::AdBlocked(tab));
                             return Ok(());
                         }
                         if let Some(open) = parse_overlay(&msg) {
-                            telemetry::log(tab, "OVERLAY-FOCUS", format_args!("{open}"));
+                            telemetry::log!(tab, "OVERLAY-FOCUS", format_args!("{open}"));
                             nav.overlay_frame.set(open);
                             return Ok(());
                         }
@@ -602,7 +636,7 @@ impl ControllerCtx {
                                 );
                                 if telemetry::enabled() {
                                     let origin = nav.origin.borrow().clone();
-                                    telemetry::log(
+                                    telemetry::log!(
                                         tab,
                                         "NAV",
                                         format_args!(
@@ -802,7 +836,8 @@ impl ControllerCtx {
                             if wv.FaviconUri(&mut uri).is_ok() {
                                 let uri = take_pwstr(uri);
                                 if !uri.is_empty() {
-                                    let _ = tx.send(WebEvent::FaviconChanged(tab, uri));
+                                    let _ = tx.send(WebEvent::FaviconChanged(tab, uri.clone()));
+                                    request_favicon_png(&wv, uri, tx.clone());
                                 }
                             }
                         }
@@ -842,7 +877,7 @@ impl ControllerCtx {
                             return Ok(());
                         }
                         let page = source.borrow().clone();
-                        telemetry::log(
+                        telemetry::log!(
                             tab,
                             "NEWWIN",
                             format_args!(
@@ -915,7 +950,7 @@ impl ControllerCtx {
                                     && openers
                                         .iter()
                                         .any(|o| shield.check_popup_domain(&uri, o)));
-                            telemetry::log(
+                            telemetry::log!(
                                 tab,
                                 "NEWWIN-DECIDE",
                                 format_args!(

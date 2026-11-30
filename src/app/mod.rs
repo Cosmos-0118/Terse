@@ -18,13 +18,12 @@ use crate::model::omnibox::{self, host_of};
 use crate::model::session::{SavedTab, Session};
 use crate::model::settings::{AppSettings, MAX_SHORTCUTS};
 use crate::model::shortcuts::Shortcut;
-use crate::model::tab::{ADBLOCK_URL, HISTORY_URL, NEW_TAB_URL, Page, Tab};
+use crate::model::tab::{HISTORY_URL, NEW_TAB_URL, Page, Tab};
 use crate::platform::clock::local_offset_secs;
 use crate::platform::gfx::Rect;
 use crate::platform::wake::Waker;
 use crate::ui::chrome::tabstrip::{self, TabStripState};
 use crate::ui::chrome::toolbar::{self, OmniboxState, ToolbarData};
-use crate::ui::pages::adblock::{self, AdblockData, AdblockState};
 use crate::ui::pages::history::{self, HistoryData, HistoryState};
 use crate::ui::pages::settings::{self, FilterStatus, SettingsData, SettingsState};
 use crate::ui::pages::newtab::Tile;
@@ -80,7 +79,6 @@ pub struct TerseApp {
     pub omni: OmniboxState,
     settings_ui: SettingsState,
     history_ui: HistoryState,
-    adblock_ui: AdblockState,
     filter_status: FilterStatus,
     init_error: Option<String>,
     pub fullscreen: bool,
@@ -134,7 +132,6 @@ impl TerseApp {
             omni: OmniboxState::default(),
             settings_ui: SettingsState::default(),
             history_ui: HistoryState::default(),
-            adblock_ui: AdblockState::default(),
             filter_status: FilterStatus::Idle,
             init_error: None,
             fullscreen: false,
@@ -286,6 +283,7 @@ impl TerseApp {
                         self.session_dirty = true;
                     }
                 }
+                WebEvent::FaviconData(uri, bytes) => self.favicons.provide(uri, bytes),
                 WebEvent::AdBlocked(id) => {
                     if let Some(tab) = self.tab_mut(id) {
                         tab.blocked += 1;
@@ -454,7 +452,6 @@ impl TerseApp {
             }
             AppAction::OpenSettings => self.open_settings(),
             AppAction::OpenHistory => self.open_internal(HISTORY_URL),
-            AppAction::OpenAdblock => self.open_internal(ADBLOCK_URL),
             AppAction::OpenNewTab(url) => {
                 let at = self.active_index() + 1;
                 self.open_tab(&url, at);
@@ -723,6 +720,10 @@ impl TerseApp {
                     filter_status: &self.filter_status,
                     top_site_count: self.session.sites.len(),
                     adding_shortcut: self.adding_shortcut,
+                    log: &self.blocklog,
+                    offset: local_offset_secs(),
+                    telemetry: self.settings.telemetry,
+                    perf_log: self.settings.perf_log,
                 },
                 &mut self.favicons,
                 &mut actions,
@@ -739,19 +740,6 @@ impl TerseApp {
                     offset: local_offset_secs(),
                 },
                 &mut self.favicons,
-                &mut actions,
-            ),
-            Page::Adblock => adblock::render(
-                ui,
-                content,
-                &mut self.adblock_ui,
-                AdblockData {
-                    log: &self.blocklog,
-                    enabled: self.shield.is_enabled(),
-                    blocked_total: self.shield.total_blocked(),
-                    rule_count: self.shield.rule_count(),
-                    offset: local_offset_secs(),
-                },
                 &mut actions,
             ),
             Page::Web => {

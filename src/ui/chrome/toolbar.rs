@@ -6,7 +6,7 @@
 use crate::platform::gfx::{Align, Color, Pt, Rect, pt};
 use crate::model::omnibox::{self, Security};
 use crate::model::settings::SearchEngine;
-use crate::model::tab::{ADBLOCK_URL, HISTORY_URL, Page, SETTINGS_URL, Tab};
+use crate::model::tab::{HISTORY_URL, Page, SETTINGS_URL, Tab};
 use crate::app::actions::AppAction;
 use crate::ui::widgets::{button, icon_button, wash};
 use crate::ui::{Ui, icons, id_of, theme};
@@ -201,7 +201,6 @@ fn address_field(
         }
         (Page::Settings, _) if !editing => icons::gear(&mut ui.g, icon_c, 13.0, theme::TEXT_DIM),
         (Page::History, _) if !editing => icons::clock(&mut ui.g, icon_c, 14.0, theme::TEXT_DIM),
-        (Page::Adblock, _) if !editing => icons::shield(&mut ui.g, icon_c, 14.0, theme::TEXT_DIM, false),
         _ => icons::search(&mut ui.g, icon_c, 14.0, theme::TEXT_DIM),
     }
 
@@ -217,7 +216,6 @@ fn address_field(
             Page::NewTab => String::new(),
             Page::Settings => SETTINGS_URL.to_string(),
             Page::History => HISTORY_URL.to_string(),
-            Page::Adblock => ADBLOCK_URL.to_string(),
             Page::Web => omnibox::display_url(&tab.url),
         };
         if shown.is_empty() {

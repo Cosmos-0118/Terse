@@ -57,8 +57,19 @@ pub fn enabled() -> bool {
     ON.load(Ordering::Relaxed)
 }
 
-/// Appends one record. Details are only formatted when telemetry is on.
-pub fn log(tab: u64, kind: &str, details: std::fmt::Arguments) {
+/// `log!(tab, kind, format_args!(..))`: appends one record. The arguments (including any calls
+/// inside `format_args!`) are only evaluated while telemetry is on, so off costs one atomic load.
+macro_rules! log {
+    ($tab:expr, $kind:expr, $details:expr $(,)?) => {
+        if $crate::engine::telemetry::enabled() {
+            $crate::engine::telemetry::write($tab, $kind, $details);
+        }
+    };
+}
+pub(crate) use log;
+
+/// Appends one record (use `log!`, which skips building the details while off).
+pub fn write(tab: u64, kind: &str, details: std::fmt::Arguments) {
     if !enabled() {
         return;
     }

@@ -22,8 +22,6 @@ pub enum AppAction {
     Stop,
     OpenSettings,
     OpenHistory,
-    /// The Ad blocking page: what the shield has stopped.
-    OpenAdblock,
     ToggleAdblock,
     /// Open the popup / follow the redirect the shield just blocked.
     AllowBlocked,

@@ -1,5 +1,5 @@
-//! Pieces shared by the History and Ad blocking pages: the scrolling pane, page header,
-//! type-to-search field, filter chips and the warning button.
+//! Pieces shared by the History page and Settings' activity log: the scrolling pane, page
+//! header, type-to-search field, filter chips and the warning button.
 
 use std::time::Duration;
 
@@ -63,7 +63,7 @@ impl Scroll {
     }
 }
 
-/// Icon badge, title and one-line description. Returns the y below the header. `reserve` keeps
+/// Accent icon, title and one-line description. Returns the y below the header. `reserve` keeps
 /// that much room free at the right for controls the caller places.
 #[allow(clippy::too_many_arguments)]
 pub fn header(
@@ -76,10 +76,8 @@ pub fn header(
     subtitle: &str,
     icon: impl FnOnce(&mut Gfx, Pt, Color),
 ) -> f32 {
-    let badge = Rect::xywh(x, y, 44.0, 44.0);
-    ui.g.fill_rect(badge, RADIUS, theme::ACCENT_STRONG.mul_alpha(0.2));
-    icon(&mut ui.g, badge.center(), theme::ACCENT);
-    let tx = x + 58.0;
+    icon(&mut ui.g, pt(x + 14.0, y + 22.0), theme::ACCENT);
+    let tx = x + 42.0;
     let tr = (x + w - reserve).max(tx + 80.0);
     ui.g.text_ex(Rect::ltrb(tx, y - 2.0, tr, y + 26.0), title, 24.0, theme::TEXT, Align::Left, true, true);
     ui.g.text_ex(Rect::ltrb(tx, y + 26.0, tr, y + 46.0), subtitle, 13.0, theme::TEXT_DIM, Align::Left, false, true);
@@ -103,7 +101,12 @@ pub fn search_field(ui: &mut Ui, id: u64, rect: Rect, text: &mut String, placeho
     let cy = rect.center().y;
     let r = rect.h() / 2.0;
     ui.g.fill_rect(rect, r, theme::FIELD);
-    ui.g.stroke_rect(rect, r, theme::ACCENT.mul_alpha(0.8), 1.5);
+    // Accent only while filtering, so an idle box doesn't read as focused.
+    if text.is_empty() {
+        ui.g.stroke_rect(rect, r, theme::BORDER, 1.0);
+    } else {
+        ui.g.stroke_rect(rect, r, theme::ACCENT.mul_alpha(0.8), 1.5);
+    }
     icons::search(&mut ui.g, pt(rect.l + 22.0, cy), 15.0, theme::TEXT_DIM);
 
     let left = rect.l + 42.0;

@@ -19,6 +19,8 @@ const MAX_BYTES: usize = 512 * 1024;
 /// Failed icons are retried after this long (network errors are often transient).
 const RETRY_AFTER: Duration = Duration::from_secs(300);
 const MAX_FAILED: usize = 256;
+const MAX_HTML: usize = 256 * 1024;
+const MAX_CANDIDATES: usize = 4;
 
 /// Straight-alpha RGBA pixels.
 pub struct Icon {
@@ -32,6 +34,7 @@ pub struct FaviconCache {
     lru: VecDeque<String>,
     in_flight: HashSet<String>,
     failed: HashMap<String, Instant>,
+    provided: HashSet<String>,
     tx: Sender<(String, Option<Icon>)>,
     rx: Receiver<(String, Option<Icon>)>,
     client: reqwest::Client,
@@ -53,6 +56,7 @@ impl FaviconCache {
             lru: VecDeque::new(),
             in_flight: HashSet::new(),
             failed: HashMap::new(),
+            provided: HashSet::new(),
             tx,
             rx,
             client,
@@ -77,7 +81,12 @@ impl FaviconCache {
                 self.failed.insert(url, Instant::now());
                 continue;
             };
-            if self.icons.len() >= MAX_ICONS
+            self.failed.remove(&url);
+            if self.icons.contains_key(&url) {
+                // Replaced (WebView2's rendering beats our download): drop the stale bitmap.
+                self.lru.retain(|u| *u != url);
+                evicted.push(url.clone());
+            } else if self.icons.len() >= MAX_ICONS
                 && let Some(oldest) = self.lru.pop_front()
             {
                 self.icons.remove(&oldest);
@@ -87,6 +96,16 @@ impl FaviconCache {
             self.lru.push_back(url);
         }
         evicted
+    }
+
+    /// Accept PNG bytes for `url` straight from the web view. Done once per URL per session.
+    pub fn provide(&mut self, url: String, bytes: Vec<u8>) {
+        if self.provided.len() >= MAX_ICONS * 4 {
+            self.provided.clear();
+        }
+        if self.provided.insert(url.clone()) {
+            provide_bytes(&self.rt, self.tx.clone(), self.waker, url, bytes);
+        }
     }
 
     /// Returns the icon if cached; otherwise starts fetching it and returns `None`.
@@ -135,15 +154,33 @@ async fn load(client: &reqwest::Client, url: &str) -> Option<Icon> {
     if let Ok(Some(icon)) = tokio::task::spawn_blocking(move || read_cached(&cached)).await {
         return Some(icon);
     }
-    let bytes = download(client, url).await?;
-    tokio::task::spawn_blocking(move || {
-        let icon = decode(&bytes)?;
-        write_cached(&path, &icon);
-        Some(icon)
+    let icon = match fetch_icon(client, url).await {
+        Some(icon) => icon,
+        None => discover(client, url).await?,
+    };
+    let rgba = icon.rgba.clone();
+    let _ = tokio::task::spawn_blocking(move || {
+        write_cached(&path, &Icon { w: ICON_PX, h: ICON_PX, rgba })
     })
-    .await
-    .ok()
-    .flatten()
+    .await;
+    Some(icon)
+}
+
+/// Store PNG bytes WebView2 rendered for `url` (replaces anything already cached for it).
+pub fn provide_bytes(
+    rt: &Handle,
+    tx: Sender<(String, Option<Icon>)>,
+    waker: Waker,
+    url: String,
+    bytes: Vec<u8>,
+) {
+    rt.spawn_blocking(move || {
+        if let Some(icon) = decode(&bytes) {
+            write_cached(&cache_path(&url), &icon);
+            let _ = tx.send((url, Some(icon)));
+            waker.wake();
+        }
+    });
 }
 
 const PX_BYTES: usize = (ICON_PX * ICON_PX * 4) as usize;
@@ -214,21 +251,136 @@ fn decode(bytes: &[u8]) -> Option<Icon> {
     })
 }
 
-async fn download(client: &reqwest::Client, url: &str) -> Option<Vec<u8>> {
+/// Fetch `url`, following redirects. With `truncate` an oversized body is cut at `max`
+/// (enough for an HTML `<head>`); otherwise it is rejected. Also returns the final URL.
+async fn download(
+    client: &reqwest::Client,
+    url: &str,
+    max: usize,
+    truncate: bool,
+) -> Option<(Vec<u8>, reqwest::Url)> {
     let mut resp = client.get(url).send().await.ok()?;
     if !resp.status().is_success() {
         return None;
     }
-    if resp.content_length().is_some_and(|n| n > MAX_BYTES as u64) {
+    if !truncate && resp.content_length().is_some_and(|n| n > max as u64) {
         return None;
     }
+    let final_url = resp.url().clone();
     // Stream with a hard cap instead of buffering an arbitrarily large body.
     let mut bytes: Vec<u8> = Vec::new();
     while let Some(chunk) = resp.chunk().await.ok()? {
-        if bytes.len() + chunk.len() > MAX_BYTES {
+        if bytes.len() + chunk.len() > max {
+            if truncate {
+                let room = max - bytes.len();
+                bytes.extend_from_slice(&chunk[..room]);
+                break;
+            }
             return None;
         }
         bytes.extend_from_slice(&chunk);
     }
-    Some(bytes)
+    Some((bytes, final_url))
+}
+
+/// Download and decode one icon candidate.
+async fn fetch_icon(client: &reqwest::Client, url: &str) -> Option<Icon> {
+    let (bytes, _) = download(client, url, MAX_BYTES, false).await?;
+    tokio::task::spawn_blocking(move || decode(&bytes)).await.ok().flatten()
+}
+
+/// The icon URL didn't work (404, SVG, soft-404 HTML...): try the site's `/favicon.ico`, then
+/// whatever its home page declares with `<link rel="icon">` / `apple-touch-icon`.
+async fn discover(client: &reqwest::Client, url: &str) -> Option<Icon> {
+    let origin = reqwest::Url::parse(url).ok()?.join("/").ok()?;
+    let default = origin.join("/favicon.ico").ok()?;
+    if default.as_str() != url
+        && let Some(icon) = fetch_icon(client, default.as_str()).await
+    {
+        return Some(icon);
+    }
+    let (html, base) = download(client, origin.as_str(), MAX_HTML, true).await?;
+    for link in icon_links(&String::from_utf8_lossy(&html), &base)
+        .into_iter()
+        .filter(|l| l.as_str() != url && *l != default)
+        .take(MAX_CANDIDATES)
+    {
+        if let Some(icon) = fetch_icon(client, link.as_str()).await {
+            return Some(icon);
+        }
+    }
+    None
+}
+
+/// Icon links declared in `html`, best first. SVG is skipped (not decodable here).
+fn icon_links(html: &str, base: &reqwest::Url) -> Vec<reqwest::Url> {
+    let lower = html.to_ascii_lowercase();
+    let mut found: Vec<(u8, reqwest::Url)> = Vec::new();
+    let mut from = 0;
+    while let Some(p) = lower[from..].find("<link") {
+        let start = from + p;
+        let end = lower[start..].find('>').map_or(lower.len(), |e| start + e);
+        from = end.max(start + 5);
+        let tag = &html[start..end];
+        let tag_lower = &lower[start..end];
+        let Some(rel) = attr(tag, tag_lower, "rel") else { continue };
+        let rel = rel.to_ascii_lowercase();
+        let rank = if rel.split_whitespace().any(|r| r == "icon") {
+            0
+        } else if rel.contains("apple-touch-icon") {
+            1
+        } else {
+            continue;
+        };
+        let Some(href) = attr(tag, tag_lower, "href") else { continue };
+        let Ok(url) = base.join(href.trim()) else { continue };
+        if !matches!(url.scheme(), "http" | "https") || url.path().to_ascii_lowercase().ends_with(".svg")
+        {
+            continue;
+        }
+        if !found.iter().any(|(_, u)| *u == url) {
+            found.push((rank, url));
+        }
+    }
+    found.sort_by_key(|(rank, _)| *rank);
+    found.into_iter().map(|(_, u)| u).collect()
+}
+
+/// Value of attribute `name` in one HTML tag (quoted or bare).
+fn attr<'a>(tag: &'a str, tag_lower: &str, name: &str) -> Option<&'a str> {
+    let mut from = 0;
+    while let Some(p) = tag_lower[from..].find(name) {
+        let i = from + p;
+        from = i + name.len();
+        let before_ok = i > 0 && tag_lower.as_bytes()[i - 1].is_ascii_whitespace();
+        let rest = tag[from..].trim_start();
+        if !before_ok || !rest.starts_with('=') {
+            continue;
+        }
+        let rest = rest[1..].trim_start();
+        return match rest.chars().next()? {
+            q @ ('"' | '\'') => rest[1..].split(q).next(),
+            _ => rest
+                .split_whitespace()
+                .next()
+                .map(|v| if v.len() > 1 { v.trim_end_matches('/') } else { v }),
+        };
+    }
+    None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn finds_icon_links_best_first_and_skips_svg() {
+        let html = r#"<head><LINK rel="apple-touch-icon" href="/touch.png">
+            <link href='/a.svg' rel="icon" type="image/svg+xml">
+            <link rel="shortcut icon" href=/fav.ico>
+            <link rel="stylesheet" href="/x.css"></head>"#;
+        let base = reqwest::Url::parse("https://example.com/").unwrap();
+        let got: Vec<_> = icon_links(html, &base).iter().map(|u| u.to_string()).collect();
+        assert_eq!(got, ["https://example.com/fav.ico", "https://example.com/touch.png"]);
+    }
 }
