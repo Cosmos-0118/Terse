@@ -1,5 +1,6 @@
 //! Address bar input handling: decide whether text is a URL or a search, and format URLs for display.
 
+use super::autocomplete::find_bang_by_tag;
 use super::settings::SearchEngine;
 use super::tab::{
     BLOCKED_URL, BOOKMARKS_URL, CUSTOMIZE_URL, DIAGNOSTICS_URL, DOWNLOADS_URL, EDITOR_URL, HISTORY_URL,
@@ -49,6 +50,13 @@ pub fn resolve_input(raw: &str, engine: SearchEngine) -> Option<String> {
             return Some(EDITOR_URL.to_string());
         }
         _ => {}
+    }
+    if q.starts_with('!') {
+        let mut parts = q.splitn(2, char::is_whitespace);
+        let head = parts.next().unwrap_or("");
+        if let Some(bang) = find_bang_by_tag(head) {
+            return Some(bang.search_url(parts.next().unwrap_or("")));
+        }
     }
     if looks_like_url(q) {
         Some(normalize_url(q))
@@ -210,6 +218,20 @@ mod tests {
         assert_eq!(resolve_input("about:settings", e).unwrap(), SETTINGS_URL);
         assert_eq!(resolve_input("terse://downloads", e).unwrap(), DOWNLOADS_URL);
         assert!(resolve_input("   ", e).is_none());
+    }
+
+    #[test]
+    fn resolves_bangs() {
+        let e = SearchEngine::DuckDuckGo;
+        assert_eq!(
+            resolve_input("!g rust lang", e).unwrap(),
+            "https://www.google.com/search?q=rust%20lang"
+        );
+        assert_eq!(resolve_input("!g", e).unwrap(), "https://google.com");
+        assert_eq!(
+            resolve_input("!notabang foo", e).unwrap(),
+            "https://duckduckgo.com/?q=%21notabang%20foo"
+        );
     }
     #[test]
     fn formats_display_urls() {
