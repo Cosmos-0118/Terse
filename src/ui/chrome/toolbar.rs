@@ -9,7 +9,9 @@ use crate::app::actions::AppAction;
 use crate::model::downloads::DownloadSummary;
 use crate::model::omnibox::{self, Security};
 use crate::model::settings::SearchEngine;
-use crate::model::tab::{DOWNLOADS_URL, EDITOR_URL, HISTORY_URL, Page, SETTINGS_URL, Tab};
+use crate::model::tab::{
+    BOOKMARKS_URL, DOWNLOADS_URL, EDITOR_URL, HISTORY_URL, Page, SETTINGS_URL, Tab,
+};
 use crate::platform::gfx::{Align, Color, Pt, Rect, pt};
 use crate::ui::widgets::{button, icon_button, wash};
 use crate::ui::{Ui, icons, id_of, theme};
@@ -49,6 +51,8 @@ pub struct ToolbarData<'a> {
     pub downloads: DownloadSummary,
     /// A download finished recently and the user hasn't opened `terse://downloads` yet.
     pub download_done_badge: bool,
+    /// Whether the active tab's URL is currently bookmarked.
+    pub bookmarked: bool,
 }
 
 pub fn render(
@@ -215,12 +219,18 @@ fn address_field(
     let tab = data.tab;
     let page = tab.page();
     let editing = omni.editing;
-    let show_zoom = page == Page::Web && !editing && tab.is_zoomed() && rect.w() >= 180.0;
+    let show_star = page == Page::Web && !editing && rect.w() >= 160.0;
+    let star_rect = show_star.then(|| Rect::center_size(pt(rect.r - 17.0, rect.center().y), 24.0, 24.0));
+    let star_id = id_of("tb-star");
+    let star_resp = star_rect.map(|r| ui.interact(star_id, r));
+
+    let show_zoom = page == Page::Web && !editing && tab.is_zoomed() && rect.w() >= 210.0;
     let zoom_layout = show_zoom.then(|| {
         let label = format!("{}%", tab.zoom_percent());
         let w = (ui.g.measure(&label, 11.5, false) + 14.0).max(40.0);
         let h = 22.0;
-        let r = Rect::xywh(rect.r - 6.0 - w, rect.center().y - h / 2.0, w, h);
+        let right = star_rect.map_or(rect.r - 6.0, |sr| sr.l - 4.0);
+        let r = Rect::xywh(right - w, rect.center().y - h / 2.0, w, h);
         (label, r)
     });
     let zoom_id = id_of("tb-zoom");
@@ -228,14 +238,14 @@ fn address_field(
 
     let id = id_of("tb-omnibox");
     let resp = ui.interact(id, rect);
-    let zoom_hovered = zoom_resp.is_some_and(|r| r.hovered);
-    let h = ui.anim(id, ((resp.hovered && !zoom_hovered) || editing) as u8 as f32, 0.14);
+    let inner_hovered = zoom_resp.is_some_and(|r| r.hovered) || star_resp.is_some_and(|r| r.hovered);
+    let h = ui.anim(id, ((resp.hovered && !inner_hovered) || editing) as u8 as f32, 0.14);
 
     ui.g.fill_rect(rect, FIELD_H / 2.0, theme::field().lerp(theme::field_hover(), h));
     if editing {
         ui.g.stroke_rect(rect, FIELD_H / 2.0, theme::accent(), 1.5);
     }
-    if resp.clicked && !editing && !zoom_hovered {
+    if resp.clicked && !editing && !inner_hovered {
         actions.push(AppAction::BeginEdit);
     }
 
@@ -262,12 +272,15 @@ fn address_field(
         (Page::Settings, _) if !editing => icons::gear(&mut ui.g, icon_c, 13.0, theme::text_dim()),
         (Page::History, _) if !editing => icons::clock(&mut ui.g, icon_c, 14.0, theme::text_dim()),
         (Page::Downloads, _) if !editing => icons::download(&mut ui.g, icon_c, 14.0, theme::text_dim()),
+        (Page::Bookmarks, _) if !editing => icons::star(&mut ui.g, icon_c, 14.0, theme::text_dim(), true),
         _ => icons::search(&mut ui.g, icon_c, 14.0, theme::text_dim()),
     }
 
     let text_right = zoom_layout
         .as_ref()
-        .map_or(rect.r - 14.0, |(_, r)| r.l - 8.0);
+        .map(|(_, r)| r.l - 8.0)
+        .or_else(|| star_rect.map(|sr| sr.l - 6.0))
+        .unwrap_or(rect.r - 14.0);
     let text_rect = Rect::ltrb(text_left, rect.t, text_right, rect.b);
     omni.text_rect = Rect::ltrb(
         text_left,
@@ -281,6 +294,7 @@ fn address_field(
             Page::Settings => SETTINGS_URL.to_string(),
             Page::History => HISTORY_URL.to_string(),
             Page::Downloads => DOWNLOADS_URL.to_string(),
+            Page::Bookmarks => BOOKMARKS_URL.to_string(),
             Page::Editor => EDITOR_URL.to_string(),
             Page::Web => omnibox::display_url(&tab.url),
         };
@@ -302,6 +316,30 @@ fn address_field(
         ui.tooltip(zoom_id, zrect, "Reset zoom (Ctrl+0)");
         if zresp.clicked {
             actions.push(AppAction::ResetZoom);
+        }
+    }
+    if let (Some(srect), Some(sresp)) = (star_rect, star_resp) {
+        let (sh, sp) = ui.hover_press(star_id, &sresp);
+        if sh > 0.0 {
+            ui.g.fill_circle(srect.center(), 12.0, wash(sh, sp));
+        }
+        let col = if data.bookmarked {
+            theme::accent()
+        } else {
+            theme::text_dim().lerp(theme::text(), sh)
+        };
+        icons::star(&mut ui.g, srect.center(), 14.0, col, data.bookmarked);
+        ui.tooltip(
+            star_id,
+            srect,
+            if data.bookmarked {
+                "Remove bookmark (Ctrl+D)"
+            } else {
+                "Bookmark this tab (Ctrl+D)"
+            },
+        );
+        if sresp.clicked {
+            actions.push(AppAction::ToggleBookmark);
         }
     }
 }

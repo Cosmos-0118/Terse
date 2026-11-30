@@ -28,11 +28,16 @@ impl TerseApp {
         self.tabs.iter_mut().find(|t| t.id == id)
     }
 
+    pub(super) fn pinned_count(&self) -> usize {
+        self.tabs.iter().take_while(|t| t.pinned).count()
+    }
+
     /// Insert a tab at `index`, select it, and start loading it.
     pub(super) fn open_tab(&mut self, url: &str, index: usize) -> u64 {
         let id = self.alloc_id();
         let tab = Tab::new(id, url);
-        self.tabs.insert(index.min(self.tabs.len()), tab);
+        let at = index.max(self.pinned_count()).min(self.tabs.len());
+        self.tabs.insert(at, tab);
         self.select(id);
         if Page::of(url) == Page::NewTab {
             self.begin_edit();
@@ -48,7 +53,11 @@ impl TerseApp {
         tab.popup = true;
         tab.loading = true;
         tab.load.start();
-        let at = self.index_of(opener).map_or(self.tabs.len(), |i| i + 1);
+        let at = self
+            .index_of(opener)
+            .map_or(self.tabs.len(), |i| i + 1)
+            .max(self.pinned_count())
+            .min(self.tabs.len());
         self.tabs.insert(at, tab);
         self.select(id);
         self.session_dirty = true;
@@ -75,6 +84,14 @@ impl TerseApp {
         }
     }
 
+    /// Close `id` unless it is pinned (protects pinned tabs from accidental Ctrl+W).
+    pub(super) fn close_tab_guarded(&mut self, id: u64) {
+        if self.tabs.iter().any(|t| t.id == id && t.pinned) {
+            return;
+        }
+        self.close_tab(id);
+    }
+
     pub(super) fn close_tab(&mut self, id: u64) {
         let Some(idx) = self.index_of(id) else { return };
         let tab = self.tabs.remove(idx);
@@ -84,6 +101,7 @@ impl TerseApp {
                 url: tab.url,
                 title: tab.title,
                 favicon_url: tab.favicon_url,
+                pinned: false,
             });
             if self.closed.len() > MAX_CLOSED_TABS {
                 self.closed.remove(0);
@@ -100,10 +118,79 @@ impl TerseApp {
         }
     }
 
+    pub(super) fn close_other_tabs(&mut self, keep_id: u64) {
+        let victims: Vec<u64> = self
+            .tabs
+            .iter()
+            .filter(|t| t.id != keep_id && !t.pinned)
+            .map(|t| t.id)
+            .collect();
+        for vid in victims {
+            self.close_tab(vid);
+        }
+        if self.index_of(keep_id).is_some() {
+            self.select(keep_id);
+        }
+    }
+
+    pub(super) fn close_tabs_to_right(&mut self, id: u64) {
+        let Some(idx) = self.index_of(id) else { return };
+        let victims: Vec<u64> = self.tabs[idx + 1..]
+            .iter()
+            .filter(|t| !t.pinned)
+            .map(|t| t.id)
+            .collect();
+        for vid in victims {
+            self.close_tab(vid);
+        }
+    }
+
+    pub(super) fn reopen_closed_tab(&mut self) {
+        if let Some(saved) = self.closed.pop() {
+            let at = self.active_index() + 1;
+            let id = self.open_tab(&saved.url, at);
+            if let Some(tab) = self.tab_mut(id) {
+                tab.title = saved.title;
+                tab.favicon_url = saved.favicon_url;
+            }
+        }
+    }
+
+    pub(super) fn toggle_pin_tab(&mut self, id: u64) {
+        let Some(idx) = self.index_of(id) else { return };
+        let pinned_before = self.pinned_count();
+        let mut tab = self.tabs.remove(idx);
+        tab.pinned = !tab.pinned;
+        let dest = if tab.pinned {
+            pinned_before.min(self.tabs.len())
+        } else {
+            pinned_before.saturating_sub(1).min(self.tabs.len())
+        };
+        self.tabs.insert(dest, tab);
+        self.session_dirty = true;
+    }
+
+    pub(super) fn reload_tab(&mut self, id: u64) {
+        if let Some(t) = self.tab_mut(id)
+            && t.page() == Page::Web
+        {
+            t.loading = true;
+            t.load.start();
+            self.webview.reload(id);
+        }
+    }
+
     pub(super) fn move_tab(&mut self, id: u64, to: usize) {
         if let Some(from) = self.index_of(id) {
+            let pinned_count = self.pinned_count();
+            let is_pinned = self.tabs[from].pinned;
             let tab = self.tabs.remove(from);
-            self.tabs.insert(to.min(self.tabs.len()), tab);
+            let clamped = if is_pinned {
+                to.min(pinned_count.saturating_sub(1))
+            } else {
+                to.max(pinned_count).min(self.tabs.len())
+            };
+            self.tabs.insert(clamped, tab);
             self.session_dirty = true;
         }
     }
@@ -237,16 +324,13 @@ impl TerseApp {
     }
 
     pub(super) fn duplicate_active_tab(&mut self) {
-        let Some(url) = self
-            .tabs
-            .iter()
-            .find(|t| t.id == self.active)
-            .map(|t| t.url.clone())
-        else {
-            return;
-        };
-        let at = self.active_index() + 1;
-        self.open_tab(&url, at);
+        self.duplicate_tab(self.active);
+    }
+
+    pub(super) fn duplicate_tab(&mut self, id: u64) {
+        let Some(idx) = self.index_of(id) else { return };
+        let url = self.tabs[idx].url.clone();
+        self.open_tab(&url, idx + 1);
     }
 
     /// Show an internal page (settings, history, ...): reuse its tab if it is already open.

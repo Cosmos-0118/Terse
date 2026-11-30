@@ -24,6 +24,8 @@ pub struct SavedTab {
     pub url: String,
     pub title: String,
     pub favicon_url: Option<String>,
+    #[serde(default)]
+    pub pinned: bool,
 }
 
 /// Open tabs + frequently visited sites, persisted between runs.

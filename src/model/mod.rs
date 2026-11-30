@@ -1,6 +1,7 @@
 //! Pure browser data and rules. Nothing here touches Win32, Direct2D or WebView2.
 
 pub mod blocklog;
+pub mod bookmarks;
 pub mod datetime;
 pub mod downloads;
 pub mod history;

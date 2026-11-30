@@ -6,6 +6,7 @@ pub const NEW_TAB_URL: &str = "terse://newtab";
 pub const SETTINGS_URL: &str = "terse://settings";
 pub const HISTORY_URL: &str = "terse://history";
 pub const DOWNLOADS_URL: &str = "terse://downloads";
+pub const BOOKMARKS_URL: &str = "terse://bookmarks";
 /// Settings opened on Privacy and security (ad blocking and the activity log).
 pub const PRIVACY_URL: &str = "terse://settings/privacy";
 pub const EDITOR_URL: &str = "terse://editor";
@@ -23,6 +24,7 @@ pub enum Page {
     Settings,
     History,
     Downloads,
+    Bookmarks,
     /// The Start Page theme editor (shown by the shared Start Page web view).
     Editor,
     Web,
@@ -36,6 +38,7 @@ impl Page {
             u if LEGACY_SETTINGS_URLS.contains(&u) => Page::Settings,
             HISTORY_URL => Page::History,
             DOWNLOADS_URL => Page::Downloads,
+            BOOKMARKS_URL => Page::Bookmarks,
             EDITOR_URL => Page::Editor,
             _ => Page::Web,
         }
@@ -211,6 +214,7 @@ pub struct Tab {
     pub blocked: u64,
     /// Opened by a page with `window.open`; stays a web page even while it is `about:blank`.
     pub popup: bool,
+    pub pinned: bool,
     pub playing_audio: bool,
     pub muted: bool,
     pub zoom: f64,
@@ -233,6 +237,7 @@ impl Tab {
             favicon_url: None,
             blocked: 0,
             popup: false,
+            pinned: false,
             playing_audio: false,
             muted: false,
             zoom: 1.0,
@@ -253,6 +258,7 @@ impl Tab {
             Page::Settings => "Settings".to_string(),
             Page::History => "History".to_string(),
             Page::Downloads => "Downloads".to_string(),
+            Page::Bookmarks => "Bookmarks".to_string(),
             Page::Editor => "Edit theme".to_string(),
             Page::Web => host_of(&self.url).unwrap_or_else(|| self.url.clone()),
         }
@@ -291,6 +297,7 @@ mod tests {
         assert_eq!(Page::of(SETTINGS_URL), Page::Settings);
         assert_eq!(Page::of(HISTORY_URL), Page::History);
         assert_eq!(Page::of(DOWNLOADS_URL), Page::Downloads);
+        assert_eq!(Page::of(BOOKMARKS_URL), Page::Bookmarks);
         assert_eq!(Page::of(PRIVACY_URL), Page::Settings);
         assert_eq!(Page::of("terse://adblock"), Page::Settings);
         assert_eq!(Page::of(DIAGNOSTICS_URL), Page::Settings);

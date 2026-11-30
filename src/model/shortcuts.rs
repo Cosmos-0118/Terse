@@ -22,6 +22,9 @@ pub enum Shortcut {
     OpenSettings,
     OpenHistory,
     OpenDownloads,
+    OpenBookmarks,
+    ToggleBookmark,
+    ToggleBookmarksBar,
     /// Ctrl+Shift+Alt+R: drop every Start Page and top-bar customization.
     ResetCustomization,
 }
@@ -64,6 +67,9 @@ pub fn from_virtual_key(vk: u32, ctrl: bool, shift: bool, alt: bool) -> Option<S
         _ if vk == VK_PRIOR && !shift => Some(Shortcut::PrevTab),
         _ if vk == VK_OEM_COMMA && !shift => Some(Shortcut::OpenSettings),
         _ if letter(b'M') && !shift => Some(Shortcut::ToggleMute),
+        _ if letter(b'D') && !shift => Some(Shortcut::ToggleBookmark),
+        _ if letter(b'B') && shift => Some(Shortcut::ToggleBookmarksBar),
+        _ if letter(b'O') && shift => Some(Shortcut::OpenBookmarks),
         _ if letter(b'H') && !shift => Some(Shortcut::OpenHistory),
         _ if letter(b'J') && !shift => Some(Shortcut::OpenDownloads),
         _ if (b'1' as u32..=b'8' as u32).contains(&vk) && !shift => {
@@ -151,6 +157,18 @@ mod tests {
         assert_eq!(
             from_virtual_key(b'C' as u32, true, true, false),
             Some(Shortcut::CopyUrl)
+        );
+        assert_eq!(
+            from_virtual_key(b'D' as u32, true, false, false),
+            Some(Shortcut::ToggleBookmark)
+        );
+        assert_eq!(
+            from_virtual_key(b'B' as u32, true, true, false),
+            Some(Shortcut::ToggleBookmarksBar)
+        );
+        assert_eq!(
+            from_virtual_key(b'O' as u32, true, true, false),
+            Some(Shortcut::OpenBookmarks)
         );
         assert_eq!(from_virtual_key(b'T' as u32, false, false, false), None);
         assert_eq!(from_virtual_key(b'C' as u32, true, false, false), None);

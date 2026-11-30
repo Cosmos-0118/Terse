@@ -16,6 +16,7 @@ pub const HEIGHT: f32 = 40.0;
 const TAB_H: f32 = 34.0;
 const MAX_W: f32 = 240.0;
 const MIN_W: f32 = 40.0;
+const PINNED_W: f32 = 40.0;
 const NEW_BTN: f32 = 28.0;
 /// Width of each window caption button (minimize / maximize / close).
 pub const CAPTION_W: f32 = 46.0;
@@ -44,8 +45,14 @@ pub fn render(
     let left = full.l + 8.0;
     let captions_left = full.r - 3.0 * CAPTION_W;
     let avail = (captions_left - left - 8.0 - NEW_BTN - 8.0 - DRAG_MIN).max(MIN_W);
-    let n = tabs.len().max(1);
-    let tab_w = (avail / n as f32).clamp(MIN_W, MAX_W);
+    let pinned_count = tabs.iter().take_while(|t| t.pinned).count();
+    let normal_count = tabs.len().saturating_sub(pinned_count);
+    let pinned_total = pinned_count as f32 * PINNED_W;
+    let tab_w = if normal_count > 0 {
+        ((avail - pinned_total).max(MIN_W) / normal_count as f32).clamp(MIN_W, MAX_W)
+    } else {
+        MAX_W
+    };
     let top = full.b - TAB_H;
     // Shared vertical centre for tab content, the new-tab button and caption glyphs.
     let line_y = (top + TAB_H / 2.0 - 1.0).round();
@@ -67,15 +74,28 @@ pub fn render(
         .iter()
         .enumerate()
         .map(|(i, tab)| {
-            let mut x = left + i as f32 * tab_w;
+            let (mut x, w) = if tab.pinned {
+                let base = left + i as f32 * PINNED_W;
+                (base, PINNED_W)
+            } else {
+                let base = left + pinned_total + (i - pinned_count) as f32 * tab_w;
+                (base, tab_w)
+            };
             if let Some((id, grab)) = state.drag
                 && id == tab.id
             {
-                x = (mouse.x - grab).clamp(left, left + (n - 1) as f32 * tab_w);
+                if tab.pinned {
+                    let max_x = left + pinned_count.saturating_sub(1) as f32 * PINNED_W;
+                    x = (mouse.x - grab).clamp(left, max_x);
+                } else {
+                    let min_x = left + pinned_total;
+                    let max_x = min_x + normal_count.saturating_sub(1) as f32 * tab_w;
+                    x = (mouse.x - grab).clamp(min_x, max_x);
+                }
             }
             Item {
                 tab,
-                rect: Rect::xywh(x, top, tab_w, TAB_H),
+                rect: Rect::xywh(x, top, w, TAB_H),
                 index: i,
             }
         })
@@ -90,13 +110,14 @@ pub fn render(
             .is_some_and(|it| it.tab.id == active || over(it.rect))
     };
 
-    // Separators between quiet tabs.
-    for idx in 1..items.len() {
-        if !lit(idx) && !lit(idx - 1) && state.drag.is_none() {
-            let x = left + idx as f32 * tab_w;
+    // Separators between quiet tabs (and a stronger boundary after pinned tabs).
+    for (idx, item) in items.iter().enumerate().skip(1) {
+        let pin_boundary = idx == pinned_count && pinned_count > 0 && normal_count > 0;
+        if (!lit(idx) && !lit(idx - 1) && state.drag.is_none()) || pin_boundary {
+            let x = item.rect.l;
             ui.g.line(
-                pt(x, top + 10.0),
-                pt(x, top + TAB_H - 10.0),
+                pt(x, top + if pin_boundary { 7.0 } else { 10.0 }),
+                pt(x, top + TAB_H - if pin_boundary { 7.0 } else { 10.0 }),
                 theme::divider(),
                 1.0,
             );
@@ -128,10 +149,11 @@ pub fn render(
         }
 
         let cy = line_y;
-        let show_close = active_tab || hovered || tab_w >= 110.0;
-        let compact = tab_w < 64.0;
+        let w = rect.w();
+        let show_close = active_tab || hovered || w >= 110.0;
+        let compact = tab.pinned || w < 64.0;
         let has_audio = tab.page() == Page::Web && (tab.playing_audio || tab.muted);
-        let has_close = show_close && !(compact && !active_tab);
+        let has_close = !tab.pinned && show_close && !(compact && !active_tab);
         let icon_c = if compact && !has_close {
             pt(rect.center().x, cy)
         } else {
@@ -194,6 +216,7 @@ pub fn render(
                     Page::Settings => icons::gear(&mut ui.g, icon_c, 14.0, theme::text_dim()),
                     Page::History => icons::clock(&mut ui.g, icon_c, 14.0, theme::text_dim()),
                     Page::Downloads => icons::download(&mut ui.g, icon_c, 14.0, theme::text_dim()),
+                    Page::Bookmarks => icons::star(&mut ui.g, icon_c, 14.0, theme::text_dim(), true),
                     Page::Editor => icons::pencil(&mut ui.g, icon_c, 14.0, theme::text_dim()),
                     Page::Web => {
                         let icon = tab.favicon_url.as_deref().and_then(|u| favicons.get(u).map(|i| (u, i)));
@@ -255,7 +278,12 @@ pub fn render(
 
         // Interaction.
         let resp = ui.interact(tab_id, rect);
-        if close_clicked || resp.middle_clicked {
+        if resp.right_clicked {
+            actions.push(AppAction::TabContextMenu {
+                id: tab.id,
+                pos: ui.input.mouse,
+            });
+        } else if close_clicked || (resp.middle_clicked && !tab.pinned) {
             actions.push(AppAction::CloseTab(tab.id));
         } else if mute_clicked {
             actions.push(AppAction::ToggleMuteTab(tab.id));
@@ -266,10 +294,20 @@ pub fn render(
             state.drag = Some((tab.id, mouse.x - rect.l));
         }
         if dragging {
-            // Slot the dragged tab into whichever position it now overlaps most.
+            // Slot the dragged tab into whichever position it now overlaps most (within its zone).
             let (_, grab) = state.drag.unwrap();
-            let to = (((mouse.x - grab + tab_w / 2.0 - left) / tab_w).floor().max(0.0) as usize)
-                .min(n - 1);
+            let to = if tab.pinned {
+                (((mouse.x - grab + PINNED_W / 2.0 - left) / PINNED_W)
+                    .floor()
+                    .max(0.0) as usize)
+                    .min(pinned_count.saturating_sub(1))
+            } else {
+                let rel = (((mouse.x - grab + tab_w / 2.0 - (left + pinned_total)) / tab_w)
+                    .floor()
+                    .max(0.0) as usize)
+                    .min(normal_count.saturating_sub(1));
+                pinned_count + rel
+            };
             if to != index {
                 actions.push(AppAction::MoveTab { id: tab.id, to });
             }
@@ -279,7 +317,7 @@ pub fn render(
     ui.g.pop_clip();
 
     // New-tab button right after the last tab.
-    let plus_x = left + n as f32 * tab_w + 4.0;
+    let plus_x = left + pinned_total + normal_count as f32 * tab_w + 4.0;
     let plus_rect = Rect::center_size(pt(plus_x + NEW_BTN / 2.0, line_y), NEW_BTN, NEW_BTN);
     if crate::ui::widgets::icon_button(ui, id_of("new-tab"), plus_rect, true, |g, c, col| {
         icons::plus(g, c, 11.0, col)

@@ -78,6 +78,8 @@ enum Section {
     History,
     /// Not a pane: opens the Downloads page in its own tab.
     Downloads,
+    /// Not a pane: opens the Bookmarks page in its own tab.
+    Bookmarks,
     /// Opt-in engine features: casting and GPU rasterization.
     System,
     /// Opt-in logging switches and where log files go.
@@ -88,13 +90,14 @@ enum Section {
 
 impl Section {
     /// Sidebar order; consecutive sections with the same [`Section::group`] share a heading.
-    const ALL: [Section; 12] = [
+    const ALL: [Section; 13] = [
         Section::Search,
         Section::Startup,
         Section::Appearance,
         Section::NewTab,
         Section::Customize,
         Section::Privacy,
+        Section::Bookmarks,
         Section::History,
         Section::Downloads,
         Section::System,
@@ -112,6 +115,7 @@ impl Section {
             Section::Customize => "Customize",
             Section::History => "History",
             Section::Downloads => "Downloads",
+            Section::Bookmarks => "Bookmarks",
             Section::System => "System",
             Section::Diagnostics => "Diagnostics",
             Section::Shortcuts => "Keyboard shortcuts",
@@ -130,6 +134,7 @@ impl Section {
             Section::Diagnostics => "Off by default. While a switch is off, nothing is measured, collected or written.",
             Section::History => "",
             Section::Downloads => "",
+            Section::Bookmarks => "",
             Section::Shortcuts => "Keys you can press anywhere in Terse.",
             Section::About => "A small browser built for speed and quiet.",
         }
@@ -139,7 +144,7 @@ impl Section {
         match self {
             Section::Search | Section::Startup => "General",
             Section::Appearance | Section::NewTab | Section::Customize => "Look and feel",
-            Section::Privacy | Section::History | Section::Downloads => "Privacy and data",
+            Section::Privacy | Section::Bookmarks | Section::History | Section::Downloads => "Privacy and data",
             Section::System | Section::Diagnostics => "Advanced",
             Section::Shortcuts | Section::About => "Help",
         }
@@ -150,6 +155,7 @@ impl Section {
         match self {
             Section::History => Some(AppAction::OpenHistory),
             Section::Downloads => Some(AppAction::OpenDownloads),
+            Section::Bookmarks => Some(AppAction::OpenBookmarks),
             _ => None,
         }
     }
@@ -163,6 +169,7 @@ impl Section {
             Section::Customize => icons::pencil(g, c, s, col),
             Section::History => icons::clock(g, c, s, col),
             Section::Downloads => icons::download(g, c, s, col),
+            Section::Bookmarks => icons::star(g, c, s, col, false),
             Section::System => icons::gear(g, c, s, col),
             Section::Diagnostics => icons::activity(g, c, s, col),
             Section::Shortcuts => icons::keyboard(g, c, s, col),
@@ -249,6 +256,9 @@ const SHORTCUTS: &[(&str, &[Shortcut])] = &[
         &[
             ("History", &[&["Ctrl", "H"]]),
             ("Downloads", &[&["Ctrl", "J"]]),
+            ("Bookmark this tab", &[&["Ctrl", "D"]]),
+            ("Toggle bookmarks bar", &[&["Ctrl", "Shift", "B"]]),
+            ("Bookmarks manager", &[&["Ctrl", "Shift", "O"]]),
             ("Developer tools", &[&["F12"]]),
         ],
     ),
@@ -352,7 +362,7 @@ pub fn render(
         Section::About => about_section(ui, &mut c),
         Section::System => system_section(ui, &mut c, &data, actions),
         Section::Diagnostics => diagnostics_section(ui, &mut c, state, &data, actions),
-        Section::History | Section::Downloads => {}
+        Section::History | Section::Downloads | Section::Bookmarks => {}
     }
     state.content_h = c.y - top + 2.0 * TOP_PAD;
 
@@ -501,13 +511,27 @@ fn appearance_section(ui: &mut Ui, c: &mut Col, data: &SettingsData<'_>, actions
     }
     c.y += themes.len().div_ceil(cols) as f32 * (tile_h + gap) - gap;
 
-    group(ui, c, "Websites", "");
+    group(ui, c, "Toolbar & websites", "");
     let s = data.settings;
-    let card = list_card(ui, c, &[ROW_H], false);
+    let card = list_card(ui, c, &[ROW_H, ROW_H], false);
     switch_row(
         ui,
         c,
         card.rows[0],
+        &Switch {
+            title: "Show bookmarks bar",
+            desc: "Keep saved bookmarks and folders in a slim bar under the address bar (Ctrl+Shift+B)",
+            id: "bookmarks-bar-toggle",
+            on: s.show_bookmarks_bar,
+            action: AppAction::SetShowBookmarksBar(!s.show_bookmarks_bar),
+            badge: None,
+        },
+        actions,
+    );
+    switch_row(
+        ui,
+        c,
+        card.rows[1],
         &Switch {
             title: "Darken websites",
             desc: "Show sites that have no dark theme of their own in dark colours",

@@ -14,18 +14,21 @@ use crate::engine::adblock::AdblockShield;
 use crate::engine::favicon::FaviconCache;
 use crate::engine::webview::{PhysicalRect, StartView, WebEvent, WebViewHost};
 use crate::model::blocklog::{self, BlockEntry, BlockLog};
+use crate::model::bookmarks::Bookmarks;
 use crate::model::downloads::{DownloadState, Downloads, default_downloads_dir};
 use crate::model::history::{History, now_secs};
 use crate::model::omnibox::{self, host_of};
 use crate::model::session::{SavedTab, Session};
 use crate::model::settings::{AppSettings, EngineFlags, MAX_SHORTCUTS};
 use crate::model::shortcuts::Shortcut;
-use crate::model::tab::{DOWNLOADS_URL, HISTORY_URL, NEW_TAB_URL, Page, Tab};
+use crate::model::tab::{BOOKMARKS_URL, DOWNLOADS_URL, HISTORY_URL, NEW_TAB_URL, Page, Tab};
 use crate::platform::clock::local_offset_secs;
-use crate::platform::gfx::Rect;
+use crate::platform::gfx::{Pt, Rect};
 use crate::platform::wake::Waker;
+use crate::ui::chrome::bookmarks_bar;
 use crate::ui::chrome::tabstrip::{self, TabStripState};
 use crate::ui::chrome::toolbar::{self, OmniboxState, ToolbarData};
+use crate::ui::pages::bookmarks::{self, BookmarksData, BookmarksState};
 use crate::ui::pages::downloads::{self, DownloadsData, DownloadsState};
 use crate::ui::pages::history::{self, HistoryData, HistoryState};
 use crate::ui::pages::newtab::Tile;
@@ -33,7 +36,7 @@ use crate::ui::pages::settings::{self, FilterStatus, SettingsData, SettingsState
 use crate::ui::pages::{error, newtab};
 use crate::ui::{Ui, theme};
 
-pub use actions::{AppAction, WinCmd};
+pub use actions::{AppAction, ContextMenuEntry, WinCmd};
 
 /// Window-edge band (DIPs) left uncovered by the web view so the borderless window can be
 /// resized from its left, right and bottom edges.
@@ -87,6 +90,7 @@ pub struct TerseApp {
     downloads_rev: u64,
     downloads_dirty: bool,
     last_downloads_save: Instant,
+    bookmarks: Bookmarks,
     /// Timestamp of the last completed download, for the brief toolbar completion ring.
     download_done_at: Option<Instant>,
     /// Engine switches the WebView2 environment booted with (changes need a restart).
@@ -107,6 +111,7 @@ pub struct TerseApp {
     settings_ui: SettingsState,
     history_ui: HistoryState,
     downloads_ui: DownloadsState,
+    bookmarks_ui: BookmarksState,
     filter_status: FilterStatus,
     init_error: Option<String>,
     pub fullscreen: bool,
@@ -116,6 +121,7 @@ pub struct TerseApp {
     last_page: Option<Page>,
     last_size: (u32, u32),
     last_windowed: bool,
+    last_bookmarks_bar: bool,
     pub win_cmds: Vec<WinCmd>,
     waker: Waker,
 
@@ -191,6 +197,7 @@ impl TerseApp {
             downloads_rev: 0,
             downloads_dirty: false,
             last_downloads_save: Instant::now(),
+            bookmarks: Bookmarks::load(),
             download_done_at: None,
             engine_at_boot,
             blocklog: BlockLog::default(),
@@ -203,6 +210,7 @@ impl TerseApp {
             settings_ui: SettingsState::default(),
             history_ui: HistoryState::default(),
             downloads_ui: DownloadsState::default(),
+            bookmarks_ui: BookmarksState::default(),
             filter_status: FilterStatus::Idle,
             init_error: None,
             fullscreen: false,
@@ -211,6 +219,7 @@ impl TerseApp {
             last_page: None,
             last_size: (0, 0),
             last_windowed: false,
+            last_bookmarks_bar: false,
             win_cmds: Vec::new(),
             waker,
             filter_tx,
@@ -248,10 +257,18 @@ impl TerseApp {
                     tab.title = s.title.clone();
                 }
                 tab.favicon_url = s.favicon_url.clone();
+                tab.pinned = s.pinned;
                 app.tabs.push(tab);
             }
-            let idx = saved_active.min(app.tabs.len() - 1);
-            let id = app.tabs[idx].id;
+            // Keep pinned tabs contiguous on the left even if session.json was edited manually.
+            let active_id_before = app
+                .tabs
+                .get(saved_active.min(app.tabs.len() - 1))
+                .map(|t| t.id);
+            app.tabs.sort_by_key(|t| !t.pinned);
+            let id = active_id_before
+                .filter(|id| app.tabs.iter().any(|t| t.id == *id))
+                .unwrap_or_else(|| app.tabs[0].id);
             app.select(id);
             // Restoring isn't a change worth rewriting the session file for.
             app.session_dirty = false;
@@ -554,17 +571,8 @@ impl TerseApp {
             Shortcut::NewTab => {
                 self.open_tab(NEW_TAB_URL, self.tabs.len());
             }
-            Shortcut::CloseTab => self.close_tab(self.active),
-            Shortcut::ReopenClosedTab => {
-                if let Some(saved) = self.closed.pop() {
-                    let at = self.active_index() + 1;
-                    let id = self.open_tab(&saved.url, at);
-                    if let Some(tab) = self.tab_mut(id) {
-                        tab.title = saved.title;
-                        tab.favicon_url = saved.favicon_url;
-                    }
-                }
-            }
+            Shortcut::CloseTab => self.close_tab_guarded(self.active),
+            Shortcut::ReopenClosedTab => self.reopen_closed_tab(),
             Shortcut::FocusAddressBar => self.begin_edit(),
             Shortcut::NextTab => self.cycle_tab(1),
             Shortcut::PrevTab => self.cycle_tab(-1),
@@ -626,7 +634,243 @@ impl TerseApp {
                 self.download_done_at = None;
                 self.open_internal(DOWNLOADS_URL);
             }
+            Shortcut::OpenBookmarks => self.open_internal(BOOKMARKS_URL),
+            Shortcut::ToggleBookmark => self.toggle_active_bookmark(),
+            Shortcut::ToggleBookmarksBar => {
+                self.settings.show_bookmarks_bar = !self.settings.show_bookmarks_bar;
+                self.settings.save();
+            }
         }
+    }
+
+    fn toggle_active_bookmark(&mut self) {
+        let info = self
+            .tabs
+            .iter()
+            .find(|t| t.id == self.active)
+            .filter(|t| t.page() == Page::Web && !t.url.is_empty())
+            .map(|t| (t.url.clone(), t.title.clone(), t.favicon_url.clone()));
+        let Some((url, title, favicon_url)) = info else {
+            return;
+        };
+        let added = self
+            .bookmarks
+            .toggle(&url, &title, favicon_url, now_secs());
+        self.bookmarks.save();
+        let msg = if added {
+            "Bookmarked"
+        } else {
+            "Bookmark removed"
+        };
+        self.toast = Some((msg.into(), Instant::now()));
+    }
+
+    fn show_tab_context_menu(&mut self, id: u64, pos: Pt) {
+        let Some(idx) = self.index_of(id) else { return };
+        let tab = &self.tabs[idx];
+        let is_web = tab.page() == Page::Web;
+        let pinned = tab.pinned;
+        let muted = tab.muted;
+        let has_other_unpinned = self.tabs.iter().any(|t| t.id != id && !t.pinned);
+        let has_right_unpinned = self.tabs[idx + 1..].iter().any(|t| !t.pinned);
+        let can_reopen = !self.closed.is_empty();
+
+        let item = |label: &str, enabled: bool, action: AppAction| ContextMenuEntry::Item {
+            label: label.to_string(),
+            enabled,
+            checked: false,
+            action,
+        };
+        let entries = vec![
+            item("Reload", is_web, AppAction::ReloadTab(id)),
+            item("Duplicate", true, AppAction::DuplicateTabById(id)),
+            item(
+                if pinned { "Unpin tab" } else { "Pin tab" },
+                true,
+                AppAction::TogglePinTab(id),
+            ),
+            item(
+                if muted { "Unmute tab" } else { "Mute tab" },
+                is_web,
+                AppAction::ToggleMuteTab(id),
+            ),
+            ContextMenuEntry::Separator,
+            item("Close tab", true, AppAction::CloseTabForce(id)),
+            item(
+                "Close other tabs",
+                has_other_unpinned,
+                AppAction::CloseOtherTabs(id),
+            ),
+            item(
+                "Close tabs to the right",
+                has_right_unpinned,
+                AppAction::CloseTabsToRight(id),
+            ),
+            ContextMenuEntry::Separator,
+            item("Reopen closed tab", can_reopen, AppAction::ReopenClosedTab),
+        ];
+        self.win_cmds.push(WinCmd::PopupMenu { pos, entries });
+    }
+
+    fn show_bookmark_folder_menu(&mut self, folder: String, pos: Pt) {
+        let items: Vec<(String, String)> = self
+            .bookmarks
+            .folder_items(&folder)
+            .map(|b| (b.title.clone(), b.url.clone()))
+            .collect();
+        let mut entries = Vec::new();
+        if items.is_empty() {
+            entries.push(ContextMenuEntry::Item {
+                label: "(Empty folder)".into(),
+                enabled: false,
+                checked: false,
+                action: AppAction::OpenBookmarks,
+            });
+            entries.push(ContextMenuEntry::Separator);
+            entries.push(ContextMenuEntry::Item {
+                label: "Manage bookmarks".into(),
+                enabled: true,
+                checked: false,
+                action: AppAction::OpenBookmarks,
+            });
+        } else {
+            for (title, url) in items {
+                entries.push(ContextMenuEntry::Item {
+                    label: title,
+                    enabled: true,
+                    checked: false,
+                    action: AppAction::Open(url),
+                });
+            }
+            entries.push(ContextMenuEntry::Separator);
+            entries.push(ContextMenuEntry::Item {
+                label: "Open all in tabs".into(),
+                enabled: true,
+                checked: false,
+                action: AppAction::OpenAllInFolder(folder),
+            });
+        }
+        self.win_cmds.push(WinCmd::PopupMenu { pos, entries });
+    }
+
+    fn show_bookmark_overflow_menu(&mut self, skip_folders: usize, skip_items: usize, pos: Pt) {
+        let mut entries = Vec::new();
+        for folder in self.bookmarks.folders.iter().skip(skip_folders) {
+            let count = self.bookmarks.folder_items(folder).count();
+            entries.push(ContextMenuEntry::Item {
+                label: format!("{folder} ({count})"),
+                enabled: true,
+                checked: false,
+                action: AppAction::OpenBookmarkFolderMenu {
+                    folder: folder.clone(),
+                    pos,
+                },
+            });
+        }
+        let root_rem: Vec<_> = self.bookmarks.root_items().skip(skip_items).collect();
+        if !entries.is_empty() && !root_rem.is_empty() {
+            entries.push(ContextMenuEntry::Separator);
+        }
+        for bm in root_rem {
+            entries.push(ContextMenuEntry::Item {
+                label: bm.title.clone(),
+                enabled: true,
+                checked: false,
+                action: AppAction::Open(bm.url.clone()),
+            });
+        }
+        if !entries.is_empty() {
+            self.win_cmds.push(WinCmd::PopupMenu { pos, entries });
+        }
+    }
+
+    fn show_bookmark_context_menu(&mut self, id: u64, pos: Pt) {
+        let Some(bm) = self.bookmarks.get(id).cloned() else {
+            return;
+        };
+        let mut entries = vec![
+            ContextMenuEntry::Item {
+                label: "Open in new tab".into(),
+                enabled: true,
+                checked: false,
+                action: AppAction::OpenNewTab(bm.url.clone()),
+            },
+            ContextMenuEntry::Item {
+                label: "Copy URL".into(),
+                enabled: true,
+                checked: false,
+                action: AppAction::CopyBookmarkUrl(id),
+            },
+        ];
+        if !self.bookmarks.folders.is_empty() || bm.folder.is_some() {
+            entries.push(ContextMenuEntry::Separator);
+            entries.push(ContextMenuEntry::Item {
+                label: "Bookmarks bar".into(),
+                enabled: true,
+                checked: bm.folder.is_none(),
+                action: AppAction::MoveBookmarkToFolder { id, folder: None },
+            });
+            for folder in &self.bookmarks.folders {
+                let checked = bm
+                    .folder
+                    .as_deref()
+                    .is_some_and(|f| f.eq_ignore_ascii_case(folder));
+                entries.push(ContextMenuEntry::Item {
+                    label: format!("Folder: {folder}"),
+                    enabled: true,
+                    checked,
+                    action: AppAction::MoveBookmarkToFolder {
+                        id,
+                        folder: Some(folder.clone()),
+                    },
+                });
+            }
+        }
+        entries.push(ContextMenuEntry::Separator);
+        entries.push(ContextMenuEntry::Item {
+            label: "Remove bookmark".into(),
+            enabled: true,
+            checked: false,
+            action: AppAction::RemoveBookmark(id),
+        });
+        entries.push(ContextMenuEntry::Separator);
+        entries.push(ContextMenuEntry::Item {
+            label: "Manage bookmarks".into(),
+            enabled: true,
+            checked: false,
+            action: AppAction::OpenBookmarks,
+        });
+        self.win_cmds.push(WinCmd::PopupMenu { pos, entries });
+    }
+
+    fn show_bookmarks_bar_context_menu(&mut self, pos: Pt) {
+        let is_web = self
+            .tabs
+            .iter()
+            .find(|t| t.id == self.active)
+            .is_some_and(|t| t.page() == Page::Web);
+        let entries = vec![
+            ContextMenuEntry::Item {
+                label: "Bookmark this tab".into(),
+                enabled: is_web,
+                checked: false,
+                action: AppAction::ToggleBookmark,
+            },
+            ContextMenuEntry::Item {
+                label: "Manage bookmarks".into(),
+                enabled: true,
+                checked: false,
+                action: AppAction::OpenBookmarks,
+            },
+            ContextMenuEntry::Separator,
+            ContextMenuEntry::Item {
+                label: "Hide bookmarks bar".into(),
+                enabled: true,
+                checked: false,
+                action: AppAction::SetShowBookmarksBar(false),
+            },
+        ];
+        self.win_cmds.push(WinCmd::PopupMenu { pos, entries });
     }
 
     fn toggle_mute_tab(&mut self, id: u64) {
@@ -661,8 +905,16 @@ impl TerseApp {
         match action {
             AppAction::NewTab => self.handle_shortcut(Shortcut::NewTab),
             AppAction::CloseTab(id) => self.close_tab(id),
+            AppAction::CloseTabForce(id) => self.close_tab(id),
+            AppAction::CloseOtherTabs(id) => self.close_other_tabs(id),
+            AppAction::CloseTabsToRight(id) => self.close_tabs_to_right(id),
+            AppAction::ReopenClosedTab => self.reopen_closed_tab(),
             AppAction::SelectTab(id) => self.select(id),
+            AppAction::TogglePinTab(id) => self.toggle_pin_tab(id),
             AppAction::ToggleMuteTab(id) => self.toggle_mute_tab(id),
+            AppAction::DuplicateTabById(id) => self.duplicate_tab(id),
+            AppAction::ReloadTab(id) => self.reload_tab(id),
+            AppAction::TabContextMenu { id, pos } => self.show_tab_context_menu(id, pos),
             AppAction::MoveTab { id, to } => self.move_tab(id, to),
             AppAction::Submit(text) => {
                 if std::mem::take(&mut self.adding_shortcut) {
@@ -702,6 +954,66 @@ impl TerseApp {
             AppAction::OpenDownloads => {
                 self.download_done_at = None;
                 self.open_internal(DOWNLOADS_URL);
+            }
+            AppAction::OpenBookmarks => self.open_internal(BOOKMARKS_URL),
+            AppAction::ToggleBookmark => self.toggle_active_bookmark(),
+            AppAction::SetShowBookmarksBar(on) => {
+                self.settings.show_bookmarks_bar = on;
+                self.settings.save();
+            }
+            AppAction::RemoveBookmark(id) => {
+                if self.bookmarks.remove(id) {
+                    self.bookmarks.save();
+                }
+            }
+            AppAction::CopyBookmarkUrl(id) => {
+                if let Some(url) = self.bookmarks.get(id).map(|b| b.url.clone()) {
+                    crate::platform::clipboard::set_text(self.waker.0, &url);
+                    self.bookmarks_ui.mark_copied(id);
+                    self.toast = Some(("Copied URL".into(), Instant::now()));
+                }
+            }
+            AppAction::AddBookmarkFolder(name) => {
+                if self.bookmarks.add_folder(&name) {
+                    self.bookmarks.save();
+                }
+            }
+            AppAction::RemoveBookmarkFolder(name) => {
+                if self.bookmarks.remove_folder(&name) {
+                    self.bookmarks.save();
+                }
+            }
+            AppAction::MoveBookmarkToFolder { id, folder } => {
+                if self.bookmarks.set_folder(id, folder) {
+                    self.bookmarks.save();
+                }
+            }
+            AppAction::OpenBookmarkFolderMenu { folder, pos } => {
+                self.show_bookmark_folder_menu(folder, pos);
+            }
+            AppAction::OpenBookmarkOverflowMenu {
+                skip_folders,
+                skip_items,
+                pos,
+            } => {
+                self.show_bookmark_overflow_menu(skip_folders, skip_items, pos);
+            }
+            AppAction::BookmarkContextMenu { id, pos } => {
+                self.show_bookmark_context_menu(id, pos);
+            }
+            AppAction::BookmarksBarContextMenu { pos } => {
+                self.show_bookmarks_bar_context_menu(pos);
+            }
+            AppAction::OpenAllInFolder(folder) => {
+                let urls: Vec<String> = self
+                    .bookmarks
+                    .folder_items(&folder)
+                    .map(|b| b.url.clone())
+                    .collect();
+                for url in urls {
+                    let at = self.tabs.len();
+                    self.open_tab(&url, at);
+                }
             }
             AppAction::OpenNewTab(url) => {
                 let at = self.active_index() + 1;
@@ -949,6 +1261,7 @@ impl TerseApp {
                 url: t.url.clone(),
                 title: t.title.clone(),
                 favicon_url: t.favicon_url.clone(),
+                pinned: t.pinned,
             })
             .collect();
         self.session.active = self.active_index();
@@ -1081,6 +1394,7 @@ impl TerseApp {
         // keeps loading animations minimal.
         let fresh = ui.g.take_fresh();
         let size_key = (w.to_bits(), h.to_bits());
+        let show_bm_bar = self.settings.show_bookmarks_bar;
         let chrome_only = page == Page::Web
             && !fresh
             && !self.fullscreen
@@ -1089,12 +1403,16 @@ impl TerseApp {
             && self.last_page == Some(Page::Web)
             && self.last_size == size_key
             && self.last_windowed == windowed
+            && self.last_bookmarks_bar == show_bm_bar
             && self.webview.is_live(active_id);
         self.last_page = Some(page);
         self.last_size = size_key;
         self.last_windowed = windowed;
+        self.last_bookmarks_bar = show_bm_bar;
 
-        let chrome_h = tabstrip::HEIGHT + toolbar::HEIGHT;
+        let chrome_h = tabstrip::HEIGHT
+            + toolbar::HEIGHT
+            + if show_bm_bar { bookmarks_bar::HEIGHT } else { 0.0 };
         if chrome_only {
             let chrome_rect = Rect::ltrb(0.0, 0.0, w, chrome_h);
             ui.g.push_clip(chrome_rect);
@@ -1161,9 +1479,26 @@ impl TerseApp {
                     search_engine: self.settings.search_engine,
                     downloads: dl_summary,
                     download_done_badge,
+                    bookmarked: page == Page::Web && self.bookmarks.is_bookmarked(&self.tabs[idx].url),
                 },
                 &mut actions,
             );
+            drop(_p);
+            if show_bm_bar {
+                let bm_rect = Rect::ltrb(
+                    0.0,
+                    tabstrip::HEIGHT + toolbar::HEIGHT,
+                    w,
+                    tabstrip::HEIGHT + toolbar::HEIGHT + bookmarks_bar::HEIGHT,
+                );
+                bookmarks_bar::render(
+                    ui,
+                    bm_rect,
+                    &self.bookmarks,
+                    &mut self.favicons,
+                    &mut actions,
+                );
+            }
             content_top = chrome_h;
         }
         if chrome_only {
@@ -1250,6 +1585,17 @@ impl TerseApp {
                     parallel_restart_needed: self.settings.parallel_downloads
                         != self.engine_at_boot.parallel_downloads,
                 },
+                &mut actions,
+            ),
+            Page::Bookmarks => bookmarks::render(
+                ui,
+                content,
+                &mut self.bookmarks_ui,
+                BookmarksData {
+                    bookmarks: &self.bookmarks,
+                    show_bar: self.settings.show_bookmarks_bar,
+                },
+                &mut self.favicons,
                 &mut actions,
             ),
             Page::Web => {

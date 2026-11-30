@@ -147,6 +147,8 @@ pub struct AppSettings {
     pub restore_session: bool,
     /// Show the most visited sites on the New Tab page.
     pub show_recent_sites: bool,
+    /// Show the slim bookmarks bar below the toolbar.
+    pub show_bookmarks_bar: bool,
     /// Sites pinned to the New Tab page by the user.
     pub shortcuts: Vec<SiteShortcut>,
     /// Sites where the user turned shields off (a host also covers its subdomains).
@@ -200,6 +202,7 @@ impl Default for AppSettings {
             perf_log: false,
             restore_session: true,
             show_recent_sites: false,
+            show_bookmarks_bar: false,
             shortcuts: Vec::new(),
             shield_off_sites: Vec::new(),
             start_page: None,

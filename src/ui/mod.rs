@@ -22,6 +22,7 @@ pub struct Input {
     pub pressed: bool,
     pub released: bool,
     pub mid_released: bool,
+    pub right_released: bool,
     /// Scroll in DIPs (positive scrolls content up / moves toward the end).
     pub wheel: f32,
 }
@@ -34,6 +35,7 @@ pub struct Resp {
     pub just_pressed: bool,
     pub clicked: bool,
     pub middle_clicked: bool,
+    pub right_clicked: bool,
 }
 
 /// Hover tooltip requested by a widget during the current frame.
@@ -126,6 +128,7 @@ impl Ui {
         self.input.pressed = false;
         self.input.released = false;
         self.input.mid_released = false;
+        self.input.right_released = false;
         self.input.wheel = 0.0;
         self.typed.clear();
     }
@@ -171,6 +174,9 @@ impl Ui {
         }
         if i.mid_released && inside {
             r.middle_clicked = true;
+        }
+        if i.right_released && inside {
+            r.right_clicked = true;
         }
         r
     }

@@ -14,6 +14,8 @@ pub const WM_APP_EDIT_BLUR: u32 = WM_APP + 4;
 pub const WM_APP_KEY: u32 = WM_APP + 5;
 /// Posted on each DWM vblank while an animation is active (higher priority than `WM_TIMER`/`WM_PAINT`).
 pub const WM_APP_ANIM: u32 = WM_APP + 6;
+/// Show a queued native Win32 popup menu outside the `SHELL` borrow.
+pub const WM_APP_MENU: u32 = WM_APP + 7;
 /// Set while a `WM_APP_WAKE` is queued but not yet handled, so a burst of events
 /// (e.g. dozens of blocked ads) posts one message instead of one each.
 static WAKE_PENDING: AtomicBool = AtomicBool::new(false);

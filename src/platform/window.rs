@@ -31,15 +31,18 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
 use windows::Win32::UI::WindowsAndMessaging::*;
 use windows_core::{HSTRING, PCWSTR, w};
 
+use crate::app::actions::ContextMenuEntry;
 use crate::app::{AppAction, TerseApp, WinCmd};
-use crate::platform::gfx::{Gfx, pt};
+use crate::platform::gfx::{Gfx, Pt, pt};
 use crate::model::shortcuts;
 use crate::ui::chrome::tabstrip;
 use crate::ui::{Ui, theme};
 use super::edit_box::{create_edit, ctl_color_edit, make_font, mods, set_edit_bg};
+use super::menu;
 use super::tooltip::TooltipPopup;
 use super::wake::{
-    WM_APP_ANIM, WM_APP_EDIT_BLUR, WM_APP_EDIT_ENTER, WM_APP_EDIT_ESC, WM_APP_KEY, WM_APP_WAKE,
+    WM_APP_ANIM, WM_APP_EDIT_BLUR, WM_APP_EDIT_ENTER, WM_APP_EDIT_ESC, WM_APP_KEY, WM_APP_MENU,
+    WM_APP_WAKE,
 };
 
 const TIMER_WAKE: usize = 2;
@@ -180,6 +183,8 @@ struct Shell {
     dwm_dark: Option<bool>,
     /// Window placement before entering full screen: (rect, was maximized).
     pre_fullscreen: Option<(RECT, bool)>,
+    /// Native popup menu queued by `apply_cmds` and shown on `WM_APP_MENU` outside `SHELL` borrow.
+    pending_menu: Option<(Pt, Vec<ContextMenuEntry>)>,
 }
 thread_local! {
     static SHELL: RefCell<Option<Shell>> = const { RefCell::new(None) };
@@ -342,6 +347,7 @@ pub fn run(rt: Handle) -> i32 {
             last_edit_rect: RECT::default(),
             dwm_dark: None,
             pre_fullscreen: None,
+            pending_menu: None,
         };
         SHELL.with(|s| *s.borrow_mut() = Some(shell));
 
@@ -416,7 +422,7 @@ impl Shell {
         let i = self.ui.input;
         // Clicks may change app state after the frame was drawn, so repaint once more. Wheel
         // and hover are already reflected in the frame that consumed them.
-        let had_input = i.pressed || i.released || i.mid_released;
+        let had_input = i.pressed || i.released || i.mid_released || i.right_released;
         self.ui.end_frame();
 
         let busy = self.sync_edit() | self.apply_cmds() | had_input;
@@ -540,6 +546,11 @@ impl Shell {
                     }
                     WinCmd::Title(t) => {
                         let _ = SetWindowTextW(self.hwnd, &HSTRING::from(t));
+                    }
+                    WinCmd::PopupMenu { pos, entries } => {
+                        self.tooltip.hide();
+                        self.pending_menu = Some((pos, entries));
+                        let _ = PostMessageW(Some(self.hwnd), WM_APP_MENU, WPARAM(0), LPARAM(0));
                     }
                     WinCmd::Fullscreen(on) => self.set_fullscreen(on),
                 }
@@ -826,8 +837,22 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             }
             WM_MBUTTONUP => {
                 with_shell(|s| {
+                    s.tooltip.hide();
                     s.set_mouse(lp);
                     s.ui.input.mid_released = true;
+                    invalidate(hwnd);
+                });
+                LRESULT(0)
+            }
+            WM_RBUTTONDOWN => {
+                with_shell(|s| s.tooltip.hide());
+                LRESULT(0)
+            }
+            WM_RBUTTONUP => {
+                with_shell(|s| {
+                    s.tooltip.hide();
+                    s.set_mouse(lp);
+                    s.ui.input.right_released = true;
                     invalidate(hwnd);
                 });
                 LRESULT(0)
@@ -952,6 +977,19 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                         invalidate(hwnd);
                     }
                 });
+                LRESULT(0)
+            }
+            WM_APP_MENU => {
+                let req = with_shell(|s| (s.scale(), s.pending_menu.take()));
+                if let Some((scale, Some((pos, entries)))) = req
+                    && let Some(action) = menu::show_popup(hwnd, pos, scale, &entries)
+                {
+                    with_shell(|s| {
+                        s.app.handle_action(action);
+                        s.apply_cmds();
+                        invalidate(hwnd);
+                    });
+                }
                 LRESULT(0)
             }
             WM_APP_WAKE => {

@@ -351,6 +351,40 @@ pub fn check(g: &mut Gfx, c: Pt, s: f32, col: Color) {
     );
 }
 
+/// Five-point star (bookmark button / bookmarks page).
+pub fn star(g: &mut Gfx, c: Pt, s: f32, col: Color, filled: bool) {
+    let outer = s * 0.48;
+    let inner = outer * 0.43;
+    let mut pts = Vec::with_capacity(10);
+    for i in 0..10 {
+        let a = -PI / 2.0 + i as f32 * PI / 5.0;
+        let r = if i % 2 == 0 { outer } else { inner };
+        pts.push(pt(c.x + a.cos() * r, c.y + a.sin() * r));
+    }
+    if filled {
+        g.polygon_fill(&pts, col);
+    } else {
+        g.polygon_stroke(&pts, col, 1.35);
+    }
+}
+
+/// Double right chevron (overflow menu on the bookmarks bar).
+pub fn chevrons_right(g: &mut Gfx, c: Pt, s: f32, col: Color) {
+    let h = s * 0.34;
+    let d = s * 0.22;
+    for ox in [-d, d] {
+        g.polyline(
+            &[
+                pt(c.x + ox - h * 0.5, c.y - h),
+                pt(c.x + ox + h * 0.5, c.y),
+                pt(c.x + ox - h * 0.5, c.y + h),
+            ],
+            col,
+            1.4,
+        );
+    }
+}
+
 /// Speaker with sound waves (tab playing audio).
 pub fn volume_on(g: &mut Gfx, c: Pt, s: f32, col: Color) {
     let u = s / 16.0;

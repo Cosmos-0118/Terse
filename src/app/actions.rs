@@ -1,14 +1,26 @@
 //! Requests the UI and window shell make of the browser controller.
 
 use crate::model::settings::{SearchEngine, ThemeId};
+use crate::platform::gfx::Pt;
 
 /// UI -> controller requests.
 #[derive(Debug, Clone)]
 pub enum AppAction {
     NewTab,
     CloseTab(u64),
+    CloseTabForce(u64),
+    CloseOtherTabs(u64),
+    CloseTabsToRight(u64),
+    ReopenClosedTab,
     SelectTab(u64),
+    TogglePinTab(u64),
     ToggleMuteTab(u64),
+    DuplicateTabById(u64),
+    ReloadTab(u64),
+    TabContextMenu {
+        id: u64,
+        pos: Pt,
+    },
     MoveTab {
         id: u64,
         to: usize,
@@ -28,6 +40,34 @@ pub enum AppAction {
     ResetZoom,
     OpenHistory,
     OpenDownloads,
+    OpenBookmarks,
+    ToggleBookmark,
+    SetShowBookmarksBar(bool),
+    RemoveBookmark(u64),
+    CopyBookmarkUrl(u64),
+    AddBookmarkFolder(String),
+    RemoveBookmarkFolder(String),
+    MoveBookmarkToFolder {
+        id: u64,
+        folder: Option<String>,
+    },
+    OpenBookmarkFolderMenu {
+        folder: String,
+        pos: Pt,
+    },
+    OpenBookmarkOverflowMenu {
+        skip_folders: usize,
+        skip_items: usize,
+        pos: Pt,
+    },
+    BookmarkContextMenu {
+        id: u64,
+        pos: Pt,
+    },
+    BookmarksBarContextMenu {
+        pos: Pt,
+    },
+    OpenAllInFolder(String),
     ToggleAdblock,
     AllowBlocked,
     /// Turn shields off (or back on) for the current site.
@@ -109,6 +149,18 @@ pub enum AppAction {
     SetPreloadPages(bool),
     SetGpuRasterization(bool),
 }
+/// An entry in a native Win32 popup menu requested by the controller.
+#[derive(Debug, Clone)]
+pub enum ContextMenuEntry {
+    Item {
+        label: String,
+        enabled: bool,
+        checked: bool,
+        action: AppAction,
+    },
+    Separator,
+}
+
 /// Window operations the controller asks the shell to perform.
 pub enum WinCmd {
     Minimize,
@@ -116,4 +168,8 @@ pub enum WinCmd {
     Close,
     Fullscreen(bool),
     Title(String),
+    PopupMenu {
+        pos: Pt,
+        entries: Vec<ContextMenuEntry>,
+    },
 }
