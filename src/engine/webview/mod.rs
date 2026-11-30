@@ -80,6 +80,16 @@ pub enum WebEvent {
     Shortcut(Shortcut),
     /// The page took keyboard focus (e.g. the user clicked into it).
     PageFocused,
+    /// The shared Start Page web view finished being created.
+    StartPageReady,
+    /// `terse.search(query)` from the Start Page.
+    StartSearch(String),
+    /// `terse.navigate(url)` or a link/popup from the Start Page.
+    StartNavigate { url: String, new_tab: bool },
+    /// The Start Page's edit button (or `terse.openCustomize()`).
+    StartCustomize,
+    /// `terse.setChrome(overrides)`: JSON of top-bar colour overrides.
+    StartChrome(String),
 }
 
 mod cdp;
@@ -87,6 +97,8 @@ mod controller;
 mod environment;
 mod guards;
 mod handlers;
+mod startpage;
+pub use startpage::StartView;
 
 use controller::*;
 use environment::ControllerCtx;
@@ -130,6 +142,7 @@ impl WebViewHost {
                 queued: Vec::new(),
                 next_popup: 0,
                 scroll: HashMap::new(),
+                start: Default::default(),
             })),
             tx,
             rx,

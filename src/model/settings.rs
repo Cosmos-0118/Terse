@@ -151,6 +151,8 @@ pub struct AppSettings {
     pub shortcuts: Vec<SiteShortcut>,
     /// Sites where the user turned shields off (a host also covers its subdomains).
     pub shield_off_sites: Vec<String>,
+    /// Id of the active Start Page theme under `<data dir>/themes`; `None` keeps the native page.
+    pub start_page: Option<String>,
 }
 
 impl Default for AppSettings {
@@ -166,6 +168,7 @@ impl Default for AppSettings {
             show_recent_sites: false,
             shortcuts: Vec::new(),
             shield_off_sites: Vec::new(),
+            start_page: None,
         }
     }
 }

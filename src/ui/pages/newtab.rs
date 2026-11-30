@@ -10,6 +10,8 @@ const TILE_W: f32 = 112.0;
 const TILE_H: f32 = 104.0;
 const ROW_GAP: f32 = 8.0;
 const MAX_PER_ROW: usize = 5;
+/// Side of the bottom-right square that reveals the Customize button.
+const HOT_ZONE: f32 = 96.0;
 
 /// One site tile: a user shortcut or a recently visited site.
 #[derive(Debug, Clone)]
@@ -104,6 +106,24 @@ pub fn render(
             });
         } else if resp.clicked {
             actions.push(AppAction::Open(tile.url.clone()));
+        }
+    }
+
+    // Bottom-right hot zone: a pencil fades in and opens Settings > Customize.
+    let zone = Rect::ltrb(full.r - HOT_ZONE, full.b - HOT_ZONE, full.r, full.b);
+    let hot = ui.input.mouse_in && zone.contains(ui.input.mouse);
+    let zid = id_of("customize-zone");
+    let fade = ui.anim(zid, hot as u8 as f32, 0.12);
+    if fade > 0.01 {
+        let btn = Rect::center_size(pt(full.r - 34.0, full.b - 34.0), 36.0, 36.0);
+        let bid = id_of("customize-btn");
+        let resp = ui.interact(bid, btn);
+        let (h, p) = ui.hover_press(bid, &resp);
+        ui.g.fill_circle(btn.center(), 18.0, theme::card().mul_alpha(fade));
+        ui.g.fill_circle(btn.center(), 18.0, wash(h, p).mul_alpha(fade));
+        icons::pencil(&mut ui.g, btn.center(), 18.0, theme::icon().lerp(theme::text(), h).mul_alpha(fade));
+        if resp.clicked {
+            actions.push(AppAction::OpenCustomize);
         }
     }
     ui.g.pop_clip();

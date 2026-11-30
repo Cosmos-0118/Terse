@@ -17,6 +17,8 @@ pub enum Shortcut {
     ToggleFullscreen,
     OpenSettings,
     OpenHistory,
+    /// Ctrl+Shift+Alt+R: drop every Start Page and top-bar customization.
+    ResetCustomization,
 }
 
 /// Map a Win32 virtual-key code + modifier state to a shortcut (used for keys pressed inside web pages).
@@ -30,6 +32,9 @@ pub fn from_virtual_key(vk: u32, ctrl: bool, shift: bool, alt: bool) -> Option<S
     const VK_F11: u32 = 0x7A;
     const VK_OEM_COMMA: u32 = 0xBC;
 
+    if ctrl && shift && alt && vk == b'R' as u32 {
+        return Some(Shortcut::ResetCustomization);
+    }
     if alt || (!ctrl && vk != VK_F11 && vk != VK_F6) {
         return None;
     }

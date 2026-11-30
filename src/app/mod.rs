@@ -1,6 +1,7 @@
 //! Browser controller: owns tabs, routes UI actions and WebView2 events, and lays out the window.
 
 pub mod actions;
+mod startpage;
 mod tabs;
 
 use std::rc::Rc;
@@ -11,7 +12,7 @@ use tokio::runtime::Handle;
 
 use crate::engine::adblock::AdblockShield;
 use crate::engine::favicon::FaviconCache;
-use crate::engine::webview::{PhysicalRect, WebEvent, WebViewHost};
+use crate::engine::webview::{PhysicalRect, StartView, WebEvent, WebViewHost};
 use crate::model::blocklog::{self, BlockEntry, BlockLog};
 use crate::model::history::{History, now_secs};
 use crate::model::omnibox::{self, host_of};
@@ -96,6 +97,22 @@ pub struct TerseApp {
     filter_rx: Receiver<Result<usize, String>>,
     /// When a background filter check last started; paces the automatic re-checks.
     last_filter_check: Instant,
+
+    /// Installed Start Page themes, and the active one (if it still exists).
+    themes: Vec<String>,
+    start_theme: Option<String>,
+    /// The Start Page needs its data (shortcuts, colours) pushed again.
+    start_dirty: bool,
+    /// The active theme has a snapshot to go back to.
+    can_undo: bool,
+    /// The active theme's wallpaper, and the progress of choosing a new one.
+    start_wallpaper: Option<crate::model::themes::Wallpaper>,
+    media_status: settings::MediaStatus,
+    media_tx: Sender<Result<(String, crate::model::themes::Wallpaper), String>>,
+    media_rx: Receiver<Result<(String, crate::model::themes::Wallpaper), String>>,
+    /// Fingerprint of the theme's files and when it was last checked (live reload).
+    start_fp: u64,
+    start_fp_at: Instant,
 }
 
 impl TerseApp {
@@ -110,6 +127,7 @@ impl TerseApp {
         webview.set_appearance(crate::ui::theme::is_dark(), settings.force_dark_pages);
         let session = Session::load();
         let (filter_tx, filter_rx) = mpsc::channel();
+        let (media_tx, media_rx) = mpsc::channel();
 
         shield.set_disabled_sites(settings.shield_off_sites.clone());
         let mut app = Self {
@@ -150,7 +168,19 @@ impl TerseApp {
             filter_tx,
             filter_rx,
             last_filter_check: Instant::now(),
+            themes: Vec::new(),
+            start_theme: None,
+            start_dirty: true,
+            can_undo: false,
+            start_wallpaper: None,
+            media_status: settings::MediaStatus::Idle,
+            media_tx,
+            media_rx,
+            start_fp: 0,
+            start_fp_at: Instant::now(),
         };
+        let _ = crate::model::themes::install_sdk();
+        app.refresh_start();
 
         // The full lists carry the `$popup` / redirect rules; fetch them on first run and
         // refresh them daily (see `maybe_refresh_filters`) instead of waiting for a manual update.
@@ -323,6 +353,13 @@ impl TerseApp {
                 WebEvent::Fullscreen(on) => self.set_fullscreen(on),
                 WebEvent::CloseRequested(id) => self.close_tab(id),
                 WebEvent::Shortcut(s) => self.handle_shortcut(s),
+                ev @ (WebEvent::StartPageReady
+                | WebEvent::StartSearch(_)
+                | WebEvent::StartNavigate { .. }
+                | WebEvent::StartCustomize
+                | WebEvent::StartChrome(_)) => {
+                    self.handle_start_event(ev);
+                }
             }
         }
 
@@ -438,6 +475,7 @@ impl TerseApp {
             Shortcut::Forward => self.webview.go_forward(self.active),
             Shortcut::ToggleFullscreen => self.set_fullscreen(!self.fullscreen),
             Shortcut::OpenSettings => self.open_settings(),
+            Shortcut::ResetCustomization => self.reset_customization(),
             Shortcut::OpenHistory => self.open_internal(HISTORY_URL),
         }
     }
@@ -512,6 +550,21 @@ impl TerseApp {
             AppAction::Minimize => self.win_cmds.push(WinCmd::Minimize),
             AppAction::ToggleMaximize => self.win_cmds.push(WinCmd::ToggleMaximize),
             AppAction::CloseWindow => self.win_cmds.push(WinCmd::Close),
+            AppAction::OpenCustomize => self.open_customize(),
+            AppAction::SetStartPage(id) => self.set_start_page(id),
+            AppAction::NewTheme => self.new_theme(),
+            AppAction::ResetTheme => self.reset_theme(),
+            AppAction::UndoTheme => self.undo_theme(),
+            AppAction::ReloadStartPage => self.reload_start_page(),
+            AppAction::OpenThemeFolder => self.open_theme_folder(),
+            AppAction::OpenEffectsFolder => self.open_folder(crate::model::themes::effects_dir()),
+            AppAction::ResetCustomization => self.reset_customization(),
+            AppAction::DeleteTheme(id) => self.delete_theme(&id),
+            AppAction::CopyAgentPrompt => self.copy_agent_prompt(),
+            AppAction::ChooseWallpaper => self.choose_wallpaper(),
+            AppAction::RemoveWallpaper => self.remove_wallpaper(),
+            AppAction::MatchTopBar => self.match_top_bar(),
+            AppAction::OpenEditor => self.open_internal(crate::model::tab::EDITOR_URL),
             AppAction::ToggleAdblock => {
                 let on = !self.shield.is_enabled();
                 self.shield.set_enabled(on);
@@ -615,6 +668,7 @@ impl TerseApp {
     /// Finish background work that must run on the UI thread but outside request callbacks.
     pub fn apply_background_work(&mut self) {
         self.shield.apply_pending();
+        self.apply_media_results();
     }
 
     fn snapshot_session(&mut self) {
@@ -753,7 +807,18 @@ impl TerseApp {
         }
         let content = Rect::ltrb(0.0, content_top, w, h);
         let mut web_rect: Option<Rect> = None;
+        let mut start_rect: Option<Rect> = None;
         match page {
+            Page::NewTab | Page::Editor if self.start_theme.is_some() => {
+                // A custom Start Page: the shared web view covers the content area.
+                ui.g.fill_rect(content, 0.0, theme::page());
+                start_rect = Some(if windowed {
+                    let m = RESIZE_MARGIN;
+                    Rect::ltrb(content.l + m, content.t, content.r - m, content.b - m)
+                } else {
+                    content
+                });
+            }
             Page::NewTab => {
                 let tiles = &*self
                     .top_sites
@@ -766,6 +831,8 @@ impl TerseApp {
                     &mut actions,
                 );
             }
+            // The editor of a theme that no longer exists: nothing to show.
+            Page::Editor => ui.g.fill_rect(content, 0.0, theme::page()),
             Page::Settings => settings::render(
                 ui,
                 content,
@@ -781,6 +848,10 @@ impl TerseApp {
                     offset: local_offset_secs(),
                     telemetry: self.settings.telemetry,
                     perf_log: self.settings.perf_log,
+                    themes: &self.themes,
+                    can_undo: self.can_undo,
+                    media: &self.media_status,
+                    wallpaper: self.start_wallpaper.as_ref(),
                 },
                 &mut self.favicons,
                 &mut actions,
@@ -844,7 +915,32 @@ impl TerseApp {
             }
             _ => self.webview.show_only(None),
         }
+        if self.start_dirty {
+            self.start_dirty = false;
+            let json = self.start_init_json();
+            self.webview.start_page_set_init(json);
+        }
+        let bg = theme::page();
+        let bg = [bg.r, bg.g, bg.b].map(|v| (v.clamp(0.0, 1.0) * 255.0).round() as u8);
+        let start_phys = start_rect
+            .filter(|_| !self.minimized)
+            .map(|r| to_physical_rect(r, ui.g.scale));
+        let had_start = self.webview.start_page_live();
+        let view = self.start_theme.as_deref().map(|id| {
+            if page == Page::Editor { StartView::Editor(id) } else { StartView::Theme(id) }
+        });
+        self.webview.start_page_sync(view, start_phys, bg);
+        self.watch_theme_files(ui, page, had_start);
+        if start_phys.is_some() && !had_start {
+            // The web view is created asynchronously; check again shortly.
+            ui.request_frame_after(Duration::from_millis(50));
+        }
+        let start_next = self.webview.start_page_maintain();
         let (discarded, next) = self.webview.maintain(self.active);
+        let next = match (next, start_next) {
+            (Some(a), Some(b)) => Some(a.min(b)),
+            (a, b) => a.or(b),
+        };
         for id in discarded {
             if let Some(t) = self.tab_mut(id) {
                 t.loading = false;

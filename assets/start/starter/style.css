@@ -1,0 +1,34 @@
+/* Terse injects --terse-* colour variables that follow the browser theme. */
+html, body { margin: 0; height: 100%; }
+body {
+  background: var(--terse-page, #202124) var(--terse-wallpaper, none) center / cover no-repeat;
+  color: var(--terse-text, #e8eaed);
+  font: 14px system-ui, sans-serif;
+  overflow: hidden;
+}
+#wall-video {
+  position: fixed; inset: 0; width: 100%; height: 100%; object-fit: cover; z-index: 0;
+}
+main {
+  position: relative; z-index: 2;
+  display: flex; flex-direction: column; align-items: center;
+  padding-top: 34vh; gap: 28px;
+}
+#search { width: min(560px, 80vw); }
+#q {
+  width: 100%; box-sizing: border-box; padding: 13px 20px;
+  border-radius: 999px; border: 1px solid var(--terse-border, #3c4043);
+  background: var(--terse-field, #1e1f22); color: inherit; font-size: 16px; outline: none;
+}
+#q:focus { border-color: var(--terse-accent, #8ab4f8); }
+#tiles { display: flex; flex-wrap: wrap; justify-content: center; gap: 12px; max-width: 640px; }
+#tiles a {
+  display: flex; flex-direction: column; align-items: center; gap: 6px; width: 96px;
+  padding: 12px 6px; border-radius: 12px; color: inherit; text-decoration: none;
+}
+#tiles a:hover { background: var(--terse-tab-hover, rgba(255,255,255,.08)); }
+#tiles b {
+  display: grid; place-items: center; width: 40px; height: 40px; border-radius: 50%;
+  background: var(--terse-card, #29292e); font-size: 18px; font-weight: 500;
+}
+#tiles span { max-width: 100%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: 12px; }

@@ -6,7 +6,7 @@
 use crate::platform::gfx::{Align, Color, Pt, Rect, pt};
 use crate::model::omnibox::{self, Security};
 use crate::model::settings::SearchEngine;
-use crate::model::tab::{HISTORY_URL, Page, SETTINGS_URL, Tab};
+use crate::model::tab::{EDITOR_URL, HISTORY_URL, Page, SETTINGS_URL, Tab};
 use crate::app::actions::AppAction;
 use crate::ui::widgets::{button, icon_button, wash};
 use crate::ui::{Ui, icons, id_of, theme};
@@ -216,6 +216,7 @@ fn address_field(
             Page::NewTab => String::new(),
             Page::Settings => SETTINGS_URL.to_string(),
             Page::History => HISTORY_URL.to_string(),
+            Page::Editor => EDITOR_URL.to_string(),
             Page::Web => omnibox::display_url(&tab.url),
         };
         if shown.is_empty() {

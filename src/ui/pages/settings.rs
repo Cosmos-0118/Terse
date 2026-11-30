@@ -11,7 +11,9 @@ use crate::model::datetime::clock24;
 use crate::model::omnibox::host_of;
 use crate::model::settings::{AppSettings, MAX_SHORTCUTS, SearchEngine, ThemeId};
 use crate::model::storage;
-use crate::model::tab::{DIAGNOSTICS_URL, PRIVACY_URL};
+use crate::model::themes::Wallpaper;
+use std::time::Instant;
+use crate::model::tab::{CUSTOMIZE_URL, DIAGNOSTICS_URL, PRIVACY_URL};
 use crate::app::actions::AppAction;
 use crate::engine::favicon::FaviconCache;
 use crate::ui::widgets::{button, toggle, wash};
@@ -23,6 +25,16 @@ pub enum FilterStatus {
     Idle,
     Updating,
     Updated,
+    Failed(String),
+}
+
+/// Progress of picking and optimising a wallpaper.
+#[derive(Debug, Clone, Default)]
+pub enum MediaStatus {
+    #[default]
+    Idle,
+    Working(String),
+    Done(String),
     Failed(String),
 }
 
@@ -40,6 +52,13 @@ pub struct SettingsData<'a> {
     pub offset: i64,
     pub telemetry: bool,
     pub perf_log: bool,
+    /// Installed Start Page themes (Customize).
+    pub themes: &'a [String],
+    /// The active theme has a snapshot to go back to.
+    pub can_undo: bool,
+    pub media: &'a MediaStatus,
+    /// The active theme's wallpaper.
+    pub wallpaper: Option<&'a Wallpaper>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -50,6 +69,8 @@ enum Section {
     Privacy,
     Startup,
     NewTab,
+    /// Start Page themes, the user's effects and top-bar colours.
+    Customize,
     /// Not a pane: opens the History page in its own tab.
     History,
     /// Opt-in logging switches and where log files go.
@@ -59,12 +80,13 @@ enum Section {
 }
 
 impl Section {
-    const ALL: [Section; 9] = [
+    const ALL: [Section; 10] = [
         Section::Search,
         Section::Appearance,
         Section::Privacy,
         Section::Startup,
         Section::NewTab,
+        Section::Customize,
         Section::History,
         Section::Diagnostics,
         Section::Shortcuts,
@@ -78,6 +100,7 @@ impl Section {
             Section::Privacy => "Privacy and security",
             Section::Startup => "On startup",
             Section::NewTab => "New tab page",
+            Section::Customize => "Customize",
             Section::History => "History",
             Section::Diagnostics => "Diagnostics",
             Section::Shortcuts => "Keyboard shortcuts",
@@ -92,6 +115,7 @@ impl Section {
             Section::Privacy => "Block ads and trackers, and see what was stopped.",
             Section::Startup => "Choose what Terse shows when it starts.",
             Section::NewTab => "Choose the sites shown on the New Tab page.",
+            Section::Customize => "Make the New Tab page and the top bar your own.",
             Section::Diagnostics => "Off by default. While a switch is off, nothing is measured, collected or written.",
             Section::History => "",
             Section::Shortcuts => "Shortcuts that work everywhere in Terse.",
@@ -120,6 +144,7 @@ impl Section {
             Section::Privacy => icons::shield(g, c, s, col, false),
             Section::Startup => icons::power(g, c, s, col),
             Section::NewTab => icons::grid(g, c, s, col),
+            Section::Customize => icons::pencil(g, c, s, col),
             Section::History => icons::clock(g, c, s, col),
             Section::Diagnostics => icons::activity(g, c, s, col),
             Section::Shortcuts => icons::keyboard(g, c, s, col),
@@ -138,14 +163,23 @@ pub struct SettingsState {
     log_filter: Option<BlockKind>,
     /// Resolved the first time Diagnostics is shown, not on every frame.
     logs_dir: Option<String>,
+    /// Customize: theme whose Delete button asked to be confirmed, and when.
+    confirm_delete: Option<(String, Instant)>,
+    /// Customize: when the agent prompt was last copied ("Copied!" feedback).
+    copied_at: Option<Instant>,
 }
 
 impl SettingsState {
+    pub fn mark_copied(&mut self) {
+        self.copied_at = Some(Instant::now());
+    }
+
     /// Show the section a deep link names (terse://settings/privacy, .../diagnostics), from the top.
     pub fn deep_link(&mut self, url: &str) {
         self.section = match url {
             PRIVACY_URL => Section::Privacy,
             DIAGNOSTICS_URL => Section::Diagnostics,
+            CUSTOMIZE_URL => Section::Customize,
             _ => return,
         };
         self.scroll = 0.0;
@@ -250,6 +284,7 @@ pub fn render(
         Section::Privacy => privacy_section(ui, &mut c, pane, state, &data, actions),
         Section::Startup => startup_section(ui, &mut c, &data, actions),
         Section::NewTab => newtab_section(ui, &mut c, &data, favicons, actions),
+        Section::Customize => customize_section(ui, &mut c, state, &data, actions),
         Section::Shortcuts => shortcuts_section(ui, &mut c),
         Section::About => about_section(ui, &mut c),
         Section::Diagnostics => diagnostics_section(ui, &mut c, state, &data, actions),
@@ -809,6 +844,189 @@ fn newtab_section(
         actions.push(AppAction::AddShortcutPrompt);
     }
     c.y += (count + 1) as f32 * ROW_H;
+}
+
+const CONFIRM_DELETE_FOR: std::time::Duration = std::time::Duration::from_secs(4);
+const FEEDBACK_FOR: std::time::Duration = std::time::Duration::from_secs(3);
+
+/// A card row: title and description on the left, up to three buttons on the right.
+fn action_row(
+    ui: &mut Ui,
+    c: &mut Col,
+    key: &str,
+    title: &str,
+    desc: &str,
+    buttons: &[(&str, bool, AppAction)],
+    actions: &mut Vec<AppAction>,
+) {
+    let (bw, gap) = (112.0, 8.0);
+    let n = buttons.len() as f32;
+    let buttons_w = n * bw + (n - 1.0).max(0.0) * gap;
+    let y = c.y;
+    card(ui, c, ROW_H);
+    row_text(ui, c.x + PAD_X, c.right() - PAD_X - buttons_w - 12.0, y, ROW_H, title, desc, theme::text_dim());
+    let left = c.right() - PAD_X - buttons_w;
+    for (i, (label, enabled, action)) in buttons.iter().enumerate() {
+        let r = Rect::xywh(left + i as f32 * (bw + gap), y + (ROW_H - 36.0) / 2.0, bw, 36.0);
+        if button(ui, id_of((key, i)), r, label, *enabled) {
+            actions.push(action.clone());
+        }
+    }
+    c.y += ROW_H;
+}
+
+fn customize_section(
+    ui: &mut Ui,
+    c: &mut Col,
+    state: &mut SettingsState,
+    data: &SettingsData<'_>,
+    actions: &mut Vec<AppAction>,
+) {
+    let active = data.settings.start_page.as_deref();
+    if state.confirm_delete.as_ref().is_some_and(|(_, at)| at.elapsed() >= CONFIRM_DELETE_FOR) {
+        state.confirm_delete = None;
+    }
+    group_label_first(ui, c, "New tab page");
+    let rows = 1 + data.themes.len();
+    card(ui, c, rows as f32 * ROW_H);
+    for i in 0..rows {
+        let row = Rect::xywh(c.x, c.y + i as f32 * ROW_H, c.w, ROW_H);
+        if i > 0 {
+            divider(ui, c, row.t);
+        }
+        let (id, title, desc) = match i {
+            0 => (None, "Default", "The built-in New Tab page"),
+            n => (Some(&data.themes[n - 1]), data.themes[n - 1].as_str(), "Custom page from your themes folder"),
+        };
+        // The delete button is hit-tested before the row so a click on it doesn't select the row.
+        let mut right = c.right() - PAD_X - 40.0;
+        if let Some(theme_id) = id {
+            let confirming = state.confirm_delete.as_ref().is_some_and(|(t, _)| t == theme_id);
+            let r = Rect::xywh(right - 84.0, row.t + (ROW_H - 32.0) / 2.0, 84.0, 32.0);
+            if button(ui, id_of(("delete-theme", i)), r, if confirming { "Confirm?" } else { "Delete" }, true) {
+                if confirming {
+                    state.confirm_delete = None;
+                    actions.push(AppAction::DeleteTheme(theme_id.clone()));
+                } else {
+                    state.confirm_delete = Some((theme_id.clone(), Instant::now()));
+                }
+            }
+            if confirming {
+                ui.request_frame_after(CONFIRM_DELETE_FOR);
+            }
+            right = r.l - 12.0;
+        }
+        let on = active == id.map(String::as_str);
+        if choice_row(ui, id_of(("start-theme", i)), row, on) && !on {
+            actions.push(AppAction::SetStartPage(id.cloned()));
+        }
+        row_text(ui, c.x + PAD_X, right, row.t, ROW_H, title, desc, theme::text_dim());
+    }
+    c.y += rows as f32 * ROW_H;
+
+    group_label(ui, c, "Theme");
+    let has = active.is_some();
+    let buttons: [(&str, bool, AppAction); 5] = [
+        ("New theme", true, AppAction::NewTheme),
+        ("Open folder", true, AppAction::OpenThemeFolder),
+        ("Reload", has, AppAction::ReloadStartPage),
+        ("Undo change", has && data.can_undo, AppAction::UndoTheme),
+        ("Reset to starter", has, AppAction::ResetTheme),
+    ];
+    let gap = 8.0;
+    let bw = ((c.w - 2.0 * PAD_X - gap * (buttons.len() as f32 - 1.0)) / buttons.len() as f32).max(60.0);
+    card(ui, c, 64.0);
+    for (i, (label, enabled, action)) in buttons.into_iter().enumerate() {
+        let r = Rect::xywh(c.x + PAD_X + i as f32 * (bw + gap), c.y + 14.0, bw, 36.0);
+        if button(ui, id_of(("theme-btn", i)), r, label, enabled) {
+            actions.push(action);
+        }
+    }
+    c.y += 64.0;
+
+    group_label(ui, c, "Code");
+    action_row(
+        ui,
+        c,
+        "code-editor",
+        "Edit the theme's code",
+        "index.html, style.css, script.js and your effects, with live reload",
+        &[("Open editor", has, AppAction::OpenEditor)],
+        actions,
+    );
+
+    group_label(ui, c, "Wallpaper");
+    let desc = match data.media {
+        MediaStatus::Working(name) => format!("Optimising {name}..."),
+        MediaStatus::Failed(why) => why.clone(),
+        MediaStatus::Done(msg) => msg.clone(),
+        MediaStatus::Idle => match data.wallpaper {
+            Some(w) => format!("{} (\"{}\"){}", if w.kind == "video" { "Video" } else { "Image" }, w.file, w.note.as_deref().map(|n| format!(" - {n}")).unwrap_or_default()),
+            None if has => "None. Pick an image, GIF or video; it is resized and converted for you".to_string(),
+            None => "Choose a custom page above first".to_string(),
+        },
+    };
+    let working = matches!(data.media, MediaStatus::Working(_));
+    let has_wall = data.wallpaper.is_some();
+    action_row(
+        ui,
+        c,
+        "wallpaper",
+        "Wallpaper",
+        &desc,
+        &[
+            ("Choose...", has && !working, AppAction::ChooseWallpaper),
+            ("Match top bar", has_wall, AppAction::MatchTopBar),
+            ("Remove", has_wall, AppAction::RemoveWallpaper),
+        ],
+        actions,
+    );
+    if working {
+        ui.request_animation();
+    }
+
+    group_label(ui, c, "Use an AI agent");
+    let copied = state.copied_at.is_some_and(|t| t.elapsed() < FEEDBACK_FOR);
+    if copied {
+        ui.request_frame_after(FEEDBACK_FOR);
+    }
+    action_row(
+        ui,
+        c,
+        "agent-prompt",
+        "Copy prompt for AI agents",
+        "Paste it into your coding agent, then tell it what you want to change",
+        &[(if copied { "Copied!" } else { "Copy prompt" }, true, AppAction::CopyAgentPrompt)],
+        actions,
+    );
+
+    group_label(ui, c, "Your effects");
+    action_row(
+        ui,
+        c,
+        "effects",
+        "Effects folder",
+        "Drop a .js file in to add your own effect (see README.md)",
+        &[("Open folder", true, AppAction::OpenEffectsFolder)],
+        actions,
+    );
+
+    group_label(ui, c, "Top bar");
+    action_row(
+        ui,
+        c,
+        "reset-custom",
+        "Colours come from the theme's theme.json",
+        "Reset everything with Ctrl+Shift+Alt+R at any time",
+        &[("Reset all", true, AppAction::ResetCustomization)],
+        actions,
+    );
+}
+
+/// Heading for the first card of a section (no extra gap above it).
+fn group_label_first(ui: &mut Ui, c: &mut Col, title: &str) {
+    ui.g.text_ex(Rect::xywh(c.x + 4.0, c.y, c.w, 20.0), title, 13.0, theme::text_dim(), Align::Left, true, false);
+    c.y += 20.0 + 10.0;
 }
 
 fn shortcuts_section(ui: &mut Ui, c: &mut Col) {

@@ -1,7 +1,9 @@
 //! Everything that talks to Win32 / Direct2D / DirectWrite directly.
 
+pub mod clipboard;
 pub mod clock;
 pub mod edit_box;
+pub mod filedialog;
 pub mod gfx;
 pub mod wake;
 pub mod window;

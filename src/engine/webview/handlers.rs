@@ -86,6 +86,46 @@ fn request_favicon_png(wv: &ICoreWebView2_15, uri: String, tx: super::EventTx) {
     }
 }
 
+/// Browser shortcuts pressed while a page has focus are forwarded to the shell.
+pub(super) fn forward_shortcuts(controller: &ICoreWebView2Controller, tx: super::EventTx) {
+    let mut token = Default::default();
+    let _ = unsafe {
+        controller.add_AcceleratorKeyPressed(
+            &AcceleratorKeyPressedEventHandler::create(Box::new(move |_, args| {
+                let Some(args) = args else { return Ok(()) };
+                let mut kind = COREWEBVIEW2_KEY_EVENT_KIND::default();
+                let _ = args.KeyEventKind(&mut kind);
+                if kind != COREWEBVIEW2_KEY_EVENT_KIND_KEY_DOWN
+                    && kind != COREWEBVIEW2_KEY_EVENT_KIND_SYSTEM_KEY_DOWN
+                {
+                    return Ok(());
+                }
+                let mut status = COREWEBVIEW2_PHYSICAL_KEY_STATUS::default();
+                let _ = args.PhysicalKeyStatus(&mut status);
+                let mut vk = 0u32;
+                let _ = args.VirtualKey(&mut vk);
+                let down = |k: u16| GetKeyState(k as i32) < 0;
+                let shortcut = crate::model::shortcuts::from_virtual_key(
+                    vk,
+                    down(VK_CONTROL.0),
+                    down(VK_SHIFT.0),
+                    down(VK_MENU.0),
+                );
+                if let Some(s) = shortcut {
+                    let _ = args.SetHandled(true);
+                    // Ignore auto-repeat except for tab cycling.
+                    let repeat = status.WasKeyDown.as_bool();
+                    if !repeat || matches!(s, Shortcut::NextTab | Shortcut::PrevTab) {
+                        let _ = tx.send(WebEvent::Shortcut(s));
+                    }
+                }
+                Ok(())
+            })),
+            &mut token,
+        )
+    };
+}
+
 /// Per-tab state for the cosmetic bootstrap script.
 #[derive(Default)]
 struct CosmeticState {
@@ -1062,42 +1102,7 @@ impl ControllerCtx {
             }
 
             // Browser shortcuts pressed while the page has focus.
-            {
-                let tx = self.tx.clone();
-                let _ = controller.add_AcceleratorKeyPressed(
-                    &AcceleratorKeyPressedEventHandler::create(Box::new(move |_, args| {
-                        let Some(args) = args else { return Ok(()) };
-                        let mut kind = COREWEBVIEW2_KEY_EVENT_KIND::default();
-                        let _ = args.KeyEventKind(&mut kind);
-                        if kind != COREWEBVIEW2_KEY_EVENT_KIND_KEY_DOWN
-                            && kind != COREWEBVIEW2_KEY_EVENT_KIND_SYSTEM_KEY_DOWN
-                        {
-                            return Ok(());
-                        }
-                        let mut status = COREWEBVIEW2_PHYSICAL_KEY_STATUS::default();
-                        let _ = args.PhysicalKeyStatus(&mut status);
-                        let mut vk = 0u32;
-                        let _ = args.VirtualKey(&mut vk);
-                        let down = |k: u16| GetKeyState(k as i32) < 0;
-                        let shortcut = crate::model::shortcuts::from_virtual_key(
-                            vk,
-                            down(VK_CONTROL.0),
-                            down(VK_SHIFT.0),
-                            down(VK_MENU.0),
-                        );
-                        if let Some(s) = shortcut {
-                            let _ = args.SetHandled(true);
-                            // Ignore auto-repeat except for tab cycling.
-                            let repeat = status.WasKeyDown.as_bool();
-                            if !repeat || matches!(s, Shortcut::NextTab | Shortcut::PrevTab) {
-                                let _ = tx.send(WebEvent::Shortcut(s));
-                            }
-                        }
-                        Ok(())
-                    })),
-                    &mut token,
-                );
-            }
+            forward_shortcuts(controller, self.tx.clone());
 
             // Clicking into the page must clear the address bar's focus ring.
             {

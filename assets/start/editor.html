@@ -1,0 +1,211 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Edit theme</title>
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<style>
+  :root { color-scheme: dark; }
+  * { box-sizing: border-box; }
+  html, body { margin: 0; height: 100%; }
+  body {
+    display: grid; grid-template-columns: 240px 1fr; grid-template-rows: 44px 1fr 26px;
+    background: var(--terse-page, #202124); color: var(--terse-text, #e8eaed);
+    font: 13px system-ui, sans-serif; overflow: hidden;
+  }
+  header { grid-column: 1 / 3; display: flex; align-items: center; gap: 8px; padding: 0 12px;
+    background: var(--terse-toolbar, #2b2c30); border-bottom: 1px solid var(--terse-border, #3c4043); }
+  header h1 { font-size: 13px; font-weight: 600; margin: 0 8px 0 0; }
+  header .file { color: var(--terse-text-dim, #9aa0a6); flex: 1; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  button { font: inherit; color: inherit; background: var(--terse-field, #1e1f22); border: 1px solid var(--terse-border, #3c4043);
+    border-radius: 8px; padding: 5px 12px; cursor: pointer; }
+  button:hover { background: var(--terse-tab-hover, #35363a); }
+  button.primary { background: var(--terse-accent, #8ab4f8); color: #111; border-color: transparent; }
+  aside { overflow: auto; padding: 8px; background: var(--terse-frame, #1c1d20); border-right: 1px solid var(--terse-border, #3c4043); }
+  aside h2 { font-size: 11px; text-transform: uppercase; letter-spacing: .06em; color: var(--terse-text-dim, #9aa0a6); margin: 12px 6px 4px; }
+  aside a { display: block; padding: 5px 8px; border-radius: 6px; color: inherit; text-decoration: none; cursor: pointer;
+    overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  aside a:hover { background: var(--terse-tab-hover, #35363a); }
+  aside a.on { background: var(--terse-card, #29292e); color: var(--terse-accent, #8ab4f8); }
+  aside a.off { opacity: .45; cursor: default; }
+  aside form { display: flex; gap: 4px; margin: 6px 4px; }
+  aside input { flex: 1; min-width: 0; font: inherit; color: inherit; background: var(--terse-field, #1e1f22);
+    border: 1px solid var(--terse-border, #3c4043); border-radius: 6px; padding: 4px 8px; }
+  #edit { position: relative; overflow: hidden; font: 13px/1.55 ui-monospace, Consolas, monospace; }
+  #gutter, #hl, #ta { position: absolute; top: 0; bottom: 0; margin: 0; padding: 10px 0; }
+  #gutter { left: 0; width: 48px; text-align: right; padding-right: 10px; color: var(--terse-text-dim, #9aa0a6); opacity: .6;
+    overflow: hidden; white-space: pre; user-select: none; }
+  #hl, #ta { left: 48px; right: 0; padding-left: 10px; padding-right: 10px; white-space: pre; tab-size: 2; font: inherit; }
+  #hl { overflow: hidden; pointer-events: none; }
+  #ta { background: transparent; color: transparent; caret-color: var(--terse-text, #e8eaed); border: 0; outline: 0; resize: none;
+    overflow: auto; }
+  #ta::selection { background: rgba(138,180,248,.35); color: transparent; }
+  .c { color: #7f8791; font-style: italic; } .s { color: #a5d6a7; } .n { color: #f6b26b; } .k { color: #c792ea; }
+  .t { color: #82aaff; } .p { color: #89ddff; } .a { color: #ffcb6b; }
+  footer { grid-column: 1 / 3; display: flex; align-items: center; padding: 0 12px; background: var(--terse-toolbar, #2b2c30);
+    border-top: 1px solid var(--terse-border, #3c4043); color: var(--terse-text-dim, #9aa0a6); }
+  footer .err { color: #f28b82; }
+  #empty { display: grid; place-items: center; height: 100%; color: var(--terse-text-dim, #9aa0a6); }
+</style>
+</head>
+<body>
+<header>
+  <h1>Edit theme</h1>
+  <span class="file" id="name">Choose a file</span>
+  <button id="revert">Revert</button>
+  <button id="save" class="primary">Save</button>
+</header>
+<aside id="files"></aside>
+<main id="edit"><div id="empty">Pick a file on the left</div></main>
+<footer><span id="status">Changes are saved automatically; the New Tab page reloads when you open it.</span></footer>
+<script>
+const $ = (id) => document.getElementById(id);
+const esc = (s) => s.replace(/[&<>]/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;' }[c]));
+const EFFECT_TEMPLATE = `// Custom Terse effect. Use it with: await fx.use('NAME', { color: '255,255,255' });
+export default function (api, options) {
+  return {
+    frame(dt, t) {
+      const { ctx, width, height } = api;
+      ctx.fillStyle = 'rgba(' + (options.color ?? '255,255,255') + ',' + (0.1 + 0.1 * Math.sin(t)) + ')';
+      ctx.fillRect(0, 0, width, height);
+    },
+  };
+}
+`;
+
+// ---------------------------------------------------------------- highlighting
+const RULES = {
+  js: [['c', /\/\/.*|\/\*[\s\S]*?\*\//y], ['s', /'(?:\\.|[^'\\\n])*'|"(?:\\.|[^"\\\n])*"|`(?:\\.|[^`\\])*`/y],
+       ['n', /\b\d[\d_.]*\b/y], ['k', /\b(?:import|export|default|from|const|let|var|function|return|if|else|for|while|of|in|new|class|extends|async|await|try|catch|throw|null|true|false|undefined|this|typeof)\b/y]],
+  css: [['c', /\/\*[\s\S]*?\*\//y], ['s', /'(?:\\.|[^'\\\n])*'|"(?:\\.|[^"\\\n])*"/y], ['k', /@[\w-]+/y],
+        ['p', /--[\w-]+|[\w-]+(?=\s*:)/y], ['n', /#[0-9a-fA-F]{3,8}\b|\b\d[\d.]*(?:px|em|rem|%|vh|vw|s|ms|deg)?/y]],
+  html: [['c', /<!--[\s\S]*?-->/y], ['t', /<\/?[\w-]+/y], ['a', /[\w-]+(?==)/y], ['s', /"[^"]*"|'[^']*'/y]],
+  json: [['p', /"(?:\\.|[^"\\\n])*"(?=\s*:)/y], ['s', /"(?:\\.|[^"\\\n])*"/y], ['n', /-?\b\d[\d.eE+-]*\b/y], ['k', /\b(?:true|false|null)\b/y]],
+};
+const langOf = (p) => ({ js: 'js', css: 'css', html: 'html', svg: 'html', json: 'json' })[p.split('.').pop().toLowerCase()];
+function highlight(text, lang) {
+  const rules = RULES[lang];
+  if (!rules) return esc(text);
+  let out = '', i = 0, plain = 0;
+  const flush = (end) => { if (end > plain) out += esc(text.slice(plain, end)); };
+  while (i < text.length) {
+    let hit = null;
+    for (const [cls, re] of rules) {
+      re.lastIndex = i;
+      const m = re.exec(text);
+      if (m && m[0].length) { hit = [cls, m[0]]; break; }
+    }
+    if (hit) { flush(i); out += `<span class="${hit[0]}">${esc(hit[1])}</span>`; i += hit[1].length; plain = i; }
+    else i++;
+  }
+  flush(text.length);
+  return out;
+}
+
+// ---------------------------------------------------------------- state
+let files = [], current = null, saved = '', timer = 0, saving = false;
+let ta, hl, gutter;
+
+function status(msg, bad) { const s = $('status'); s.textContent = msg; s.className = bad ? 'err' : ''; }
+
+function buildEditor() {
+  $('edit').innerHTML = '<pre id="gutter"></pre><pre id="hl"></pre><textarea id="ta" spellcheck="false" wrap="off"></textarea>';
+  ta = $('ta'); hl = $('hl'); gutter = $('gutter');
+  ta.addEventListener('input', () => { render(); schedule(); });
+  ta.addEventListener('scroll', syncScroll);
+  ta.addEventListener('keydown', onKey);
+}
+function render() {
+  const text = ta.value;
+  hl.innerHTML = highlight(text, langOf(current)) + '\n';
+  const n = text.split('\n').length;
+  gutter.textContent = Array.from({ length: n }, (_, i) => i + 1).join('\n');
+  syncScroll();
+  $('name').textContent = current + (ta.value !== saved ? '  (unsaved)' : '');
+}
+function syncScroll() {
+  hl.scrollTop = ta.scrollTop; hl.scrollLeft = ta.scrollLeft; gutter.scrollTop = ta.scrollTop;
+}
+function onKey(e) {
+  if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 's') { e.preventDefault(); save(); return; }
+  if (e.key === 'Tab') {
+    e.preventDefault();
+    const { selectionStart: a, selectionEnd: b, value } = ta;
+    if (e.shiftKey) {
+      const ls = value.lastIndexOf('\n', a - 1) + 1;
+      if (value.startsWith('  ', ls)) { ta.setRangeText('', ls, ls + 2, 'preserve'); ta.selectionStart = Math.max(ls, a - 2); ta.selectionEnd = Math.max(ls, b - 2); }
+    } else { ta.setRangeText('  ', a, b, 'end'); }
+    render(); schedule();
+  }
+}
+function schedule() { clearTimeout(timer); timer = setTimeout(save, 1200); }
+
+async function save() {
+  clearTimeout(timer);
+  if (current == null || ta.value === saved || saving) return;
+  saving = true;
+  const text = ta.value;
+  try { await terse.fs.write(current, text); saved = text; status('Saved ' + current); }
+  catch (e) { status('Not saved: ' + e.message, true); }
+  saving = false;
+  render();
+}
+
+async function open(path) {
+  await save();
+  try {
+    const text = await terse.fs.read(path);
+    current = path; saved = text;
+    if (!ta) buildEditor();
+    ta.value = text; ta.scrollTop = 0; render(); drawFiles();
+    status('Editing ' + path);
+  } catch (e) { status('Can\'t open ' + path + ': ' + e.message, true); }
+}
+
+function drawFiles() {
+  const box = $('files'); box.textContent = '';
+  const group = (title, list, prefix) => {
+    const h = document.createElement('h2'); h.textContent = title; box.append(h);
+    for (const f of list) {
+      const a = document.createElement('a');
+      a.textContent = f.path.replace(prefix, ''); a.title = f.path;
+      if (!f.editable) a.className = 'off'; else a.onclick = () => open(f.path);
+      if (f.path === current) a.classList.add('on');
+      box.append(a);
+    }
+    const form = document.createElement('form');
+    const input = document.createElement('input'); input.placeholder = prefix ? 'new-effect' : 'new-file.js';
+    const add = document.createElement('button'); add.textContent = '+'; add.title = 'Create';
+    form.append(input, add);
+    form.onsubmit = async (e) => {
+      e.preventDefault();
+      let name = input.value.trim().replace(/\s+/g, '-');
+      if (!name) return;
+      if (prefix && !/\.js$/.test(name)) name += '.js';
+      const path = prefix + name;
+      try {
+        await terse.fs.write(path, prefix ? EFFECT_TEMPLATE.replace('NAME', name.replace(/\.js$/, '')) : '');
+        await refresh(); await open(path);
+      } catch (err) { status('Can\'t create ' + path + ': ' + err.message, true); }
+    };
+    box.append(form);
+  };
+  group('Theme', files.filter((f) => !f.path.startsWith('@effects/')), '');
+  group('My effects', files.filter((f) => f.path.startsWith('@effects/')), '@effects/');
+}
+async function refresh() { files = await terse.fs.list(); drawFiles(); }
+
+$('save').onclick = save;
+$('revert').onclick = () => { if (current != null) { ta.value = saved; render(); status('Reverted to the saved version'); } };
+window.addEventListener('beforeunload', () => { if (current != null && ta && ta.value !== saved) save(); });
+window.addEventListener('terse:visibility', (e) => { if (!e.detail.visible) save(); });
+
+(async () => {
+  await terse.ready;
+  await refresh();
+  const first = files.find((f) => f.path === 'index.html' && f.editable) || files.find((f) => f.editable);
+  if (first) open(first.path);
+})();
+</script>
+</body>
+</html>

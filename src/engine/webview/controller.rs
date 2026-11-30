@@ -221,6 +221,8 @@ pub(super) struct Shared {
     /// Where hidden tabs were scrolled to (address, offset), kept past a discard so the page
     /// can be put back where it was left.
     pub(super) scroll: HashMap<u64, (String, f64)>,
+    /// The shared Start Page web view (custom New Tab themes).
+    pub(super) start: super::startpage::StartPage,
 }
 
 /// Page script run when a tab is hidden: its address and vertical scroll offset.

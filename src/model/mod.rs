@@ -9,3 +9,4 @@ pub mod settings;
 pub mod shortcuts;
 pub mod storage;
 pub mod tab;
+pub mod themes;

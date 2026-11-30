@@ -208,6 +208,15 @@ pub fn palette(g: &mut Gfx, c: Pt, s: f32, col: Color) {
     }
 }
 
+/// Pencil (Customize / edit).
+pub fn pencil(g: &mut Gfx, c: Pt, s: f32, col: Color) {
+    let u = s / 24.0;
+    let p = |x: f32, y: f32| pt(c.x + x * u, c.y + y * u);
+    let outline = [p(-9.0, 9.0), p(-7.8, 3.2), p(1.4, -6.0), p(6.0, -1.4), p(-3.2, 7.8), p(-9.0, 9.0)];
+    g.polyline(&outline, col, W);
+    g.line(p(-7.8, 3.2), p(-3.2, 7.8), col, W);
+}
+
 /// Four tiles (New Tab page shortcuts).
 pub fn grid(g: &mut Gfx, c: Pt, s: f32, col: Color) {
     let k = s * 0.36;

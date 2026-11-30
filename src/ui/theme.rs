@@ -328,7 +328,77 @@ macro_rules! accessors {
 }
 
 accessors!(
-    frame, toolbar, tab_hover, field, field_hover, page, card, button_hover, button_press,
-    border, divider, text, text_dim, text_faint, icon, accent, accent_strong, danger, success,
+    field_hover, card, button_hover, button_press,
+    border, divider, text_dim, text_faint, icon, accent_strong, danger, success,
     warn, toggle_off, chip, chip_hover, card_border, selected, scroll_thumb, keycap, keycap_edge,
 );
+
+// ------------------------------------------------------------------ Start Page overrides
+
+/// Colours a Start Page theme (`theme.json` > `chrome`) may replace, one lock-free slot each:
+/// `0` is unset, otherwise `0xFF000000 | 0xRRGGBB`.
+const OVERRIDE_SLOTS: usize = 7;
+static OVERRIDES: [std::sync::atomic::AtomicU32; OVERRIDE_SLOTS] =
+    [const { std::sync::atomic::AtomicU32::new(0) }; OVERRIDE_SLOTS];
+
+fn unpacked(v: u32) -> Option<Color> {
+    (v != 0).then(|| Color::rgb((v >> 16) as u8, (v >> 8) as u8, v as u8))
+}
+
+macro_rules! overridable {
+    ($($slot:literal => $name:ident),* $(,)?) => {
+        $(
+            #[inline]
+            pub fn $name() -> Color {
+                unpacked(OVERRIDES[$slot].load(Ordering::Relaxed)).unwrap_or_else(|| palette().$name)
+            }
+        )*
+    };
+}
+
+overridable!(0 => frame, 1 => toolbar, 2 => tab_hover, 3 => field, 4 => page, 5 => text, 6 => accent);
+
+fn luminance(c: Color) -> f32 {
+    0.2126 * c.r + 0.7152 * c.g + 0.0722 * c.b
+}
+
+/// Applies a theme's colour overrides (`None` clears them). A text colour that would be hard to
+/// read on the toolbar or page is ignored. Returns whether anything changed.
+pub fn set_overrides(o: Option<&crate::model::themes::ChromeOverrides>) -> bool {
+    let o = o.map(|o| o.sanitized()).unwrap_or_default();
+    let pack = |v: &Option<String>| {
+        v.as_deref()
+            .and_then(crate::model::themes::parse_hex)
+            .map_or(0, |[r, g, b]| 0xFF00_0000 | (r as u32) << 16 | (g as u32) << 8 | b as u32)
+    };
+    let mut next = [
+        pack(&o.frame),
+        pack(&o.toolbar),
+        pack(&o.tab_hover),
+        pack(&o.field),
+        pack(&o.page),
+        pack(&o.text),
+        pack(&o.accent),
+    ];
+    if let Some(text) = unpacked(next[5]) {
+        let base = |slot: usize, fallback: Color| unpacked(next[slot]).unwrap_or(fallback);
+        let p = palette();
+        let worst = (luminance(text) - luminance(base(1, p.toolbar)))
+            .abs()
+            .min((luminance(text) - luminance(base(4, p.page))).abs());
+        if worst < 0.35 {
+            next[5] = 0;
+        }
+    }
+    let mut changed = false;
+    for (slot, v) in OVERRIDES.iter().zip(next) {
+        changed |= slot.swap(v, Ordering::Relaxed) != v;
+    }
+    changed
+}
+
+/// Colour as `#rrggbb`, for the Start Page's CSS variables.
+pub fn hex(c: Color) -> String {
+    let b = |v: f32| (v.clamp(0.0, 1.0) * 255.0).round() as u8;
+    format!("#{:02x}{:02x}{:02x}", b(c.r), b(c.g), b(c.b))
+}

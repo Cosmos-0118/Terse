@@ -7,6 +7,10 @@ pub const SETTINGS_URL: &str = "terse://settings";
 pub const HISTORY_URL: &str = "terse://history";
 /// Settings opened on Privacy and security (ad blocking and the activity log).
 pub const PRIVACY_URL: &str = "terse://settings/privacy";
+/// The theme code editor.
+pub const EDITOR_URL: &str = "terse://editor";
+/// Settings opened on Customize (Start Page themes, effects, top-bar colours).
+pub const CUSTOMIZE_URL: &str = "terse://settings/customize";
 /// Settings opened on Diagnostics (opt-in logging).
 pub const DIAGNOSTICS_URL: &str = "terse://settings/diagnostics";
 /// Pages that became Settings sections; old sessions may still hold them.
@@ -18,6 +22,8 @@ pub enum Page {
     NewTab,
     Settings,
     History,
+    /// The Start Page theme editor (shown by the shared Start Page web view).
+    Editor,
     Web,
 }
 
@@ -25,9 +31,10 @@ impl Page {
     pub fn of(url: &str) -> Page {
         match url {
             "" | NEW_TAB_URL | "about:blank" => Page::NewTab,
-            SETTINGS_URL | PRIVACY_URL | DIAGNOSTICS_URL => Page::Settings,
+            SETTINGS_URL | PRIVACY_URL | DIAGNOSTICS_URL | CUSTOMIZE_URL => Page::Settings,
             u if LEGACY_SETTINGS_URLS.contains(&u) => Page::Settings,
             HISTORY_URL => Page::History,
+            EDITOR_URL => Page::Editor,
             _ => Page::Web,
         }
     }
@@ -228,6 +235,7 @@ impl Tab {
             Page::NewTab => "New Tab".to_string(),
             Page::Settings => "Settings".to_string(),
             Page::History => "History".to_string(),
+            Page::Editor => "Edit theme".to_string(),
             Page::Web => host_of(&self.url).unwrap_or_else(|| self.url.clone()),
         }
     }

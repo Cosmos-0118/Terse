@@ -56,6 +56,32 @@ pub enum AppAction {
     Minimize,
     ToggleMaximize,
     CloseWindow,
+    /// Open Settings on the Customize section.
+    OpenCustomize,
+    /// Use this Start Page theme for New Tab (`None`: the built-in page).
+    SetStartPage(Option<String>),
+    /// Create a theme from the starter template and use it.
+    NewTheme,
+    /// Restore the active theme's starter files (the old ones are snapshotted first).
+    ResetTheme,
+    /// Restore the active theme's last snapshot.
+    UndoTheme,
+    ReloadStartPage,
+    OpenThemeFolder,
+    OpenEffectsFolder,
+    /// Drop every Start Page and top-bar customization.
+    ResetCustomization,
+    /// Permanently delete a theme folder.
+    DeleteTheme(String),
+    /// Copy the briefing for AI coding agents to the clipboard.
+    CopyAgentPrompt,
+    /// Pick an image, GIF or video wallpaper for the active theme.
+    ChooseWallpaper,
+    RemoveWallpaper,
+    /// Colour the top bar from the wallpaper's palette.
+    MatchTopBar,
+    /// Open the theme code editor in its own tab.
+    OpenEditor,
 }
 
 /// Window operations the controller asks the shell to perform.
