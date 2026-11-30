@@ -5,6 +5,13 @@ use std::path::PathBuf;
 use serde::{Deserialize, Serialize};
 
 pub fn data_dir() -> PathBuf {
+    // `TERSE_DATA_DIR` points the whole app (settings, session, WebView2 profile, logs) at a
+    // throwaway folder so automated runs never touch the real profile.
+    if let Some(dir) = std::env::var_os("TERSE_DATA_DIR").filter(|d| !d.is_empty()) {
+        let dir = PathBuf::from(dir);
+        let _ = std::fs::create_dir_all(&dir);
+        return dir;
+    }
     if let Some(proj) = directories::ProjectDirs::from("dev", "terse", "Terse") {
         let dir = proj.data_local_dir().to_path_buf();
         let _ = std::fs::create_dir_all(&dir);
