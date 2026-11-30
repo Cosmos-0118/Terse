@@ -55,6 +55,8 @@ pub struct ToolbarData<'a> {
     pub download_done_badge: bool,
     /// Whether the active tab's URL is currently bookmarked.
     pub bookmarked: bool,
+    /// True when this window is an Incognito window.
+    pub incognito: bool,
 }
 
 pub fn render(
@@ -124,7 +126,13 @@ pub fn render(
     // Right-hand buttons are anchored to the true right edge so PAD matches on both sides;
     // the address field fills whatever is left in between.
     let gear_left = full.r - PAD - BTN;
-    let dl_left = gear_left - BTN_GAP - BTN;
+    let incog_w = if data.incognito {
+        if full.w() >= 520.0 { 98.0 } else { BTN }
+    } else {
+        BTN
+    };
+    let incog_left = gear_left - BTN_GAP - incog_w;
+    let dl_left = incog_left - BTN_GAP - BTN;
     let shield_w = shield_width(tab.blocked);
     let shield_left = dl_left - BTN_GAP - shield_w;
     let toast = data.toast.filter(|_| full.w() >= 520.0);
@@ -167,6 +175,23 @@ pub fn render(
         tab.page() == Page::Downloads,
         actions,
     );
+    let incog_rect = btn_at(incog_left, incog_w);
+    if data.incognito {
+        incognito_badge(ui, incog_rect, incog_w > BTN + 4.0, actions);
+    } else {
+        if icon_button(ui, id_of("tb-incognito"), incog_rect, true, |g, c, col| {
+            icons::incognito(g, c, 17.0, col)
+        })
+        .clicked
+        {
+            actions.push(AppAction::NewIncognitoWindow);
+        }
+        ui.tooltip(
+            id_of("tb-incognito"),
+            incog_rect,
+            "New Incognito window (Ctrl+Shift+N)",
+        );
+    }
     let gear_rect = btn_at(gear_left, BTN);
     if icon_button(ui, id_of("tb-gear"), gear_rect, true, |g, c, col| {
         icons::gear(g, c, 16.0, col)
@@ -275,6 +300,7 @@ fn address_field(
         (Page::History, _) if !editing => icons::clock(&mut ui.g, icon_c, 14.0, theme::text_dim()),
         (Page::Downloads, _) if !editing => icons::download(&mut ui.g, icon_c, 14.0, theme::text_dim()),
         (Page::Bookmarks, _) if !editing => icons::star(&mut ui.g, icon_c, 14.0, theme::text_dim(), true),
+        (Page::Incognito, _) if !editing => icons::incognito(&mut ui.g, icon_c, 14.0, theme::accent()),
         _ => icons::search(&mut ui.g, icon_c, 14.0, theme::text_dim()),
     }
 
@@ -298,6 +324,7 @@ fn address_field(
             Page::History => HISTORY_URL.to_string(),
             Page::Downloads => DOWNLOADS_URL.to_string(),
             Page::Bookmarks => BOOKMARKS_URL.to_string(),
+            Page::Incognito => crate::model::tab::INCOGNITO_URL.to_string(),
             Page::Editor => EDITOR_URL.to_string(),
             Page::Web => omnibox::display_url(&tab.url),
         };
@@ -379,6 +406,39 @@ fn notice_pill(ui: &mut Ui, rect: Rect, popup: bool, actions: &mut Vec<AppAction
     let trust = Rect::xywh(allow.r + 6.0, rect.t, 78.0, rect.h());
     if button(ui, id_of("tb-trust"), trust, "Trust site", true) {
         actions.push(AppAction::ToggleSiteTrust);
+    }
+}
+
+/// Prominent tinted pill in Incognito windows; clicking opens the Incognito window menu.
+fn incognito_badge(ui: &mut Ui, rect: Rect, show_label: bool, actions: &mut Vec<AppAction>) {
+    let id = id_of("tb-incognito-badge");
+    let resp = ui.interact(id, rect);
+    let (h, p) = ui.hover_press(id, &resp);
+    let pill = Rect::ltrb(rect.l, rect.t + 3.0, rect.r, rect.b - 3.0);
+    let r = pill.h() / 2.0;
+    let base = theme::accent().mul_alpha(0.16 + 0.08 * h + 0.06 * p);
+    ui.g.fill_rect(pill, r, base);
+    ui.g.stroke_rect(pill, r, theme::accent().mul_alpha(0.32), 1.0);
+    let fg = theme::accent().lerp(theme::text(), h * 0.25);
+    if show_label {
+        icons::incognito(&mut ui.g, pt(pill.l + 16.0, pill.center().y), 15.0, fg);
+        ui.g.text_ex(
+            Rect::ltrb(pill.l + 28.0, pill.t, pill.r - 8.0, pill.b),
+            "Incognito",
+            12.0,
+            fg,
+            Align::Left,
+            true,
+            true,
+        );
+    } else {
+        icons::incognito(&mut ui.g, pill.center(), 16.0, fg);
+    }
+    ui.tooltip(id, rect, "Incognito window menu");
+    if resp.clicked {
+        actions.push(AppAction::IncognitoMenu {
+            pos: pt(pill.l, pill.b + 4.0),
+        });
     }
 }
 

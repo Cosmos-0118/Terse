@@ -514,6 +514,54 @@ pub fn file_category(g: &mut Gfx, c: Pt, s: f32, col: Color, cat: crate::model::
     }
 }
 
+/// Incognito silhouette: fedora hat + glasses.
+pub fn incognito(g: &mut Gfx, c: Pt, s: f32, col: Color) {
+    let w = (s * 0.1).clamp(1.4, 2.4);
+    // Brim
+    let brim_y = c.y - s * 0.03;
+    g.line(pt(c.x - s * 0.45, brim_y), pt(c.x + s * 0.45, brim_y), col, w);
+    // Hat crown
+    g.polyline(
+        &[
+            pt(c.x - s * 0.30, brim_y),
+            pt(c.x - s * 0.21, c.y - s * 0.38),
+            pt(c.x, c.y - s * 0.33),
+            pt(c.x + s * 0.21, c.y - s * 0.38),
+            pt(c.x + s * 0.30, brim_y),
+        ],
+        col,
+        w,
+    );
+    // Glasses lenses + bridge
+    let lens_y = c.y + s * 0.23;
+    let lens_dx = s * 0.21;
+    let lens_r = s * 0.145;
+    g.stroke_circle(pt(c.x - lens_dx, lens_y), lens_r, col, w);
+    g.stroke_circle(pt(c.x + lens_dx, lens_y), lens_r, col, w);
+    g.line(
+        pt(c.x - lens_dx + lens_r, lens_y - s * 0.02),
+        pt(c.x + lens_dx - lens_r, lens_y - s * 0.02),
+        col,
+        w,
+    );
+}
+
+/// Eye glyph (used to open Incognito details).
+pub fn eye(g: &mut Gfx, c: Pt, s: f32, col: Color) {
+    let w = (s * 0.095).clamp(1.4, 2.0);
+    let p = |x: f32, y: f32| pt(c.x + x * s, c.y + y * s);
+    let left = p(-0.46, 0.0);
+    let right = p(0.46, 0.0);
+    let mut upper = vec![left];
+    upper.extend(quad(left, p(0.0, -0.46), right, 16));
+    g.polyline(&upper, col, w);
+    let mut lower = vec![left];
+    lower.extend(quad(left, p(0.0, 0.46), right, 16));
+    g.polyline(&lower, col, w);
+    g.stroke_circle(c, s * 0.16, col, w);
+    g.fill_circle(c, s * 0.055, col);
+}
+
 /// Indeterminate spinner for loading tabs.
 pub fn spinner(g: &mut Gfx, c: Pt, s: f32, col: Color, time: f64) {
     let r = s * 0.42;

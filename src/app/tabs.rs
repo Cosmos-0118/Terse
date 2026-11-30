@@ -96,7 +96,7 @@ impl TerseApp {
         let Some(idx) = self.index_of(id) else { return };
         let tab = self.tabs.remove(idx);
         self.webview.close(id);
-        if tab.page() == Page::Web {
+        if !self.incognito && tab.page() == Page::Web {
             self.closed.push(SavedTab {
                 url: tab.url,
                 title: tab.title,
@@ -107,7 +107,9 @@ impl TerseApp {
                 self.closed.remove(0);
             }
         }
-        self.session_dirty = true;
+        if !self.incognito {
+            self.session_dirty = true;
+        }
 
         if self.tabs.is_empty() {
             self.open_tab(NEW_TAB_URL, 0);
@@ -146,6 +148,9 @@ impl TerseApp {
     }
 
     pub(super) fn reopen_closed_tab(&mut self) {
+        if self.incognito {
+            return;
+        }
         if let Some(saved) = self.closed.pop() {
             let at = self.active_index() + 1;
             let id = self.open_tab(&saved.url, at);

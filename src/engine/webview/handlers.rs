@@ -11,24 +11,24 @@ use std::collections::HashSet;
 use crate::engine::adblock::{AdblockShield, CosmeticPage, RedirectHit, Verdict};
 
 use webview2_com::Microsoft::Web::WebView2::Win32::{
-    COREWEBVIEW2_FAVICON_IMAGE_FORMAT_PNG, COREWEBVIEW2_KEY_EVENT_KIND,
-    COREWEBVIEW2_KEY_EVENT_KIND_KEY_DOWN,
-    COREWEBVIEW2_KEY_EVENT_KIND_SYSTEM_KEY_DOWN,
-    COREWEBVIEW2_PHYSICAL_KEY_STATUS, COREWEBVIEW2_WEB_RESOURCE_CONTEXT,
-    COREWEBVIEW2_WEB_RESOURCE_CONTEXT_ALL, COREWEBVIEW2_WEB_RESOURCE_CONTEXT_DOCUMENT,
-    COREWEBVIEW2_WEB_RESOURCE_CONTEXT_FETCH, COREWEBVIEW2_WEB_RESOURCE_CONTEXT_IMAGE,
-    COREWEBVIEW2_WEB_RESOURCE_CONTEXT_MEDIA, COREWEBVIEW2_WEB_RESOURCE_CONTEXT_SCRIPT,
-    COREWEBVIEW2_WEB_RESOURCE_CONTEXT_STYLESHEET,
+    COREWEBVIEW2_CONTEXT_MENU_ITEM_KIND_COMMAND, COREWEBVIEW2_FAVICON_IMAGE_FORMAT_PNG,
+    COREWEBVIEW2_KEY_EVENT_KIND, COREWEBVIEW2_KEY_EVENT_KIND_KEY_DOWN,
+    COREWEBVIEW2_KEY_EVENT_KIND_SYSTEM_KEY_DOWN, COREWEBVIEW2_PHYSICAL_KEY_STATUS,
+    COREWEBVIEW2_WEB_RESOURCE_CONTEXT, COREWEBVIEW2_WEB_RESOURCE_CONTEXT_ALL,
+    COREWEBVIEW2_WEB_RESOURCE_CONTEXT_DOCUMENT, COREWEBVIEW2_WEB_RESOURCE_CONTEXT_FETCH,
+    COREWEBVIEW2_WEB_RESOURCE_CONTEXT_IMAGE, COREWEBVIEW2_WEB_RESOURCE_CONTEXT_MEDIA,
+    COREWEBVIEW2_WEB_RESOURCE_CONTEXT_SCRIPT, COREWEBVIEW2_WEB_RESOURCE_CONTEXT_STYLESHEET,
     COREWEBVIEW2_WEB_RESOURCE_CONTEXT_XML_HTTP_REQUEST, ICoreWebView2, ICoreWebView2_2,
-    ICoreWebView2_8, ICoreWebView2_15, ICoreWebView2Controller, ICoreWebView2Environment,
-    ICoreWebView2WebResourceResponse, COREWEBVIEW2_NAVIGATION_KIND_NEW_DOCUMENT,
-    ICoreWebView2Deferral, ICoreWebView2NavigationStartingEventArgs,
-    ICoreWebView2NavigationStartingEventArgs3, ICoreWebView2NewWindowRequestedEventArgs,
-    ICoreWebView2NewWindowRequestedEventArgs3,
+    ICoreWebView2_8, ICoreWebView2_11, ICoreWebView2_15, ICoreWebView2Controller,
+    ICoreWebView2Environment, ICoreWebView2Environment9, ICoreWebView2WebResourceResponse,
+    COREWEBVIEW2_NAVIGATION_KIND_NEW_DOCUMENT, ICoreWebView2Deferral,
+    ICoreWebView2NavigationStartingEventArgs, ICoreWebView2NavigationStartingEventArgs3,
+    ICoreWebView2NewWindowRequestedEventArgs, ICoreWebView2NewWindowRequestedEventArgs3,
 };
 use webview2_com::{
     AcceleratorKeyPressedEventHandler, AddScriptToExecuteOnDocumentCreatedCompletedHandler,
     ContainsFullScreenElementChangedEventHandler, ContentLoadingEventHandler,
+    ContextMenuRequestedEventHandler, CustomItemSelectedEventHandler,
     DOMContentLoadedEventHandler, DocumentTitleChangedEventHandler, FaviconChangedEventHandler,
     GetFaviconCompletedHandler, IsDocumentPlayingAudioChangedEventHandler,
     IsMutedChangedEventHandler,
@@ -820,13 +820,31 @@ impl ControllerCtx {
                 let nav = Rc::clone(&nav);
                 let shared = Rc::clone(&self.shared);
                 let _ = webview.add_NavigationCompleted(
-                    &NavigationCompletedEventHandler::create(Box::new(move |sender, _| {
+                    &NavigationCompletedEventHandler::create(Box::new(move |sender, args| {
                         // Covers failed loads that never reach ContentLoading.
                         super::controller::reveal_if_held(&shared, tab);
                         if let Some(wv) = sender.as_ref() {
                             let mut src = PWSTR::null();
-                            if wv.Source(&mut src).is_ok() && is_web(&take_pwstr(src)) {
-                                nav.committed_web.set(true);
+                            if wv.Source(&mut src).is_ok() {
+                                let src = take_pwstr(src);
+                                if is_web(&src) {
+                                    nav.committed_web.set(true);
+                                    // Network failure: replace the browser's error page with ours.
+                                    let mut ok = BOOL(1);
+                                    let mut status = Default::default();
+                                    if let Some(a) = args.as_ref()
+                                        && a.IsSuccess(&mut ok).is_ok()
+                                        && !ok.as_bool()
+                                        && a.WebErrorStatus(&mut status).is_ok()
+                                        && let Some(f) = super::neterror::failure(status)
+                                    {
+                                        super::controller::run_script(
+                                            wv,
+                                            &super::neterror::replace_script(&src, &f),
+                                            |_| {},
+                                        );
+                                    }
+                                }
                             }
                         }
                         let restore = nav.restore_scroll.borrow_mut().take();
@@ -1167,6 +1185,70 @@ impl ControllerCtx {
 
             // Browser shortcuts pressed while the page has focus.
             forward_shortcuts(controller, self.tx.clone());
+
+            // Add "Open link in Incognito window" to the native right-click menu on links.
+            if let Ok(wv11) = webview.cast::<ICoreWebView2_11>()
+                && let Ok(env9) = env.cast::<ICoreWebView2Environment9>()
+            {
+                let tx = self.tx.clone();
+                let _ = wv11.add_ContextMenuRequested(
+                    &ContextMenuRequestedEventHandler::create(Box::new(move |_, args| {
+                        let Some(args) = args else { return Ok(()) };
+                        let Ok(target) = args.ContextMenuTarget() else { return Ok(()) };
+                        let mut has_link = BOOL(0);
+                        if target.HasLinkUri(&mut has_link).is_err() || !has_link.as_bool() {
+                            return Ok(());
+                        }
+                        let mut raw = PWSTR::null();
+                        if target.LinkUri(&mut raw).is_err() {
+                            return Ok(());
+                        }
+                        let uri = take_pwstr(raw);
+                        if !(uri.starts_with("http://") || uri.starts_with("https://")) {
+                            return Ok(());
+                        }
+                        let Ok(items) = args.MenuItems() else { return Ok(()) };
+                        let Ok(custom) = env9.CreateContextMenuItem(
+                            w!("Open link in Incognito window"),
+                            None,
+                            COREWEBVIEW2_CONTEXT_MENU_ITEM_KIND_COMMAND,
+                        ) else {
+                            return Ok(());
+                        };
+                        let tx_click = tx.clone();
+                        let mut item_token = 0i64;
+                        let _ = custom.add_CustomItemSelected(
+                            &CustomItemSelectedEventHandler::create(Box::new(move |_, _| {
+                                let _ = tx_click.send(WebEvent::OpenInIncognito(uri.clone()));
+                                Ok(())
+                            })),
+                            &mut item_token,
+                        );
+                        // Insert right after "Open link in new window/tab" when present.
+                        let mut count = 0u32;
+                        let _ = items.Count(&mut count);
+                        let mut insert_at = count.min(1);
+                        for i in 0..count {
+                            if let Ok(existing) = items.GetValueAtIndex(i) {
+                                let mut name_raw = PWSTR::null();
+                                if existing.Name(&mut name_raw).is_ok() {
+                                    let name = take_pwstr(name_raw);
+                                    if name == "openLinkInNewWindow" {
+                                        insert_at = i + 1;
+                                        break;
+                                    }
+                                    if name == "openLinkInNewTab" {
+                                        insert_at = i + 1;
+                                    }
+                                }
+                            }
+                        }
+                        let _ = items.InsertValueAtIndex(insert_at, &custom);
+                        Ok(())
+                    })),
+                    &mut token,
+                );
+            }
 
             {
                 let tx = self.tx.clone();

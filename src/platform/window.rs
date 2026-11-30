@@ -2,6 +2,8 @@
 //! Painting is done by `ui` on Direct2D; the address bar is `edit_box`.
 
 use std::cell::RefCell;
+use std::os::windows::process::CommandExt;
+use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread::{self, JoinHandle};
@@ -28,11 +30,12 @@ use windows::Win32::UI::HiDpi::{
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     GetFocus, ReleaseCapture, SetCapture, SetFocus, TME_LEAVE, TRACKMOUSEEVENT, TrackMouseEvent,
 };
+use windows::Win32::UI::Shell::SetCurrentProcessExplicitAppUserModelID;
 use windows::Win32::UI::WindowsAndMessaging::*;
 use windows_core::{HSTRING, PCWSTR, w};
 
 use crate::app::actions::ContextMenuEntry;
-use crate::app::{AppAction, TerseApp, WinCmd};
+use crate::app::{AppAction, LaunchConfig, TerseApp, WinCmd};
 use crate::platform::gfx::{Gfx, Pt, pt};
 use crate::model::shortcuts;
 use crate::ui::chrome::tabstrip;
@@ -260,11 +263,42 @@ unsafe fn load_app_icon(hinst: HINSTANCE, dpi: u32, big: bool) -> HICON {
 
 // ------------------------------------------------------------------- entry
 
-pub fn run(rt: Handle) -> i32 {
+/// Launches a fresh Terse browser window (normal or Incognito), optionally opening `url`.
+pub fn spawn_window(incognito: bool, url: Option<&str>) {
+    const CREATE_NEW_PROCESS_GROUP: u32 = 0x0000_0200;
+    let Ok(exe) = std::env::current_exe() else {
+        return;
+    };
+    let mut cmd = Command::new(exe);
+    if incognito {
+        cmd.arg("--incognito");
+    }
+    if let Some(u) = url.map(str::trim).filter(|u| !u.is_empty()) {
+        cmd.arg("--").arg(u);
+    }
+    // Avoid holding a directory lock on an arbitrary launch CWD unless TERSE_DATA_DIR is relative.
+    let relative_data_dir = std::env::var_os("TERSE_DATA_DIR")
+        .is_some_and(|d| !std::path::Path::new(&d).is_absolute());
+    if !relative_data_dir {
+        cmd.current_dir(std::env::temp_dir());
+    }
+    cmd.stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .creation_flags(CREATE_NEW_PROCESS_GROUP);
+    let _ = cmd.spawn();
+}
+
+pub fn run(rt: Handle, launch: LaunchConfig) -> i32 {
     unsafe {
         let _ = SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
         // WebView2 needs a single-threaded COM apartment on the UI thread.
         let _ = OleInitialize(None);
+
+        // Give Incognito windows their own Windows taskbar group so they never merge into normal ones.
+        if launch.incognito {
+            let _ = SetCurrentProcessExplicitAppUserModelID(w!("Terse.Browser.Incognito"));
+        }
 
         let hmod = GetModuleHandleW(None).unwrap_or_default();
         let hinst = HINSTANCE(hmod.0);
@@ -286,11 +320,16 @@ pub fn run(rt: Handle) -> i32 {
         };
         RegisterClassExW(&wc);
 
+        let initial_title = if launch.incognito {
+            w!("Terse (Incognito)")
+        } else {
+            w!("Terse")
+        };
         let sys_scale = sys_dpi as f32 / 96.0;
         let Ok(hwnd) = CreateWindowExW(
             WINDOW_EX_STYLE(0),
             class,
-            w!("Terse"),
+            initial_title,
             // No WS_CAPTION: the tab strip is the title bar and Windows must never draw one.
             WS_THICKFRAME
                 | WS_SYSMENU
@@ -337,7 +376,7 @@ pub fn run(rt: Handle) -> i32 {
         let (edit, edit_font) = create_edit(hwnd, hinst, dpi);
         let tooltip = TooltipPopup::new(hwnd, hinst, dpi);
         let autocomplete = AutocompletePopup::new(hwnd, hinst, dpi);
-        let app = TerseApp::new(hwnd.0 as isize, rt);
+        let app = TerseApp::new(hwnd.0 as isize, rt, launch);
         let shell = Shell {
             hwnd,
             ui: Ui::new(gfx),
@@ -1139,14 +1178,23 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                 LRESULT(0)
             }
             WM_CLOSE => {
+                // Hide immediately so closing feels instant, then cleanly shut down WebView2
+                // while the STA message loop can still pump `BrowserProcessExited` before deleting
+                // the ephemeral incognito user-data directory.
+                let _ = ShowWindow(hwnd, SW_HIDE);
+                if let Some(mut shell) = SHELL.with(|cell| cell.borrow_mut().take()) {
+                    shell.pacer.stop();
+                    shell.app.save_session();
+                    shell.app.webview.shutdown_and_cleanup();
+                }
                 let _ = DestroyWindow(hwnd);
                 LRESULT(0)
             }
             WM_DESTROY => {
-                with_shell(|s| {
-                    s.pacer.stop();
-                    s.app.save_session();
-                });
+                if let Some(mut shell) = SHELL.with(|cell| cell.borrow_mut().take()) {
+                    shell.pacer.stop();
+                    shell.app.save_session();
+                }
                 PostQuitMessage(0);
                 LRESULT(0)
             }

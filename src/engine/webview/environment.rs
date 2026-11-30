@@ -6,18 +6,25 @@ use crate::engine::adblock::AdblockShield;
 use super::{WebEvent, EventTx};
 use std::cell::RefCell;
 use std::ffi::c_void;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use webview2_com::Microsoft::Web::WebView2::Win32::{
     CreateCoreWebView2EnvironmentWithOptions, ICoreWebView2Controller, ICoreWebView2Controller2,
-    ICoreWebView2Environment,
-    ICoreWebView2EnvironmentOptions, ICoreWebView2Settings8,
+    ICoreWebView2CreateCoreWebView2ControllerCompletedHandler, ICoreWebView2Environment,
+    ICoreWebView2Environment5, ICoreWebView2Environment10, ICoreWebView2EnvironmentOptions,
+    ICoreWebView2Settings8,
 };
 use webview2_com::{
-    CoreWebView2EnvironmentOptions, CreateCoreWebView2ControllerCompletedHandler,
-    CreateCoreWebView2EnvironmentCompletedHandler,
+    BrowserProcessExitedEventHandler, CoreWebView2EnvironmentOptions,
+    CreateCoreWebView2ControllerCompletedHandler, CreateCoreWebView2EnvironmentCompletedHandler,
 };
-use windows::Win32::Foundation::HWND;
-use windows_core::{HSTRING, Interface, PCWSTR};
+use windows::Win32::Foundation::{CloseHandle, HWND};
+use windows::Win32::System::Threading::{
+    OpenProcess, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION, QueryFullProcessImageNameW,
+};
+use windows_core::{HSTRING, Interface, PCWSTR, PWSTR};
 
 use super::WebViewHost;
 use crate::model::settings::EngineFlags;
@@ -86,23 +93,113 @@ pub(super) struct ControllerCtx {
     pub(super) shared: Rc<RefCell<Shared>>,
     pub(super) shield: Rc<AdblockShield>,
     pub(super) tx: EventTx,
+    pub(super) incognito: bool,
+}
+
+/// Parent directory for ephemeral incognito WebView2 user-data folders.
+pub(super) fn incognito_udd_root() -> PathBuf {
+    std::env::temp_dir().join("TerseIncognito")
+}
+
+/// Allocates a unique ephemeral user-data folder for one incognito window process.
+pub(super) fn make_incognito_udd() -> PathBuf {
+    static SEQ: AtomicU64 = AtomicU64::new(0);
+    let pid = std::process::id();
+    let ms = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| d.as_millis());
+    let n = SEQ.fetch_add(1, Ordering::Relaxed);
+    incognito_udd_root().join(format!("p{pid}-{ms}-{n}"))
+}
+
+/// Best-effort cleanup of orphaned incognito WebView2 temp folders left behind by crashed runs.
+/// Verifies PID ownership against our executable name so PID reuse never removes a live window.
+pub(super) fn sweep_stale_incognito_udds(current: &Path) {
+    let root = incognito_udd_root();
+    let Ok(entries) = std::fs::read_dir(&root) else {
+        return;
+    };
+    let my_pid = std::process::id();
+    let my_exe = std::env::current_exe()
+        .ok()
+        .and_then(|p| p.file_name().map(|f| f.to_string_lossy().to_ascii_lowercase()));
+
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if path == current || !path.is_dir() {
+            continue;
+        }
+        let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
+            continue;
+        };
+        let Some(pid_str) = name.strip_prefix('p').and_then(|s| s.split('-').next()) else {
+            continue;
+        };
+        let Ok(pid) = pid_str.parse::<u32>() else {
+            continue;
+        };
+        if pid == my_pid {
+            continue;
+        }
+        if !is_live_terse_process(pid, my_exe.as_deref()) {
+            let _ = std::fs::remove_dir_all(&path);
+        }
+    }
+}
+
+fn is_live_terse_process(pid: u32, my_exe_name: Option<&str>) -> bool {
+    unsafe {
+        let Ok(handle) = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) else {
+            return false;
+        };
+        let mut buf = [0u16; 512];
+        let mut len = buf.len() as u32;
+        let ok = QueryFullProcessImageNameW(
+            handle,
+            PROCESS_NAME_WIN32,
+            PWSTR(buf.as_mut_ptr()),
+            &mut len,
+        )
+        .is_ok();
+        let _ = CloseHandle(handle);
+        if !ok || len == 0 {
+            return false;
+        }
+        let img = String::from_utf16_lossy(&buf[..len as usize]);
+        let Some(expected) = my_exe_name else {
+            return true;
+        };
+        Path::new(&img)
+            .file_name()
+            .is_some_and(|n| n.to_string_lossy().eq_ignore_ascii_case(expected))
+    }
 }
 
 impl WebViewHost {
     pub(super) fn create_environment(&mut self) {
-        let user_data_dir = crate::model::storage::data_dir().join("WebView2Profile");
+        let user_data_dir = if let Some(dir) = &self.ephemeral_udd {
+            sweep_stale_incognito_udds(dir);
+            dir.clone()
+        } else {
+            crate::model::storage::data_dir().join("WebView2Profile")
+        };
         let _ = std::fs::create_dir_all(&user_data_dir);
         let user_data = HSTRING::from(user_data_dir.as_os_str());
         let env_options = CoreWebView2EnvironmentOptions::default();
         // Drop what a plain browser shell doesn't need: crash/domain-reliability reporting,
         // hyperlink-audit pings, sync, on-device ML model downloads, translate and
-        // ads-measurement APIs. Prerender and Cast discovery are opt-in (Settings). Component
-        // updates, SmartScreen and the background networking it depends on stay on.
-        // Back/forward cache and autoplay stay at Chromium defaults.
+        // ads-measurement APIs. Prerender and Cast discovery are opt-in (Settings) and always
+        // disabled in incognito mode to prevent speculative prefetch or LAN broadcasts.
+        // Component updates, SmartScreen and the background networking it depends on stay on.
         // Custom crash reporting keeps crash dumps on this machine instead of sending them
         // to Microsoft through Windows Error Reporting.
+        let mut engine = self.engine;
+        if self.incognito {
+            engine.preload_pages = false;
+            engine.casting = false;
+        }
         unsafe {
-            env_options.set_additional_browser_arguments(browser_args(self.engine));
+            env_options.set_additional_browser_arguments(browser_args(engine));
             env_options.set_is_custom_crash_reporting_enabled(true);
         }
         let options: ICoreWebView2EnvironmentOptions = env_options.into();
@@ -136,6 +233,21 @@ impl WebViewHost {
                     sh.env = EnvState::Ready(env.clone());
                     std::mem::take(&mut sh.queued)
                 };
+                if ctx.incognito
+                    && let Ok(env5) = env.cast::<ICoreWebView2Environment5>()
+                {
+                    let exited_shared = Rc::clone(&shared);
+                    let mut token = 0i64;
+                    let _ = unsafe {
+                        env5.add_BrowserProcessExited(
+                            &BrowserProcessExitedEventHandler::create(Box::new(move |_, _| {
+                                exited_shared.borrow().browser_exited.set(true);
+                                Ok(())
+                            })),
+                            &mut token,
+                        )
+                    };
+                }
                 for tab in queued {
                     // Skip tabs closed while the environment was starting.
                     if shared.borrow().slots.contains_key(&tab) {
@@ -167,6 +279,28 @@ impl WebViewHost {
 }
 
 impl ControllerCtx {
+    /// Creates a raw WebView2 controller. In incognito mode, **fails closed** using
+    /// `ICoreWebView2Environment10::CreateCoreWebView2ControllerWithOptions` with
+    /// `SetIsInPrivateModeEnabled(true)` so tabs, spare controllers, and popups always share
+    /// the exact same InPrivate profile and never silently downgrade to normal mode.
+    pub(super) fn create_raw_controller(
+        &self,
+        env: &ICoreWebView2Environment,
+        handler: &ICoreWebView2CreateCoreWebView2ControllerCompletedHandler,
+    ) -> windows_core::Result<()> {
+        let hwnd = HWND(self.parent as *mut c_void);
+        unsafe {
+            if self.incognito {
+                let env10: ICoreWebView2Environment10 = env.cast()?;
+                let opts = env10.CreateCoreWebView2ControllerOptions()?;
+                opts.SetIsInPrivateModeEnabled(true)?;
+                env10.CreateCoreWebView2ControllerWithOptions(hwnd, &opts, handler)
+            } else {
+                env.CreateCoreWebView2Controller(hwnd, handler)
+            }
+        }
+    }
+
     /// Use the pre-created spare controller if there is one, otherwise create a new one.
     pub(super) fn claim_or_create(&self, env: &ICoreWebView2Environment, tab: u64) {
         let spare = {
@@ -213,13 +347,8 @@ impl ControllerCtx {
                 Ok(())
             },
         ));
-        unsafe {
-            if env
-                .CreateCoreWebView2Controller(HWND(self.parent as *mut c_void), &handler)
-                .is_err()
-            {
-                self.shared.borrow_mut().spare = Spare::None;
-            }
+        if self.create_raw_controller(env, &handler).is_err() {
+            self.shared.borrow_mut().spare = Spare::None;
         }
     }
 
@@ -243,9 +372,11 @@ impl ControllerCtx {
                 Ok(())
             },
         ));
-        unsafe {
-            let _ =
-                env.CreateCoreWebView2Controller(HWND(self.parent as *mut c_void), &handler);
+        if let Err(e) = self.create_raw_controller(env, &handler) {
+            self.shared.borrow_mut().slots.remove(&tab);
+            let _ = self.tx.send(WebEvent::InitFailed(format!(
+                "Couldn't start InPrivate WebView2 tab: {e}"
+            )));
         }
     }
 
@@ -281,6 +412,10 @@ impl ControllerCtx {
         };
 
         unsafe {
+            let mut pid = 0u32;
+            if webview.BrowserProcessId(&mut pid).is_ok() && pid != 0 {
+                self.shared.borrow().browser_pid.set(pid);
+            }
             if let Ok(settings) = webview.Settings() {
                 let _ = settings.SetIsStatusBarEnabled(true);
                 let _ = settings.SetAreDefaultContextMenusEnabled(true);

@@ -116,7 +116,7 @@ impl SearchEngine {
         }
     }
 
-    fn template(self) -> &'static str {
+    pub fn template(self) -> &'static str {
         match self {
             SearchEngine::Google => "https://www.google.com/search?q={q}",
             SearchEngine::DuckDuckGo => "https://duckduckgo.com/?q={q}",

@@ -14,7 +14,9 @@ static ON: AtomicBool = AtomicBool::new(false);
 static SINK: Mutex<Option<File>> = Mutex::new(None);
 
 /// Switches the profiler on (fresh `perf.log`) or off (file closed).
+/// Always stays disabled in incognito mode.
 pub fn set_enabled(on: bool) {
+    let on = on && !crate::model::storage::is_incognito();
     let mut sink = SINK.lock().unwrap_or_else(|e| e.into_inner());
     if !on {
         ON.store(false, Ordering::Relaxed);

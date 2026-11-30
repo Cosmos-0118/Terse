@@ -7,6 +7,7 @@ pub const SETTINGS_URL: &str = "terse://settings";
 pub const HISTORY_URL: &str = "terse://history";
 pub const DOWNLOADS_URL: &str = "terse://downloads";
 pub const BOOKMARKS_URL: &str = "terse://bookmarks";
+pub const INCOGNITO_URL: &str = "terse://incognito";
 /// Settings opened on Privacy and security (ad blocking and the activity log).
 pub const PRIVACY_URL: &str = "terse://settings/privacy";
 pub const EDITOR_URL: &str = "terse://editor";
@@ -25,6 +26,8 @@ pub enum Page {
     History,
     Downloads,
     Bookmarks,
+    /// Incognito privacy details (`terse://incognito`).
+    Incognito,
     /// The Start Page theme editor (shown by the shared Start Page web view).
     Editor,
     Web,
@@ -39,6 +42,7 @@ impl Page {
             HISTORY_URL => Page::History,
             DOWNLOADS_URL => Page::Downloads,
             BOOKMARKS_URL => Page::Bookmarks,
+            INCOGNITO_URL => Page::Incognito,
             EDITOR_URL => Page::Editor,
             _ => Page::Web,
         }
@@ -259,6 +263,7 @@ impl Tab {
             Page::History => "History".to_string(),
             Page::Downloads => "Downloads".to_string(),
             Page::Bookmarks => "Bookmarks".to_string(),
+            Page::Incognito => "Incognito details".to_string(),
             Page::Editor => "Edit theme".to_string(),
             Page::Web => host_of(&self.url).unwrap_or_else(|| self.url.clone()),
         }
@@ -298,6 +303,7 @@ mod tests {
         assert_eq!(Page::of(HISTORY_URL), Page::History);
         assert_eq!(Page::of(DOWNLOADS_URL), Page::Downloads);
         assert_eq!(Page::of(BOOKMARKS_URL), Page::Bookmarks);
+        assert_eq!(Page::of(INCOGNITO_URL), Page::Incognito);
         assert_eq!(Page::of(PRIVACY_URL), Page::Settings);
         assert_eq!(Page::of("terse://adblock"), Page::Settings);
         assert_eq!(Page::of(DIAGNOSTICS_URL), Page::Settings);

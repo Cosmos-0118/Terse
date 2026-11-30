@@ -15,7 +15,7 @@ use super::session::Session;
 use super::settings::{AutocompleteSettings, SearchEngine, SiteShortcut};
 use super::tab::{
     BOOKMARKS_URL, CUSTOMIZE_URL, DIAGNOSTICS_URL, DOWNLOADS_URL, EDITOR_URL, HISTORY_URL,
-    PRIVACY_URL, Page, SETTINGS_URL, Tab,
+    INCOGNITO_URL, PRIVACY_URL, Page, SETTINGS_URL, Tab,
 };
 
 /// Maximum suggestions shown in the dropdown.
@@ -186,6 +186,7 @@ pub fn find_bang_by_host(host: &str) -> Option<&'static Bang> {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum QuickAction {
     NewTab,
+    NewIncognitoWindow,
     ReopenClosedTab,
     DuplicateTab,
     CloseTab,
@@ -216,6 +217,12 @@ const QUICK_ACTIONS: &[ActionSpec] = &[
         title: "New tab",
         subtitle: "Ctrl+T",
         keywords: "new tab open blank",
+    },
+    ActionSpec {
+        action: QuickAction::NewIncognitoWindow,
+        title: "New Incognito window",
+        subtitle: "Ctrl+Shift+N",
+        keywords: "incognito private window secret browse",
     },
     ActionSpec {
         action: QuickAction::ReopenClosedTab,
@@ -325,6 +332,11 @@ const INTERNAL_PAGES: &[InternalPageSpec] = &[
         url: HISTORY_URL,
         title: "History",
         keywords: "terse://history visited",
+    },
+    InternalPageSpec {
+        url: INCOGNITO_URL,
+        title: "Incognito details",
+        keywords: "terse://incognito private privacy details",
     },
     InternalPageSpec {
         url: DOWNLOADS_URL,
@@ -2400,5 +2412,25 @@ mod tests {
         assert!(res.inline.is_some());
         assert!(!res.items.is_empty());
         assert!(res.items.len() <= MAX_RESULTS);
+    }
+
+    #[test]
+    fn action_scope_offers_new_incognito_window() {
+        let mut idx = AutocompleteIndex::new();
+        idx.rebuild(
+            &History::default(),
+            &Bookmarks::default(),
+            &Session::default(),
+            &[],
+            1_700_000_000,
+        );
+        let cfg = AutocompleteSettings::default();
+        let res = idx.query("> incognito", SearchEngine::Google, &cfg, &[], 0, &[], false);
+        assert!(
+            res.items
+                .iter()
+                .any(|item| item.kind == SuggestionKind::Action(QuickAction::NewIncognitoWindow)),
+            "expected > incognito to surface NewIncognitoWindow action"
+        );
     }
 }

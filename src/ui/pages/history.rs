@@ -29,6 +29,7 @@ pub struct HistoryData<'a> {
     /// Current Unix time and the local UTC offset, both in seconds.
     pub now: u64,
     pub offset: i64,
+    pub incognito: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -133,6 +134,40 @@ pub fn render(
 
     // Header, with "clear" on the right.
     let total = data.entries.len();
+    if data.incognito {
+        let head_b = kit::header(
+            ui,
+            x,
+            w,
+            y,
+            0.0,
+            "History",
+            "Disabled in Incognito mode",
+            |g, c, col| icons::incognito(g, c, 22.0, col),
+        );
+        let mid = head_b + 110.0;
+        icons::incognito(&mut ui.g, pt(x + w / 2.0, mid - 38.0), 34.0, theme::accent());
+        ui.g.text_ex(
+            Rect::ltrb(x, mid - 8.0, x + w, mid + 14.0),
+            "History isn\u{2019}t saved in Incognito",
+            15.5,
+            theme::text(),
+            Align::Center,
+            true,
+            true,
+        );
+        ui.g.text_ex(
+            Rect::ltrb(x, mid + 16.0, x + w, mid + 38.0),
+            "Pages you visit in this window aren\u{2019}t recorded and leave no trace when you close it.",
+            13.0,
+            theme::text_dim(),
+            Align::Center,
+            false,
+            true,
+        );
+        state.scroll.end(ui, full, (mid + 80.0 - top).max(0.0), real);
+        return;
+    }
     let subtitle = match total {
         0 => "Pages you visit will show up here".to_string(),
         1 => "1 page · kept only on this device".to_string(),

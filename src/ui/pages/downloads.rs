@@ -37,6 +37,7 @@ pub struct DownloadsData<'a> {
     pub parallel_downloads: bool,
     /// Whether `parallel_downloads` was changed since launch (needs restart to take effect).
     pub parallel_restart_needed: bool,
+    pub incognito: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -178,7 +179,15 @@ pub fn render(
     // Header
     let total = data.entries.len();
     let finished = data.entries.iter().filter(|e| e.state.is_finished()).count();
-    let subtitle = build_subtitle(total, data.summary);
+    let subtitle = if data.incognito {
+        if total == 0 {
+            "Incognito \u{00B7} Files stay on disk; this list clears when you close the window".to_string()
+        } else {
+            format!("{} \u{00B7} Clears when this Incognito window closes", build_subtitle(total, data.summary))
+        }
+    } else {
+        build_subtitle(total, data.summary)
+    };
     let reserve = if w < 560.0 {
         0.0
     } else if state.confirm_clear {

@@ -62,6 +62,7 @@ pub struct SettingsData<'a> {
     pub media: &'a MediaStatus,
     /// The active theme's wallpaper.
     pub wallpaper: Option<&'a Wallpaper>,
+    pub incognito: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -254,6 +255,7 @@ const SHORTCUTS: &[(&str, &[Shortcut])] = &[
     (
         "Browser",
         &[
+            ("New Incognito window", &[&["Ctrl", "Shift", "N"]]),
             ("History", &[&["Ctrl", "H"]]),
             ("Downloads", &[&["Ctrl", "J"]]),
             ("Bookmark this tab", &[&["Ctrl", "D"]]),
@@ -747,6 +749,7 @@ fn privacy_section(
 
     group(ui, c, "Autofill and passwords", "");
     let card = list_card(ui, c, &[ROW_H, ROW_H], false);
+    let incog_badge = || ("Off in Incognito", theme::accent());
     switch_row(
         ui,
         c,
@@ -755,9 +758,9 @@ fn privacy_section(
             title: "Offer to save passwords",
             desc: "Keep off if you use a password manager",
             id: "passwords-toggle",
-            on: s.save_passwords,
+            on: !data.incognito && s.save_passwords,
             action: AppAction::SetSavePasswords(!s.save_passwords),
-            badge: None,
+            badge: data.incognito.then(incog_badge),
         },
         actions,
     );
@@ -769,16 +772,16 @@ fn privacy_section(
             title: "Fill in forms automatically",
             desc: "Addresses and other details you've typed before",
             id: "autofill-toggle",
-            on: s.autofill_forms,
+            on: !data.incognito && s.autofill_forms,
             action: AppAction::SetAutofillForms(!s.autofill_forms),
-            badge: None,
+            badge: data.incognito.then(incog_badge),
         },
         actions,
     );
 
     group(ui, c, "Preloading", "");
     let card = list_card(ui, c, &[ROW_H], false);
-    let pending = s.preload_pages != data.engine_at_boot.preload_pages;
+    let pending = !data.incognito && s.preload_pages != data.engine_at_boot.preload_pages;
     switch_row(
         ui,
         c,
@@ -787,9 +790,13 @@ fn privacy_section(
             title: "Preload pages",
             desc: "Load pages a site expects you to open next. Uses more memory and data",
             id: "preload-toggle",
-            on: s.preload_pages,
+            on: !data.incognito && s.preload_pages,
             action: AppAction::SetPreloadPages(!s.preload_pages),
-            badge: pending.then(restart_badge),
+            badge: if data.incognito {
+                Some(incog_badge())
+            } else {
+                pending.then(restart_badge)
+            },
         },
         actions,
     );
@@ -1038,19 +1045,31 @@ fn diagnostics_section(
         },
         actions,
     );
-    let dir = state
-        .logs_dir
-        .get_or_insert_with(|| storage::logs_dir().display().to_string());
-    let note = format!("Saved to {dir}");
-    footer(
-        ui,
-        c,
-        card.footer,
-        "logs-footer",
-        &note,
-        &[("Open folder", Btn::Secondary, true, AppAction::OpenLogsFolder)],
-        actions,
-    );
+    if data.incognito {
+        footer(
+            ui,
+            c,
+            card.footer,
+            "logs-footer",
+            "Diagnostic logs are always disabled in Incognito mode.",
+            &[("Open folder", Btn::Secondary, false, AppAction::OpenLogsFolder)],
+            actions,
+        );
+    } else {
+        let dir = state
+            .logs_dir
+            .get_or_insert_with(|| storage::logs_dir().display().to_string());
+        let note = format!("Saved to {dir}");
+        footer(
+            ui,
+            c,
+            card.footer,
+            "logs-footer",
+            &note,
+            &[("Open folder", Btn::Secondary, true, AppAction::OpenLogsFolder)],
+            actions,
+        );
+    }
 
     // Blocked requests are listed under Privacy and security.
     group(ui, c, "Blocked requests", "");

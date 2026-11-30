@@ -4,6 +4,7 @@ pub mod bookmarks;
 pub mod downloads;
 pub mod error;
 pub mod history;
+pub mod incognito;
 mod kit;
 pub mod newtab;
 pub mod settings;

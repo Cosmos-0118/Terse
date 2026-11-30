@@ -217,6 +217,7 @@ pub fn render(
                     Page::History => icons::clock(&mut ui.g, icon_c, 14.0, theme::text_dim()),
                     Page::Downloads => icons::download(&mut ui.g, icon_c, 14.0, theme::text_dim()),
                     Page::Bookmarks => icons::star(&mut ui.g, icon_c, 14.0, theme::text_dim(), true),
+                    Page::Incognito => icons::incognito(&mut ui.g, icon_c, 14.0, theme::accent()),
                     Page::Editor => icons::pencil(&mut ui.g, icon_c, 14.0, theme::text_dim()),
                     Page::Web => {
                         let icon = tab.favicon_url.as_deref().and_then(|u| favicons.get(u).map(|i| (u, i)));

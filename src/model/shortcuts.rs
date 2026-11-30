@@ -3,6 +3,7 @@
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Shortcut {
     NewTab,
+    NewIncognitoWindow,
     CloseTab,
     ReopenClosedTab,
     FocusAddressBar,
@@ -54,6 +55,7 @@ pub fn from_virtual_key(vk: u32, ctrl: bool, shift: bool, alt: bool) -> Option<S
         _ if !ctrl => None,
         _ if letter(b'T') && shift => Some(Shortcut::ReopenClosedTab),
         _ if letter(b'T') => Some(Shortcut::NewTab),
+        _ if letter(b'N') && shift => Some(Shortcut::NewIncognitoWindow),
         _ if (letter(b'R') && shift) || (vk == VK_F5 && !shift) => Some(Shortcut::HardReload),
         _ if letter(b'C') && shift => Some(Shortcut::CopyUrl),
         // Ctrl+Shift+<these> belong to web apps (editors, DevTools), so only match unshifted.
@@ -113,6 +115,14 @@ mod tests {
         assert_eq!(
             from_virtual_key(b'T' as u32, true, false, false),
             Some(Shortcut::NewTab)
+        );
+        assert_eq!(
+            from_virtual_key(b'N' as u32, true, true, false),
+            Some(Shortcut::NewIncognitoWindow)
+        );
+        assert_eq!(
+            from_virtual_key(b'N' as u32, true, false, false),
+            None
         );
         assert_eq!(
             from_virtual_key(b'T' as u32, true, true, false),

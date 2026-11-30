@@ -3,7 +3,7 @@
 use serde::{Deserialize, Serialize};
 
 use super::omnibox::host_of;
-use super::storage::{load_json, save_json};
+use super::storage::{load_json, save_json_explicit};
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(default)]
@@ -48,7 +48,7 @@ impl Bookmarks {
     }
 
     pub fn save(&self) {
-        save_json("bookmarks.json", self);
+        save_json_explicit("bookmarks.json", self);
     }
 
     fn repair(&mut self) {

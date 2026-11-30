@@ -33,7 +33,9 @@ fn log_path() -> PathBuf {
 }
 
 /// Switches telemetry on or off. Off closes the log file and stops all collection.
+/// Always stays disabled in incognito mode so private URLs are never logged to disk.
 pub fn set_enabled(on: bool) {
+    let on = on && !crate::model::storage::is_incognito();
     let mut sink = SINK.lock().unwrap_or_else(|e| e.into_inner());
     if !on {
         ON.store(false, Ordering::Relaxed);

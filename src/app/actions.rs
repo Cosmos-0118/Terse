@@ -3,10 +3,23 @@
 use crate::model::settings::{SearchEngine, ThemeId};
 use crate::platform::gfx::Pt;
 
+/// Startup configuration parsed from the command line.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct LaunchConfig {
+    pub incognito: bool,
+    pub initial_url: Option<String>,
+}
+
 /// UI -> controller requests.
 #[derive(Debug, Clone)]
 pub enum AppAction {
     NewTab,
+    NewWindow,
+    NewIncognitoWindow,
+    OpenInIncognito(String),
+    IncognitoMenu {
+        pos: Pt,
+    },
     CloseTab(u64),
     CloseTabForce(u64),
     CloseOtherTabs(u64),

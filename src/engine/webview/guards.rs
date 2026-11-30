@@ -4,7 +4,6 @@
 //! prompts / external-app launches.
 
 use std::cell::RefCell;
-use std::ffi::c_void;
 use std::rc::Rc;
 use std::time::{Duration, Instant};
 
@@ -22,7 +21,6 @@ use webview2_com::{
     FrameNavigationStartingEventHandler, LaunchingExternalUriSchemeEventHandler,
     PermissionRequestedEventHandler, take_pwstr,
 };
-use windows::Win32::Foundation::HWND;
 use windows_core::{BOOL, HSTRING, Interface, PCWSTR, PWSTR};
 
 use super::controller::{POPUP_ID_BASE, Slot, Spare, TabNav};
@@ -377,9 +375,7 @@ impl ControllerCtx {
                 Ok(())
             },
         ));
-        let started = unsafe {
-            env.CreateCoreWebView2Controller(HWND(self.parent as *mut c_void), &handler)
-        };
+        let started = self.create_raw_controller(env, &handler);
         if started.is_err() {
             // The handler never runs: release the event ourselves; the page gets no window.
             self.shared.borrow_mut().slots.remove(&id);

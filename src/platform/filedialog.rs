@@ -7,8 +7,8 @@ use windows::Win32::Foundation::HWND;
 use windows::Win32::System::Com::{CLSCTX_INPROC_SERVER, CoCreateInstance, CoTaskMemFree};
 use windows::Win32::UI::Shell::Common::COMDLG_FILTERSPEC;
 use windows::Win32::UI::Shell::{
-    FOS_FILEMUSTEXIST, FOS_FORCEFILESYSTEM, FOS_PATHMUSTEXIST, FOS_PICKFOLDERS, FileOpenDialog,
-    IFileOpenDialog, SIGDN_FILESYSPATH, ShellExecuteW,
+    FOS_DONTADDTORECENT, FOS_FILEMUSTEXIST, FOS_FORCEFILESYSTEM, FOS_PATHMUSTEXIST,
+    FOS_PICKFOLDERS, FileOpenDialog, IFileOpenDialog, SIGDN_FILESYSPATH, ShellExecuteW,
 };
 use windows::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
 use windows_core::{HSTRING, PCWSTR};
@@ -34,9 +34,11 @@ pub fn pick_file(owner: isize, title: &str, filter: (&str, &str)) -> Option<Path
         ];
         dialog.SetFileTypes(&types).ok()?;
         dialog.SetTitle(&HSTRING::from(title)).ok()?;
-        dialog
-            .SetOptions(dialog.GetOptions().ok()? | FOS_FILEMUSTEXIST | FOS_FORCEFILESYSTEM)
-            .ok()?;
+        let mut opts = dialog.GetOptions().ok()? | FOS_FILEMUSTEXIST | FOS_FORCEFILESYSTEM;
+        if crate::model::storage::is_incognito() {
+            opts |= FOS_DONTADDTORECENT;
+        }
+        dialog.SetOptions(opts).ok()?;
         dialog.Show(Some(HWND(owner as *mut _))).ok()?;
         let item = dialog.GetResult().ok()?;
         let raw = item.GetDisplayName(SIGDN_FILESYSPATH).ok()?;
@@ -52,14 +54,14 @@ pub fn pick_folder(owner: isize, title: &str) -> Option<PathBuf> {
         let dialog: IFileOpenDialog =
             CoCreateInstance(&FileOpenDialog, None, CLSCTX_INPROC_SERVER).ok()?;
         dialog.SetTitle(&HSTRING::from(title)).ok()?;
-        dialog
-            .SetOptions(
-                dialog.GetOptions().ok()?
-                    | FOS_PICKFOLDERS
-                    | FOS_PATHMUSTEXIST
-                    | FOS_FORCEFILESYSTEM,
-            )
-            .ok()?;
+        let mut opts = dialog.GetOptions().ok()?
+            | FOS_PICKFOLDERS
+            | FOS_PATHMUSTEXIST
+            | FOS_FORCEFILESYSTEM;
+        if crate::model::storage::is_incognito() {
+            opts |= FOS_DONTADDTORECENT;
+        }
+        dialog.SetOptions(opts).ok()?;
         dialog.Show(Some(HWND(owner as *mut _))).ok()?;
         let item = dialog.GetResult().ok()?;
         let raw = item.GetDisplayName(SIGDN_FILESYSPATH).ok()?;

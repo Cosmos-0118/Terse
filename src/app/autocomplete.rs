@@ -25,11 +25,16 @@ impl TerseApp {
     }
 
     fn ensure_ac_index(&mut self) {
+        let shortcuts = if self.incognito {
+            &[][..]
+        } else {
+            &self.settings.shortcuts[..]
+        };
         let fp = (
             self.history_rev,
             self.bookmarks.items.len(),
             self.session.sites.len(),
-            self.settings.shortcuts.len(),
+            shortcuts.len(),
         );
         if fp != self.ac_fingerprint {
             self.ac_index.invalidate();
@@ -39,7 +44,7 @@ impl TerseApp {
             &self.history,
             &self.bookmarks,
             &self.session,
-            &self.settings.shortcuts,
+            shortcuts,
             now_secs(),
         );
     }
@@ -79,7 +84,8 @@ impl TerseApp {
         self.omni_typed = text.clone();
         self.ensure_ac_index();
 
-        if should_fetch_remote(&text, &self.settings.autocomplete) {
+        // Never leak keystrokes to remote search-suggestion endpoints in incognito mode.
+        if !self.incognito && should_fetch_remote(&text, &self.settings.autocomplete) {
             self.suggest.request(self.settings.search_engine, &text);
         } else {
             self.suggest.clear();
@@ -227,6 +233,9 @@ impl TerseApp {
 
     /// Permanently purge a history/top-site suggestion (Shift+Delete or hover `×`).
     pub fn on_omni_remove(&mut self, idx: usize) {
+        if self.incognito {
+            return;
+        }
         let Some(url) = self
             .ac_result
             .items
@@ -338,6 +347,7 @@ impl TerseApp {
                 let active = self.active;
                 let action = match act {
                     QuickAction::NewTab => AppAction::NewTab,
+                    QuickAction::NewIncognitoWindow => AppAction::NewIncognitoWindow,
                     QuickAction::ReopenClosedTab => AppAction::ReopenClosedTab,
                     QuickAction::DuplicateTab => AppAction::DuplicateTab,
                     QuickAction::CloseTab => AppAction::CloseTab(active),
@@ -386,6 +396,9 @@ impl TerseApp {
     }
 
     fn record_direct_navigation(&mut self, url: &str) {
+        if self.incognito {
+            return;
+        }
         self.history.record_typed(url);
         self.history_dirty = true;
         self.ac_index.invalidate();

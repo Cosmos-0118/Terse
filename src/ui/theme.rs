@@ -2,13 +2,15 @@
 //! lowercase accessor (`theme::text()`), so switching theme only changes one index.
 
 use std::sync::OnceLock;
-use std::sync::atomic::{AtomicU8, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 
 use crate::model::settings::ThemeId;
 use crate::platform::gfx::Color;
 
 /// Index into [`palettes`] of the active theme.
 static CURRENT: AtomicU8 = AtomicU8::new(0);
+/// When true, locks the UI to the dedicated Incognito dark palette.
+static INCOGNITO: AtomicBool = AtomicBool::new(false);
 
 pub struct Palette {
     pub dark: bool,
@@ -245,6 +247,35 @@ fn system_prefers_dark() -> bool {
     status.is_err() || data == 0
 }
 
+const INCOGNITO_SPEC: Spec = Spec {
+    dark: true,
+    frame: c(20, 20, 27),
+    toolbar: c(34, 34, 44),
+    page: c(24, 24, 32),
+    card: c(36, 36, 48),
+    field: c(23, 23, 31),
+    text: c(235, 236, 245),
+    accent: c(179, 157, 255),
+    accent_strong: c(139, 108, 246),
+    danger: c(242, 139, 130),
+    success: c(129, 201, 149),
+    warn: c(253, 214, 99),
+};
+
+fn incognito_palette() -> &'static Palette {
+    static PAL: OnceLock<Palette> = OnceLock::new();
+    PAL.get_or_init(|| INCOGNITO_SPEC.build())
+}
+
+/// Locks or unlocks the dedicated Incognito dark theme.
+pub fn set_incognito(on: bool) {
+    INCOGNITO.store(on, Ordering::Relaxed);
+}
+
+pub fn is_incognito() -> bool {
+    INCOGNITO.load(Ordering::Relaxed)
+}
+
 /// Activates `id` (resolving `System` against the current Windows mode). Returns whether the
 /// palette actually changed.
 pub fn set(id: ThemeId) -> bool {
@@ -254,7 +285,11 @@ pub fn set(id: ThemeId) -> bool {
 
 /// The active palette.
 pub fn palette() -> &'static Palette {
-    &palettes()[CURRENT.load(Ordering::Relaxed) as usize]
+    if is_incognito() {
+        incognito_palette()
+    } else {
+        &palettes()[CURRENT.load(Ordering::Relaxed) as usize]
+    }
 }
 
 /// True when the active theme is dark (drives the page colour scheme).
@@ -279,6 +314,10 @@ mod tests {
             assert!((lum(p.text) - lum(p.page)).abs() > 0.5, "{id:?} text is hard to read");
             assert_eq!(p.dark, lum(p.page) < 0.5, "{id:?} dark flag disagrees with its page colour");
         }
+        let incog = incognito_palette();
+        assert!(incog.dark);
+        assert!((lum(incog.text) - lum(incog.page)).abs() > 0.5, "incognito text is hard to read");
+        assert!(lum(incog.page) < 0.5);
     }
 }
 
@@ -312,6 +351,9 @@ macro_rules! overridable {
         $(
             #[inline]
             pub fn $name() -> Color {
+                if is_incognito() {
+                    return palette().$name;
+                }
                 unpacked(OVERRIDES[$slot].load(Ordering::Relaxed)).unwrap_or_else(|| palette().$name)
             }
         )*
@@ -325,6 +367,9 @@ overridable!(0 => frame, 1 => toolbar, 2 => tab_hover, 3 => field, 4 => page, 5 
 
 /// Card surface: the palette's, unless the theme replaces the page, then a step off the page.
 pub fn card() -> Color {
+    if is_incognito() {
+        return palette().card;
+    }
     match unpacked(OVERRIDES[4].load(Ordering::Relaxed)) {
         Some(page) => page.lerp(text(), 0.06),
         None => palette().card,

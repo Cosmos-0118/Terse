@@ -40,17 +40,30 @@ pub struct FaviconCache {
     client: reqwest::Client,
     rt: Handle,
     waker: Waker,
+    /// When true (incognito): strictly in-memory, no disk cache reads/writes, and no
+    /// background `reqwest` fetches outside WebView2's InPrivate network stack.
+    ephemeral: bool,
 }
 
 impl FaviconCache {
     pub fn new(rt: Handle, waker: Waker) -> Self {
+        Self::with_mode(rt, waker, false)
+    }
+
+    pub fn new_ephemeral(rt: Handle, waker: Waker) -> Self {
+        Self::with_mode(rt, waker, true)
+    }
+
+    fn with_mode(rt: Handle, waker: Waker, ephemeral: bool) -> Self {
         let (tx, rx) = mpsc::channel();
         let client = reqwest::Client::builder()
             .user_agent("Mozilla/5.0 (Windows NT 10.0; Win64; x64) Terse/0.3")
             .timeout(Duration::from_secs(10))
             .build()
             .unwrap_or_default();
-        rt.spawn_blocking(prune_disk_cache);
+        if !ephemeral {
+            rt.spawn_blocking(prune_disk_cache);
+        }
         Self {
             icons: HashMap::new(),
             lru: VecDeque::new(),
@@ -62,6 +75,7 @@ impl FaviconCache {
             client,
             rt,
             waker,
+            ephemeral,
         }
     }
 
@@ -104,7 +118,7 @@ impl FaviconCache {
             self.provided.clear();
         }
         if self.provided.insert(url.clone()) {
-            provide_bytes(&self.rt, self.tx.clone(), self.waker, url, bytes);
+            provide_bytes(&self.rt, self.tx.clone(), self.waker, url, bytes, !self.ephemeral);
         }
     }
 
@@ -122,6 +136,11 @@ impl FaviconCache {
                 self.lru.push_back(u);
             }
             return Some(icon);
+        }
+        // In incognito mode, never touch disk cache or fire unproxied background HTTP requests;
+        // tabs still get their favicons in-memory from WebView2 via `provide()`.
+        if self.ephemeral {
+            return None;
         }
         if self.in_flight.contains(url) {
             return None;
@@ -173,10 +192,13 @@ pub fn provide_bytes(
     waker: Waker,
     url: String,
     bytes: Vec<u8>,
+    write_disk: bool,
 ) {
     rt.spawn_blocking(move || {
         if let Some(icon) = decode(&bytes) {
-            write_cached(&cache_path(&url), &icon);
+            if write_disk {
+                write_cached(&cache_path(&url), &icon);
+            }
             let _ = tx.send((url, Some(icon)));
             waker.wake();
         }

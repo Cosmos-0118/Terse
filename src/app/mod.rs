@@ -23,7 +23,9 @@ use crate::model::omnibox::{self, host_of};
 use crate::model::session::{SavedTab, Session};
 use crate::model::settings::{AppSettings, EngineFlags, MAX_SHORTCUTS};
 use crate::model::shortcuts::Shortcut;
-use crate::model::tab::{BOOKMARKS_URL, DOWNLOADS_URL, HISTORY_URL, NEW_TAB_URL, Page, Tab};
+use crate::model::tab::{
+    BOOKMARKS_URL, DOWNLOADS_URL, HISTORY_URL, INCOGNITO_URL, NEW_TAB_URL, Page, Tab,
+};
 use crate::platform::clock::local_offset_secs;
 use crate::platform::gfx::{Pt, Rect};
 use crate::platform::wake::Waker;
@@ -33,12 +35,13 @@ use crate::ui::chrome::toolbar::{self, OmniboxState, ToolbarData};
 use crate::ui::pages::bookmarks::{self, BookmarksData, BookmarksState};
 use crate::ui::pages::downloads::{self, DownloadsData, DownloadsState};
 use crate::ui::pages::history::{self, HistoryData, HistoryState};
+use crate::ui::pages::incognito::{self, IncognitoData, IncognitoState};
 use crate::ui::pages::newtab::Tile;
 use crate::ui::pages::settings::{self, FilterStatus, SettingsData, SettingsState};
 use crate::ui::pages::{error, newtab};
 use crate::ui::{Ui, theme};
 
-pub use actions::{AppAction, ContextMenuEntry, WinCmd};
+pub use actions::{AppAction, ContextMenuEntry, LaunchConfig, WinCmd};
 pub use autocomplete::OmniEditUpdate;
 
 /// Window-edge band (DIPs) left uncovered by the web view so the borderless window can be
@@ -74,6 +77,7 @@ struct PendingSync {
 
 pub struct TerseApp {
     rt: Handle,
+    incognito: bool,
     notice: Option<Notice>,
     toast: Option<(String, Instant)>,
     shield: Rc<AdblockShield>,
@@ -120,6 +124,7 @@ pub struct TerseApp {
     suggest: SuggestClient,
     settings_ui: SettingsState,
     history_ui: HistoryState,
+    incognito_ui: IncognitoState,
     downloads_ui: DownloadsState,
     bookmarks_ui: BookmarksState,
     filter_status: FilterStatus,
@@ -161,16 +166,28 @@ pub struct TerseApp {
 }
 
 impl TerseApp {
-    pub fn new(hwnd: isize, rt: Handle) -> Self {
+    pub fn new(hwnd: isize, rt: Handle, launch: LaunchConfig) -> Self {
+        let incognito = launch.incognito;
+        crate::model::storage::set_incognito(incognito);
         let waker = Waker(hwnd);
         let settings = AppSettings::load();
-        crate::engine::telemetry::set_enabled(settings.telemetry);
-        crate::perf::set_enabled(settings.perf_log);
+        crate::engine::telemetry::set_enabled(!incognito && settings.telemetry);
+        crate::perf::set_enabled(!incognito && settings.perf_log);
         crate::ui::theme::set(settings.theme);
+        crate::ui::theme::set_incognito(incognito);
+        crate::engine::webview::set_search_template(settings.search_engine.template());
         let shield = Rc::new(AdblockShield::new(settings.adblock_enabled, waker));
         WebViewHost::set_blank_canvas(page_rgb());
-        let downloads = Downloads::load();
-        let engine_at_boot = EngineFlags::from_settings(&settings);
+        let downloads = if incognito {
+            Downloads::default()
+        } else {
+            Downloads::load()
+        };
+        let mut engine_at_boot = EngineFlags::from_settings(&settings);
+        if incognito {
+            engine_at_boot.preload_pages = false;
+            engine_at_boot.casting = false;
+        }
         let webview = WebViewHost::new(
             hwnd,
             Rc::clone(&shield),
@@ -178,18 +195,37 @@ impl TerseApp {
             engine_at_boot,
             settings.download_dir.clone(),
             downloads.next_id(),
+            incognito,
         );
         webview.set_appearance(crate::ui::theme::is_dark(), settings.force_dark_pages);
-        webview.set_autofill(settings.save_passwords, settings.autofill_forms);
-        let session = Session::load();
+        webview.set_autofill(
+            !incognito && settings.save_passwords,
+            !incognito && settings.autofill_forms,
+        );
+        let session = if incognito {
+            Session::default()
+        } else {
+            Session::load()
+        };
+        let history = if incognito {
+            History::default()
+        } else {
+            History::load()
+        };
+        let favicons = if incognito {
+            FaviconCache::new_ephemeral(rt.clone(), waker)
+        } else {
+            FaviconCache::new(rt.clone(), waker)
+        };
         let (filter_tx, filter_rx) = mpsc::channel();
         let (media_tx, media_rx) = mpsc::channel();
 
         shield.set_disabled_sites(settings.shield_off_sites.clone());
         let mut app = Self {
+            incognito,
             notice: None,
             toast: None,
-            favicons: FaviconCache::new(rt.clone(), waker),
+            favicons,
             suggest: SuggestClient::new(rt.clone(), waker),
             rt,
             shield,
@@ -200,7 +236,7 @@ impl TerseApp {
             top_sites: None,
             adding_shortcut: false,
             last_session_save: Instant::now(),
-            history: History::load(),
+            history,
             history_rev: 0,
             history_dirty: false,
             last_history_save: Instant::now(),
@@ -226,6 +262,7 @@ impl TerseApp {
             omni_typed: String::new(),
             settings_ui: SettingsState::default(),
             history_ui: HistoryState::default(),
+            incognito_ui: IncognitoState::default(),
             downloads_ui: DownloadsState::default(),
             bookmarks_ui: BookmarksState::default(),
             filter_status: FilterStatus::Idle,
@@ -254,13 +291,27 @@ impl TerseApp {
             start_fp: 0,
             start_fp_at: Instant::now(),
         };
-        let _ = crate::model::themes::install_sdk();
-        app.refresh_start();
+        if !incognito {
+            let _ = crate::model::themes::install_sdk();
+            app.refresh_start();
 
-        // The full lists carry the `$popup` / redirect rules; fetch them on first run and
-        // refresh them daily (see `maybe_refresh_filters`) instead of waiting for a manual update.
-        if app.settings.adblock_enabled && AdblockShield::lists_stale() {
-            app.start_filter_update();
+            // The full lists carry the `$popup` / redirect rules; fetch them on first run and
+            // refresh them daily (see `maybe_refresh_filters`) instead of waiting for a manual update.
+            if app.settings.adblock_enabled && AdblockShield::lists_stale() {
+                app.start_filter_update();
+            }
+        }
+
+        let initial_url = launch
+            .initial_url
+            .as_deref()
+            .and_then(|u| omnibox::resolve_input(u, app.settings.search_engine));
+
+        if incognito {
+            let target = initial_url.as_deref().unwrap_or(NEW_TAB_URL);
+            app.open_tab(target, 0);
+            app.session_dirty = false;
+            return app;
         }
 
         // Restore the previous session (tabs load lazily when first selected).
@@ -289,8 +340,12 @@ impl TerseApp {
             app.select(id);
             // Restoring isn't a change worth rewriting the session file for.
             app.session_dirty = false;
+            if let Some(url) = initial_url {
+                app.open_tab(&url, app.tabs.len());
+            }
         } else {
-            app.open_tab(NEW_TAB_URL, app.tabs.len());
+            let target = initial_url.as_deref().unwrap_or(NEW_TAB_URL);
+            app.open_tab(target, app.tabs.len());
         }
         app.session.tabs = saved;
         app
@@ -337,28 +392,32 @@ impl TerseApp {
                         let new_site =
                             host_of(&tab.url) != host_of(&url) || tab.title == tab.fallback_title();
                         tab.url = url.clone();
-                        if url.starts_with("http") && new_site {
-                            self.session.record_visit(&url);
-                            self.top_sites = None;
+                        if !self.incognito {
+                            if url.starts_with("http") && new_site {
+                                self.session.record_visit(&url);
+                                self.top_sites = None;
+                            }
+                            if self.history.record(&url, now_secs()) {
+                                self.history_rev += 1;
+                                self.history_dirty = true;
+                            }
+                            self.session_dirty = true;
                         }
-                        if self.history.record(&url, now_secs()) {
-                            self.history_rev += 1;
-                            self.history_dirty = true;
-                        }
-                        self.session_dirty = true;
                     }
                 }
                 WebEvent::TitleChanged(id, title) => {
                     if let Some(tab) = self.tab_mut(id) {
                         tab.title = title.clone();
                         let url = tab.url.clone();
-                        self.session.update_site(&url, Some(&title), None);
-                        if self.history.set_title(&url, &title) {
-                            self.history_rev += 1;
-                            self.history_dirty = true;
+                        if !self.incognito {
+                            self.session.update_site(&url, Some(&title), None);
+                            if self.history.set_title(&url, &title) {
+                                self.history_rev += 1;
+                                self.history_dirty = true;
+                            }
+                            self.top_sites = None;
+                            self.session_dirty = true;
                         }
-                        self.top_sites = None;
-                        self.session_dirty = true;
                     }
                 }
                 WebEvent::NavState {
@@ -401,9 +460,11 @@ impl TerseApp {
                     if let Some(tab) = self.tab_mut(id) {
                         tab.favicon_url = Some(uri.clone());
                         let url = tab.url.clone();
-                        self.session.update_site(&url, None, Some(&uri));
-                        self.top_sites = None;
-                        self.session_dirty = true;
+                        if !self.incognito {
+                            self.session.update_site(&url, None, Some(&uri));
+                            self.top_sites = None;
+                            self.session_dirty = true;
+                        }
                     }
                 }
                 WebEvent::FaviconData(uri, bytes) => self.favicons.provide(uri, bytes),
@@ -425,6 +486,9 @@ impl TerseApp {
                 WebEvent::OpenInNewTab(url) => {
                     let at = self.active_index() + 1;
                     self.open_tab(&url, at);
+                }
+                WebEvent::OpenInIncognito(url) => {
+                    crate::platform::window::spawn_window(true, Some(&url));
                 }
                 WebEvent::Blocked { tab, popup, url } => {
                     self.notice = Some(Notice {
@@ -468,7 +532,9 @@ impl TerseApp {
                     self.downloads
                         .start(id, url, path, mime, total_bytes, now_secs());
                     self.downloads_rev += 1;
-                    self.downloads_dirty = true;
+                    if !self.incognito {
+                        self.downloads_dirty = true;
+                    }
                 }
                 WebEvent::DownloadProgress {
                     id,
@@ -502,7 +568,9 @@ impl TerseApp {
                         now_secs(),
                     ) {
                         self.downloads_rev += 1;
-                        self.downloads_dirty = true;
+                        if !self.incognito {
+                            self.downloads_dirty = true;
+                        }
                         if state == DownloadState::Completed
                             && self.tabs[self.active_index()].page() != Page::Downloads
                         {
@@ -545,14 +613,18 @@ impl TerseApp {
         }
         self.shield
             .set_disabled_sites(self.settings.shield_off_sites.clone());
-        self.settings.save();
+        // In incognito mode, site trust overrides stay strictly in-memory so visited hosts never
+        // leak into settings.json.
+        if !self.incognito {
+            self.settings.save();
+        }
         self.notice = None;
         self.webview.reload(self.active);
     }
 
     /// Download the community filter lists in the background (no-op while one is running).
     fn start_filter_update(&mut self) {
-        if matches!(self.filter_status, FilterStatus::Updating) {
+        if self.incognito || matches!(self.filter_status, FilterStatus::Updating) {
             return;
         }
         self.filter_status = FilterStatus::Updating;
@@ -570,7 +642,10 @@ impl TerseApp {
     /// on. A failed check is retried after an hour.
     fn maybe_refresh_filters(&mut self, ui: &mut Ui) {
         const POLL: Duration = Duration::from_secs(3600);
-        if !self.settings.adblock_enabled || matches!(self.filter_status, FilterStatus::Updating) {
+        if self.incognito
+            || !self.settings.adblock_enabled
+            || matches!(self.filter_status, FilterStatus::Updating)
+        {
             return;
         }
         if self.last_filter_check.elapsed() >= POLL {
@@ -587,6 +662,9 @@ impl TerseApp {
         match s {
             Shortcut::NewTab => {
                 self.open_tab(NEW_TAB_URL, self.tabs.len());
+            }
+            Shortcut::NewIncognitoWindow => {
+                crate::platform::window::spawn_window(true, None);
             }
             Shortcut::CloseTab => self.close_tab_guarded(self.active),
             Shortcut::ReopenClosedTab => self.reopen_closed_tab(),
@@ -645,7 +723,11 @@ impl TerseApp {
             Shortcut::ToggleMute => self.toggle_mute_tab(self.active),
             Shortcut::ResetZoom => self.reset_zoom(),
             Shortcut::OpenSettings => self.open_settings(),
-            Shortcut::ResetCustomization => self.reset_customization(),
+            Shortcut::ResetCustomization => {
+                if !self.incognito {
+                    self.reset_customization();
+                }
+            }
             Shortcut::OpenHistory => self.open_internal(HISTORY_URL),
             Shortcut::OpenDownloads => {
                 self.download_done_at = None;
@@ -670,6 +752,10 @@ impl TerseApp {
         let Some((url, title, favicon_url)) = info else {
             return;
         };
+        // Reload before modifying from incognito so we never clobber bookmarks added in a normal window.
+        if self.incognito {
+            self.bookmarks = Bookmarks::load();
+        }
         let added = self
             .bookmarks
             .toggle(&url, &title, favicon_url, now_secs());
@@ -691,11 +777,12 @@ impl TerseApp {
         let Some(idx) = self.index_of(id) else { return };
         let tab = &self.tabs[idx];
         let is_web = tab.page() == Page::Web;
+        let url = tab.url.clone();
         let pinned = tab.pinned;
         let muted = tab.muted;
         let has_other_unpinned = self.tabs.iter().any(|t| t.id != id && !t.pinned);
         let has_right_unpinned = self.tabs[idx + 1..].iter().any(|t| !t.pinned);
-        let can_reopen = !self.closed.is_empty();
+        let can_reopen = !self.incognito && !self.closed.is_empty();
 
         let item = |label: &str, enabled: bool, action: AppAction| ContextMenuEntry::Item {
             label: label.to_string(),
@@ -706,6 +793,11 @@ impl TerseApp {
         let entries = vec![
             item("Reload", is_web, AppAction::ReloadTab(id)),
             item("Duplicate", true, AppAction::DuplicateTabById(id)),
+            item(
+                "Open in Incognito window",
+                is_web,
+                AppAction::OpenInIncognito(url),
+            ),
             item(
                 if pinned { "Unpin tab" } else { "Pin tab" },
                 true,
@@ -818,6 +910,12 @@ impl TerseApp {
                 action: AppAction::OpenNewTab(bm.url.clone()),
             },
             ContextMenuEntry::Item {
+                label: "Open in Incognito window".into(),
+                enabled: true,
+                checked: false,
+                action: AppAction::OpenInIncognito(bm.url.clone()),
+            },
+            ContextMenuEntry::Item {
                 label: "Copy URL".into(),
                 enabled: true,
                 checked: false,
@@ -901,6 +999,26 @@ impl TerseApp {
         self.win_cmds.push(WinCmd::PopupMenu { pos, entries });
     }
 
+    fn show_incognito_menu(&mut self, pos: Pt) {
+        let item = |label: &str, action: AppAction| ContextMenuEntry::Item {
+            label: label.to_string(),
+            enabled: true,
+            checked: false,
+            action,
+        };
+        let entries = vec![
+            item("New Incognito window", AppAction::NewIncognitoWindow),
+            item("New normal window", AppAction::NewWindow),
+            item(
+                "How Incognito works",
+                AppAction::Open(INCOGNITO_URL.to_string()),
+            ),
+            ContextMenuEntry::Separator,
+            item("Close Incognito window", AppAction::CloseWindow),
+        ];
+        self.win_cmds.push(WinCmd::PopupMenu { pos, entries });
+    }
+
     fn toggle_mute_tab(&mut self, id: u64) {
         let Some(tab) = self.tab_mut(id) else { return };
         if tab.page() != Page::Web {
@@ -932,6 +1050,12 @@ impl TerseApp {
     pub fn handle_action(&mut self, action: AppAction) {
         match action {
             AppAction::NewTab => self.handle_shortcut(Shortcut::NewTab),
+            AppAction::NewWindow => crate::platform::window::spawn_window(false, None),
+            AppAction::NewIncognitoWindow => crate::platform::window::spawn_window(true, None),
+            AppAction::OpenInIncognito(url) => {
+                crate::platform::window::spawn_window(true, Some(&url));
+            }
+            AppAction::IncognitoMenu { pos } => self.show_incognito_menu(pos),
             AppAction::CloseTab(id) => self.close_tab(id),
             AppAction::CloseTabForce(id) => self.close_tab(id),
             AppAction::CloseOtherTabs(id) => self.close_other_tabs(id),
@@ -1067,9 +1191,11 @@ impl TerseApp {
                 }
             }
             AppAction::ClearHistory => {
-                self.history.clear();
-                self.history_rev += 1;
-                self.history_dirty = true;
+                if !self.incognito {
+                    self.history.clear();
+                    self.history_rev += 1;
+                    self.history_dirty = true;
+                }
             }
             AppAction::ClearBlockLog => self.blocklog.clear(),
             AppAction::FocusPage => {
@@ -1082,22 +1208,44 @@ impl TerseApp {
             AppAction::Minimize => self.win_cmds.push(WinCmd::Minimize),
             AppAction::ToggleMaximize => self.win_cmds.push(WinCmd::ToggleMaximize),
             AppAction::CloseWindow => self.win_cmds.push(WinCmd::Close),
-            AppAction::OpenCustomize => self.open_customize(),
-            AppAction::SetStartPage(id) => self.set_start_page(id),
-            AppAction::NewTheme => self.new_theme(),
-            AppAction::ResetTheme => self.reset_theme(),
-            AppAction::UndoTheme => self.undo_theme(),
-            AppAction::ReloadStartPage => self.reload_start_page(),
-            AppAction::OpenThemeFolder => self.open_theme_folder(),
-            AppAction::OpenEffectsFolder => self.open_folder(crate::model::themes::effects_dir()),
-            AppAction::OpenLogsFolder => self.open_folder(crate::model::storage::logs_dir()),
-            AppAction::ResetCustomization => self.reset_customization(),
-            AppAction::DeleteTheme(id) => self.delete_theme(&id),
-            AppAction::CopyAgentPrompt => self.copy_agent_prompt(),
-            AppAction::ChooseWallpaper => self.choose_wallpaper(),
-            AppAction::RemoveWallpaper => self.remove_wallpaper(),
-            AppAction::MatchTopBar => self.match_top_bar(),
-            AppAction::OpenEditor => self.open_internal(crate::model::tab::EDITOR_URL),
+            AppAction::OpenCustomize if !self.incognito => self.open_customize(),
+            AppAction::SetStartPage(id) if !self.incognito => self.set_start_page(id),
+            AppAction::NewTheme if !self.incognito => self.new_theme(),
+            AppAction::ResetTheme if !self.incognito => self.reset_theme(),
+            AppAction::UndoTheme if !self.incognito => self.undo_theme(),
+            AppAction::ReloadStartPage if !self.incognito => self.reload_start_page(),
+            AppAction::OpenThemeFolder if !self.incognito => self.open_theme_folder(),
+            AppAction::OpenEffectsFolder if !self.incognito => {
+                self.open_folder(crate::model::themes::effects_dir());
+            }
+            AppAction::OpenLogsFolder if !self.incognito => {
+                self.open_folder(crate::model::storage::logs_dir());
+            }
+            AppAction::ResetCustomization if !self.incognito => self.reset_customization(),
+            AppAction::DeleteTheme(id) if !self.incognito => self.delete_theme(&id),
+            AppAction::CopyAgentPrompt if !self.incognito => self.copy_agent_prompt(),
+            AppAction::ChooseWallpaper if !self.incognito => self.choose_wallpaper(),
+            AppAction::RemoveWallpaper if !self.incognito => self.remove_wallpaper(),
+            AppAction::MatchTopBar if !self.incognito => self.match_top_bar(),
+            AppAction::OpenEditor if !self.incognito => {
+                self.open_internal(crate::model::tab::EDITOR_URL);
+            }
+            AppAction::OpenCustomize
+            | AppAction::SetStartPage(_)
+            | AppAction::NewTheme
+            | AppAction::ResetTheme
+            | AppAction::UndoTheme
+            | AppAction::ReloadStartPage
+            | AppAction::OpenThemeFolder
+            | AppAction::OpenEffectsFolder
+            | AppAction::OpenLogsFolder
+            | AppAction::ResetCustomization
+            | AppAction::DeleteTheme(_)
+            | AppAction::CopyAgentPrompt
+            | AppAction::ChooseWallpaper
+            | AppAction::RemoveWallpaper
+            | AppAction::MatchTopBar
+            | AppAction::OpenEditor => {}
             AppAction::ToggleAdblock => {
                 let on = !self.shield.is_enabled();
                 self.shield.set_enabled(on);
@@ -1129,6 +1277,7 @@ impl TerseApp {
             AppAction::SetSearchEngine(e) => {
                 self.settings.search_engine = e;
                 self.settings.save();
+                crate::engine::webview::set_search_template(e.template());
             }
             AppAction::SetTheme(id) => {
                 self.settings.theme = id;
@@ -1158,12 +1307,18 @@ impl TerseApp {
                 self.settings.save();
             }
             AppAction::SetTelemetry(on) => {
+                if self.incognito {
+                    return;
+                }
                 self.settings.telemetry = on;
                 self.settings.save();
                 crate::engine::telemetry::set_enabled(on);
                 self.webview.set_telemetry(on);
             }
             AppAction::SetPerfLog(on) => {
+                if self.incognito {
+                    return;
+                }
                 self.settings.perf_log = on;
                 self.settings.save();
                 crate::perf::set_enabled(on);
@@ -1263,11 +1418,17 @@ impl TerseApp {
                 self.settings.save();
             }
             AppAction::SetSavePasswords(on) => {
+                if self.incognito {
+                    return;
+                }
                 self.settings.save_passwords = on;
                 self.settings.save();
                 self.webview.set_autofill(on, self.settings.autofill_forms);
             }
             AppAction::SetAutofillForms(on) => {
+                if self.incognito {
+                    return;
+                }
                 self.settings.autofill_forms = on;
                 self.settings.save();
                 self.webview.set_autofill(self.settings.save_passwords, on);
@@ -1339,6 +1500,10 @@ impl TerseApp {
 
     /// Write the session on a blocking worker so disk/antivirus latency never stalls painting.
     fn save_session_in_background(&mut self) {
+        if self.incognito {
+            self.session_dirty = false;
+            return;
+        }
         self.snapshot_session();
         let session = self.session.clone();
         self.rt.spawn_blocking(move || session.save());
@@ -1346,6 +1511,9 @@ impl TerseApp {
 
     /// Synchronous save, for shutdown.
     pub fn save_session(&mut self) {
+        if self.incognito {
+            return;
+        }
         self.snapshot_session();
         self.session.save();
         if std::mem::take(&mut self.history_dirty) {
@@ -1357,6 +1525,10 @@ impl TerseApp {
     }
 
     fn save_history_in_background(&mut self) {
+        if self.incognito {
+            self.history_dirty = false;
+            return;
+        }
         self.history_dirty = false;
         self.last_history_save = Instant::now();
         let history = self.history.clone();
@@ -1364,6 +1536,10 @@ impl TerseApp {
     }
 
     fn save_downloads_in_background(&mut self) {
+        if self.incognito {
+            self.downloads_dirty = false;
+            return;
+        }
         self.downloads_dirty = false;
         self.last_downloads_save = Instant::now();
         let downloads = self.downloads.clone();
@@ -1548,6 +1724,7 @@ impl TerseApp {
                     downloads: dl_summary,
                     download_done_badge,
                     bookmarked: page == Page::Web && self.bookmarks.is_bookmarked(&self.tabs[idx].url),
+                    incognito: self.incognito,
                 },
                 &mut actions,
             );
@@ -1586,6 +1763,9 @@ impl TerseApp {
                     content
                 });
             }
+            Page::NewTab if self.incognito => {
+                newtab::render_incognito(ui, content, &mut actions);
+            }
             Page::NewTab => {
                 let tiles = &*self
                     .top_sites
@@ -1613,13 +1793,14 @@ impl TerseApp {
                     adding_shortcut: self.adding_shortcut,
                     log: &self.blocklog,
                     offset: local_offset_secs(),
-                    telemetry: self.settings.telemetry,
-                    perf_log: self.settings.perf_log,
+                    telemetry: !self.incognito && self.settings.telemetry,
+                    perf_log: !self.incognito && self.settings.perf_log,
                     engine_at_boot: self.engine_at_boot,
                     themes: &self.themes,
                     can_undo: self.can_undo,
                     media: &self.media_status,
                     wallpaper: self.start_wallpaper.as_ref(),
+                    incognito: self.incognito,
                 },
                 &mut self.favicons,
                 &mut actions,
@@ -1634,6 +1815,7 @@ impl TerseApp {
                     revision: self.history_rev,
                     now: now_secs(),
                     offset: local_offset_secs(),
+                    incognito: self.incognito,
                 },
                 &mut self.favicons,
                 &mut actions,
@@ -1652,6 +1834,7 @@ impl TerseApp {
                     parallel_downloads: self.settings.parallel_downloads,
                     parallel_restart_needed: self.settings.parallel_downloads
                         != self.engine_at_boot.parallel_downloads,
+                    incognito: self.incognito,
                 },
                 &mut actions,
             ),
@@ -1664,6 +1847,15 @@ impl TerseApp {
                     show_bar: self.settings.show_bookmarks_bar,
                 },
                 &mut self.favicons,
+                &mut actions,
+            ),
+            Page::Incognito => incognito::render(
+                ui,
+                content,
+                &mut self.incognito_ui,
+                IncognitoData {
+                    adblock_on: self.shield.is_enabled(),
+                },
                 &mut actions,
             ),
             Page::Web => {
@@ -1713,19 +1905,29 @@ impl TerseApp {
 
         // Window title follows the active tab (avoid per-frame formatting when unchanged).
         let t = &self.tabs[self.active_index()];
+        let suffix = if self.incognito {
+            " - Terse (Incognito)"
+        } else {
+            " - Terse"
+        };
+        let home_title = if self.incognito {
+            "Terse (Incognito)"
+        } else {
+            "Terse"
+        };
         let title_matches = match t.page() {
-            Page::NewTab => self.window_title == "Terse",
+            Page::NewTab => self.window_title == home_title,
             _ => {
                 let d = t.display_title();
-                self.window_title.len() == d.len() + 8
+                self.window_title.len() == d.len() + suffix.len()
                     && self.window_title.starts_with(d)
-                    && self.window_title.ends_with(" - Terse")
+                    && self.window_title.ends_with(suffix)
             }
         };
         if !title_matches {
             let title = match t.page() {
-                Page::NewTab => "Terse".to_string(),
-                _ => format!("{} - Terse", t.display_title()),
+                Page::NewTab => home_title.to_string(),
+                _ => format!("{}{suffix}", t.display_title()),
             };
             self.win_cmds.push(WinCmd::Title(title.clone()));
             self.window_title = title;

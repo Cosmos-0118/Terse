@@ -9,9 +9,10 @@
 //!   and page-initiated cross-site redirects that match a filter are cancelled (`guards.rs`).
 //! - Browser shortcuts pressed inside a page are forwarded to the shell via `AcceleratorKeyPressed`.
 
-use std::rc::Rc;
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
+use std::path::PathBuf;
+use std::rc::Rc;
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::time::{Duration, Instant};
 
@@ -19,6 +20,11 @@ use webview2_com::Microsoft::Web::WebView2::Win32::{
     COREWEBVIEW2_MOVE_FOCUS_REASON_PROGRAMMATIC, ICoreWebView2_3, ICoreWebView2_8,
 };
 use webview2_com::TrySuspendCompletedHandler;
+use windows::Win32::Foundation::{CloseHandle, WAIT_OBJECT_0};
+use windows::Win32::System::Threading::{OpenProcess, PROCESS_SYNCHRONIZE, WaitForSingleObject};
+use windows::Win32::UI::WindowsAndMessaging::{
+    DispatchMessageW, MSG, PM_REMOVE, PeekMessageW, TranslateMessage,
+};
 use windows_core::{BOOL, Interface};
 
 use crate::engine::adblock::AdblockShield;
@@ -63,6 +69,8 @@ pub enum WebEvent {
         page: String,
     },
     OpenInNewTab(String),
+    /// User picked "Open link in Incognito window" from the page context menu.
+    OpenInIncognito(String),
     /// A redirect or popup was cancelled; `url` can still be opened on request.
     Blocked {
         tab: u64,
@@ -125,6 +133,8 @@ mod downloads;
 mod environment;
 mod guards;
 mod handlers;
+mod neterror;
+pub use neterror::set_search_template;
 mod startpage;
 pub use startpage::StartView;
 
@@ -155,6 +165,10 @@ pub struct WebViewHost {
     rx: Receiver<WebEvent>,
     /// Launch-time engine switches (feature flags on the browser command line).
     engine: EngineFlags,
+    /// True when running in an Incognito window (InPrivate controllers + ephemeral UDD).
+    incognito: bool,
+    /// Temp WebView2 user-data folder for incognito sessions, deleted on shutdown.
+    ephemeral_udd: Option<PathBuf>,
 }
 
 impl WebViewHost {
@@ -167,9 +181,11 @@ impl WebViewHost {
         engine: EngineFlags,
         download_dir: Option<String>,
         next_download_id: u64,
+        incognito: bool,
     ) -> Self {
         let (tx, rx) = mpsc::channel();
         let tx = EventTx { tx, waker };
+        let ephemeral_udd = incognito.then(environment::make_incognito_udd);
         let mut host = Self {
             parent,
             shield,
@@ -182,10 +198,14 @@ impl WebViewHost {
                 scroll: HashMap::new(),
                 start: Default::default(),
                 downloads: downloads::DownloadStore::new(next_download_id, download_dir),
+                browser_exited: Cell::new(false),
+                browser_pid: Cell::new(0),
             })),
             tx,
             rx,
             engine,
+            incognito,
+            ephemeral_udd,
         };
         if parent != 0 {
             host.shared.borrow_mut().env = EnvState::Creating;
@@ -310,6 +330,7 @@ impl WebViewHost {
             shared: Rc::clone(&self.shared),
             shield: Rc::clone(&self.shield),
             tx: self.tx.clone(),
+            incognito: self.incognito,
         }
     }
 
@@ -647,6 +668,67 @@ impl WebViewHost {
         }
         (discard, next)
     }
+    /// Close every controller and, for incognito windows, wait briefly for the WebView2 browser
+    /// process to exit so the ephemeral user-data folder can be deleted cleanly without locks.
+    /// Call from `WM_CLOSE` (after hiding the window and releasing `SHELL`) while the Win32
+    /// message loop can still pump WebView2 STA callbacks.
+    pub fn shutdown_and_cleanup(&mut self) {
+        self.close_all_controllers();
+        let Some(dir) = self.ephemeral_udd.take() else {
+            return;
+        };
+        let pid = self.shared.borrow().browser_pid.get();
+        let proc_handle = if pid != 0 {
+            unsafe { OpenProcess(PROCESS_SYNCHRONIZE, false, pid).ok() }
+        } else {
+            None
+        };
+        let deadline = Instant::now() + Duration::from_millis(1800);
+        while Instant::now() < deadline {
+            if self.shared.borrow().browser_exited.get() {
+                break;
+            }
+            if let Some(h) = proc_handle
+                && unsafe { WaitForSingleObject(h, 0) } == WAIT_OBJECT_0
+            {
+                break;
+            }
+            unsafe {
+                let mut msg = MSG::default();
+                while PeekMessageW(&mut msg, None, 0, 0, PM_REMOVE).as_bool() {
+                    let _ = TranslateMessage(&msg);
+                    DispatchMessageW(&msg);
+                }
+            }
+            std::thread::sleep(Duration::from_millis(15));
+        }
+        if let Some(h) = proc_handle {
+            unsafe {
+                let _ = CloseHandle(h);
+            }
+        }
+        for _ in 0..4 {
+            if !dir.exists() || std::fs::remove_dir_all(&dir).is_ok() {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(40));
+        }
+    }
+
+    fn close_all_controllers(&mut self) {
+        if let Spare::Ready(c) = std::mem::replace(&mut self.shared.borrow_mut().spare, Spare::None)
+        {
+            unsafe {
+                let _ = c.Close();
+            }
+        }
+        let ids: Vec<u64> = self.shared.borrow().slots.keys().copied().collect();
+        for id in ids {
+            self.close(id);
+        }
+        self.shared.borrow_mut().queued.clear();
+        self.shared.borrow_mut().env = EnvState::Idle;
+    }
 }
 
 fn soonest(cur: Option<Duration>, d: Duration) -> Option<Duration> {
@@ -663,14 +745,9 @@ fn playing_audio(live: &Live) -> bool {
 
 impl Drop for WebViewHost {
     fn drop(&mut self) {
-        if let Spare::Ready(c) = std::mem::replace(&mut self.shared.borrow_mut().spare, Spare::None) {
-            unsafe {
-                let _ = c.Close();
-            }
-        }
-        let ids: Vec<u64> = self.shared.borrow().slots.keys().copied().collect();
-        for id in ids {
-            self.close(id);
+        self.close_all_controllers();
+        if let Some(dir) = self.ephemeral_udd.take() {
+            let _ = std::fs::remove_dir_all(&dir);
         }
     }
 }

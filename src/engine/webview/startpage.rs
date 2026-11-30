@@ -176,6 +176,9 @@ impl WebViewHost {
     /// Keeps the shared Start Page in step with the shell. Call every frame: `view` is what to show
     /// (`None` closes the web view), `rect` where it should be shown (`None` hides it).
     pub fn start_page_sync(&mut self, view: Option<StartView<'_>>, rect: Option<PhysicalRect>, bg: [u8; 3]) {
+        if self.incognito {
+            return;
+        }
         let env = {
             let sh = self.shared.borrow();
             match &sh.env {

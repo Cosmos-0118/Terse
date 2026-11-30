@@ -93,11 +93,13 @@ pub(super) fn set_autofill(passwords: bool, forms: bool) {
 }
 
 /// Applies the password-saving and autofill switches to one tab's settings.
+/// Always forced off in incognito mode.
 pub(super) fn apply_autofill(settings: &ICoreWebView2Settings) {
+    let incognito = crate::model::storage::is_incognito();
     if let Ok(s4) = settings.cast::<ICoreWebView2Settings4>() {
         unsafe {
-            let _ = s4.SetIsPasswordAutosaveEnabled(SAVE_PASSWORDS.load(Ordering::Relaxed));
-            let _ = s4.SetIsGeneralAutofillEnabled(AUTOFILL_FORMS.load(Ordering::Relaxed));
+            let _ = s4.SetIsPasswordAutosaveEnabled(!incognito && SAVE_PASSWORDS.load(Ordering::Relaxed));
+            let _ = s4.SetIsGeneralAutofillEnabled(!incognito && AUTOFILL_FORMS.load(Ordering::Relaxed));
         }
     }
 }
@@ -275,6 +277,10 @@ pub(super) struct Shared {
     pub(super) start: super::startpage::StartPage,
     /// Live WebView2 download operations and default download directory.
     pub(super) downloads: super::downloads::DownloadStore,
+    /// Set by `ICoreWebView2Environment5::add_BrowserProcessExited` during shutdown.
+    pub(super) browser_exited: Cell<bool>,
+    /// PID of the WebView2 browser process hosting this environment (for clean shutdown waits).
+    pub(super) browser_pid: Cell<u32>,
 }
 /// Page script run when a tab is hidden: its address and vertical scroll offset.
 pub(super) const SCROLL_PROBE: &str =

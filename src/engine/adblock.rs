@@ -457,7 +457,9 @@ impl AdblockShield {
 
     pub fn cache_dir() -> PathBuf {
         let dir = data_dir().join("adblock");
-        let _ = std::fs::create_dir_all(&dir);
+        if !crate::model::storage::is_incognito() {
+            let _ = std::fs::create_dir_all(&dir);
+        }
         dir
     }
 
@@ -720,7 +722,9 @@ impl AdblockShield {
                         popup: popup.serialize(),
                         count,
                     };
-                    write_snapshot(&snap);
+                    if !crate::model::storage::is_incognito() {
+                        write_snapshot(&snap);
+                    }
                     snap
                 });
                 let _ = tx.send(Loaded {
