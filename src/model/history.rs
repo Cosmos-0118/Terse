@@ -1,6 +1,7 @@
 //! Browsing history: every page visited, oldest first, persisted between runs.
 
 use std::time::{SystemTime, UNIX_EPOCH};
+use std::collections::HashMap;
 
 use serde::{Deserialize, Serialize};
 
@@ -10,6 +11,8 @@ use super::storage::{load_json, save_json};
 pub const MAX_ENTRIES: usize = 5000;
 /// A reload (or redirect back) of the same URL within this many seconds is one visit.
 const MERGE_SECS: u64 = 30;
+/// Cap persisted direct-typed URL counters.
+const MAX_TYPED_URLS: usize = 512;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct HistoryEntry {
@@ -24,6 +27,9 @@ pub struct HistoryEntry {
 #[serde(default)]
 pub struct History {
     pub entries: Vec<HistoryEntry>,
+    /// Counts of URLs directly navigated to from the address bar (frecency boost).
+    #[serde(default)]
+    pub typed_counts: HashMap<String, u32>,
 }
 
 pub fn now_secs() -> u64 {
@@ -87,8 +93,36 @@ impl History {
         self.entries.len() != before
     }
 
+    /// Removes every visit and typed-count entry for `url` (used by Shift+Delete in the omnibox).
+    pub fn remove_url(&mut self, url: &str) -> bool {
+        let before = self.entries.len();
+        self.entries.retain(|e| e.url != url);
+        let removed_typed = self.typed_counts.remove(url).is_some();
+        self.entries.len() != before || removed_typed
+    }
+
+    /// Boosts a URL that the user directly typed or picked in the address bar.
+    pub fn record_typed(&mut self, url: &str) {
+        if !(url.starts_with("http://") || url.starts_with("https://")) {
+            return;
+        }
+        let count = self.typed_counts.entry(url.to_string()).or_insert(0);
+        *count = count.saturating_add(1);
+        if self.typed_counts.len() > MAX_TYPED_URLS {
+            if let Some(min_key) = self
+                .typed_counts
+                .iter()
+                .min_by_key(|(_, v)| **v)
+                .map(|(k, _)| k.clone())
+            {
+                self.typed_counts.remove(&min_key);
+            }
+        }
+    }
+
     pub fn clear(&mut self) {
         self.entries.clear();
+        self.typed_counts.clear();
     }
 }
 

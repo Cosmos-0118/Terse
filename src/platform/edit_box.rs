@@ -1,19 +1,107 @@
 //! The address bar's native EDIT control: creation, font, and a subclass procedure that turns
 //! Enter / Escape / blur / browser shortcuts into private messages for the main window.
 
-use std::sync::atomic::{AtomicIsize, AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU32, Ordering};
 
 use windows::Win32::Foundation::{COLORREF, HINSTANCE, HWND, LPARAM, LRESULT, RECT, WPARAM};
 use windows::Win32::Graphics::Gdi::{CreateFontW, CreateSolidBrush, DeleteObject, FillRect, HDC, HFONT};
-use windows::Win32::UI::Controls::{EM_SETMARGINS, EM_SETSEL};
+use windows::Win32::UI::Controls::{EM_GETSEL, EM_REPLACESEL, EM_SETMARGINS, EM_SETSEL};
 use windows::Win32::UI::Input::KeyboardAndMouse::{
-    GetKeyState, VK_CONTROL, VK_ESCAPE, VK_MENU, VK_RETURN, VK_SHIFT,
+    GetKeyState, VK_BACK, VK_CONTROL, VK_DELETE, VK_DOWN, VK_ESCAPE, VK_MENU, VK_RETURN, VK_SHIFT,
+    VK_TAB, VK_UP,
 };
 use windows::Win32::UI::WindowsAndMessaging::*;
 use windows_core::{PCWSTR, w};
 
-use super::wake::{WM_APP_EDIT_BLUR, WM_APP_EDIT_ENTER, WM_APP_EDIT_ESC, WM_APP_KEY};
+use super::wake::{
+    WM_APP_EDIT_BLUR, WM_APP_EDIT_ENTER, WM_APP_EDIT_ESC, WM_APP_EDIT_NAV, WM_APP_KEY,
+};
 use crate::model::shortcuts;
+
+pub const NAV_DOWN: usize = 1;
+pub const NAV_UP: usize = 2;
+pub const NAV_TAB: usize = 3;
+pub const NAV_SHIFT_TAB: usize = 4;
+pub const NAV_SHIFT_DELETE: usize = 5;
+
+/// Set true on destructive edits (Backspace, Delete, Cut, Paste, Undo) so inline autofill
+/// never fights the user; cleared when typing normal printable characters forward.
+static LAST_DESTRUCTIVE: AtomicBool = AtomicBool::new(false);
+
+pub fn allow_inline_autofill() -> bool {
+    !LAST_DESTRUCTIVE.load(Ordering::Relaxed)
+}
+
+/// True when the edit control's caret is collapsed at the very end of the text.
+pub unsafe fn caret_at_end(hwnd: HWND) -> bool {
+    unsafe {
+        let len = GetWindowTextLengthW(hwnd).max(0) as u32;
+        let mut start: u32 = 0;
+        let mut end: u32 = 0;
+        SendMessageW(
+            hwnd,
+            EM_GETSEL,
+            Some(WPARAM(&mut start as *mut u32 as usize)),
+            Some(LPARAM(&mut end as *mut u32 as isize)),
+        );
+        start == end && end == len
+    }
+}
+
+/// Clean Ctrl+Backspace in the Win32 EDIT control (stock EDIT inserts a `0x7F` box glyph).
+unsafe fn delete_prev_word(hwnd: HWND) {
+    unsafe {
+        let len = GetWindowTextLengthW(hwnd).max(0) as usize;
+        if len == 0 {
+            return;
+        }
+        let mut start: u32 = 0;
+        let mut end: u32 = 0;
+        SendMessageW(
+            hwnd,
+            EM_GETSEL,
+            Some(WPARAM(&mut start as *mut u32 as usize)),
+            Some(LPARAM(&mut end as *mut u32 as isize)),
+        );
+        let empty = [0u16];
+        if start != end {
+            SendMessageW(
+                hwnd,
+                EM_REPLACESEL,
+                Some(WPARAM(1)),
+                Some(LPARAM(empty.as_ptr() as isize)),
+            );
+            return;
+        }
+        let mut pos = (start as usize).min(len);
+        if pos == 0 {
+            return;
+        }
+        let mut buf = vec![0u16; len + 1];
+        let n = GetWindowTextW(hwnd, &mut buf).max(0) as usize;
+        pos = pos.min(n);
+        let is_sep = |c: u16| {
+            matches!(
+                c,
+                0x20 | 0x2F | 0x2E | 0x2D | 0x5F | 0x3F | 0x26 | 0x3D | 0x3A // space / . - _ ? & = :
+            )
+        };
+        let mut i = pos;
+        while i > 0 && is_sep(buf[i - 1]) {
+            i -= 1;
+        }
+        while i > 0 && !is_sep(buf[i - 1]) {
+            i -= 1;
+        }
+        SendMessageW(hwnd, EM_SETSEL, Some(WPARAM(i)), Some(LPARAM(pos as isize)));
+        SendMessageW(
+            hwnd,
+            EM_REPLACESEL,
+            Some(WPARAM(1)),
+            Some(LPARAM(empty.as_ptr() as isize)),
+        );
+    }
+}
 
 const EDIT_TEXT_PX: f32 = 14.0;
 
@@ -124,12 +212,40 @@ unsafe extern "system" fn edit_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM
                 let vk = wp.0 as u32;
                 let (ctrl, shift, alt) = mods();
                 if vk == VK_RETURN.0 as u32 {
-                    post(WM_APP_EDIT_ENTER, 0, 0);
+                    let m = ctrl as usize | (shift as usize) << 1 | (alt as usize) << 2;
+                    post(WM_APP_EDIT_ENTER, m, 0);
                     return LRESULT(0);
                 }
                 if vk == VK_ESCAPE.0 as u32 {
                     post(WM_APP_EDIT_ESC, 0, 0);
                     return LRESULT(0);
+                }
+                if !alt && ((vk == VK_DOWN.0 as u32 && !ctrl) || (ctrl && !shift && vk == b'N' as u32)) {
+                    post(WM_APP_EDIT_NAV, NAV_DOWN, 0);
+                    return LRESULT(0);
+                }
+                if !alt && ((vk == VK_UP.0 as u32 && !ctrl) || (ctrl && !shift && vk == b'P' as u32)) {
+                    post(WM_APP_EDIT_NAV, NAV_UP, 0);
+                    return LRESULT(0);
+                }
+                if vk == VK_TAB.0 as u32 && !ctrl && !alt {
+                    post(WM_APP_EDIT_NAV, if shift { NAV_SHIFT_TAB } else { NAV_TAB }, 0);
+                    return LRESULT(0);
+                }
+                if vk == VK_DELETE.0 as u32 && shift && !ctrl && !alt {
+                    post(WM_APP_EDIT_NAV, NAV_SHIFT_DELETE, 0);
+                    return LRESULT(0);
+                }
+                if vk == VK_BACK.0 as u32 && ctrl && !shift && !alt {
+                    LAST_DESTRUCTIVE.store(true, Ordering::Relaxed);
+                    delete_prev_word(hwnd);
+                    return LRESULT(0);
+                }
+                if vk == VK_BACK.0 as u32
+                    || vk == VK_DELETE.0 as u32
+                    || (ctrl && !alt && matches!(vk as u8, b'X' | b'Z' | b'V'))
+                {
+                    LAST_DESTRUCTIVE.store(true, Ordering::Relaxed);
                 }
                 if ctrl && !shift && !alt && vk == b'A' as u32 {
                     SendMessageW(hwnd, EM_SETSEL, Some(WPARAM(0)), Some(LPARAM(-1)));
@@ -141,9 +257,12 @@ unsafe extern "system" fn edit_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM
                     return LRESULT(0);
                 }
             }
-            // Swallow Enter / Escape / Ctrl+A characters so the control doesn't beep.
-            WM_CHAR if matches!(wp.0, 1 | 13 | 27) => return LRESULT(0),
-            // Erase with the themed field colour. The stock proc can fill with COLOR_WINDOW
+            // Swallow Enter / Escape / Tab / Ctrl+A / Ctrl+N / Ctrl+P / Ctrl+Backspace so the
+            // stock EDIT control never beeps or inserts control/box glyphs.
+            WM_CHAR if matches!(wp.0, 1 | 9 | 13 | 14 | 16 | 27 | 127) => return LRESULT(0),
+            WM_CHAR if wp.0 >= 0x20 && wp.0 != 0x7F => {
+                LAST_DESTRUCTIVE.store(false, Ordering::Relaxed);
+            }
             // (white) before WM_CTLCOLOREDIT paints, which shows as a flash when the control
             // appears over the dark address pill.
             WM_ERASEBKGND => {

@@ -1,9 +1,9 @@
 //! Browser controller: owns tabs, routes UI actions and WebView2 events, and lays out the window.
 
 pub mod actions;
+mod autocomplete;
 mod startpage;
 mod tabs;
-
 use std::rc::Rc;
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::time::{Duration, Instant};
@@ -12,7 +12,9 @@ use tokio::runtime::Handle;
 
 use crate::engine::adblock::AdblockShield;
 use crate::engine::favicon::FaviconCache;
+use crate::engine::suggest::SuggestClient;
 use crate::engine::webview::{PhysicalRect, StartView, WebEvent, WebViewHost};
+use crate::model::autocomplete::{AutocompleteIndex, QueryResult};
 use crate::model::blocklog::{self, BlockEntry, BlockLog};
 use crate::model::bookmarks::Bookmarks;
 use crate::model::downloads::{DownloadState, Downloads, default_downloads_dir};
@@ -37,6 +39,7 @@ use crate::ui::pages::{error, newtab};
 use crate::ui::{Ui, theme};
 
 pub use actions::{AppAction, ContextMenuEntry, WinCmd};
+pub use autocomplete::OmniEditUpdate;
 
 /// Window-edge band (DIPs) left uncovered by the web view so the borderless window can be
 /// resized from its left, right and bottom edges.
@@ -108,6 +111,13 @@ pub struct TerseApp {
 
     strip: TabStripState,
     pub omni: OmniboxState,
+    ac_index: AutocompleteIndex,
+    ac_fingerprint: (u64, usize, usize, usize),
+    ac_result: QueryResult,
+    ac_selected: Option<usize>,
+    ac_open: bool,
+    omni_typed: String,
+    suggest: SuggestClient,
     settings_ui: SettingsState,
     history_ui: HistoryState,
     downloads_ui: DownloadsState,
@@ -180,6 +190,7 @@ impl TerseApp {
             notice: None,
             toast: None,
             favicons: FaviconCache::new(rt.clone(), waker),
+            suggest: SuggestClient::new(rt.clone(), waker),
             rt,
             shield,
             webview,
@@ -207,6 +218,12 @@ impl TerseApp {
             closed: Vec::new(),
             strip: TabStripState::default(),
             omni: OmniboxState::default(),
+            ac_index: AutocompleteIndex::new(),
+            ac_fingerprint: (u64::MAX, 0, 0, 0),
+            ac_result: QueryResult::default(),
+            ac_selected: None,
+            ac_open: false,
+            omni_typed: String::new(),
             settings_ui: SettingsState::default(),
             history_ui: HistoryState::default(),
             downloads_ui: DownloadsState::default(),
@@ -657,11 +674,16 @@ impl TerseApp {
             .bookmarks
             .toggle(&url, &title, favicon_url, now_secs());
         self.bookmarks.save();
+        self.invalidate_autocomplete();
         let msg = if added {
             "Bookmarked"
         } else {
             "Bookmark removed"
         };
+        self.show_toast(msg);
+    }
+
+    pub(super) fn show_toast(&mut self, msg: impl Into<String>) {
         self.toast = Some((msg.into(), Instant::now()));
     }
 
@@ -981,7 +1003,8 @@ impl TerseApp {
             AppAction::RenameBookmark { id, title } => {
                 if self.bookmarks.rename(id, &title) {
                     self.bookmarks.save();
-                    self.toast = Some(("Bookmark renamed".into(), Instant::now()));
+                    self.invalidate_autocomplete();
+                    self.show_toast("Bookmark renamed");
                 }
             }
             AppAction::CopyBookmarkUrl(id) => {
@@ -1261,6 +1284,33 @@ impl TerseApp {
                 self.settings.gpu_rasterization = on;
                 self.settings.save();
             }
+            AppAction::SetAcSearchSuggestions(on) => {
+                self.settings.autocomplete.search_suggestions = on;
+                if !on {
+                    self.suggest.clear();
+                }
+                self.settings.save();
+            }
+            AppAction::SetAcInlineAutofill(on) => {
+                self.settings.autocomplete.inline_autofill = on;
+                self.settings.save();
+            }
+            AppAction::SetAcHistory(on) => {
+                self.settings.autocomplete.history = on;
+                self.settings.save();
+            }
+            AppAction::SetAcBookmarks(on) => {
+                self.settings.autocomplete.bookmarks = on;
+                self.settings.save();
+            }
+            AppAction::SetAcOpenTabs(on) => {
+                self.settings.autocomplete.open_tabs = on;
+                self.settings.save();
+            }
+            AppAction::SetAcQuickTools(on) => {
+                self.settings.autocomplete.quick_tools = on;
+                self.settings.save();
+            }
         }
     }
     // ----------------------------------------------------------- session
@@ -1269,8 +1319,8 @@ impl TerseApp {
     pub fn apply_background_work(&mut self) {
         self.shield.apply_pending();
         self.apply_media_results();
+        self.poll_autocomplete_remote();
     }
-
     fn snapshot_session(&mut self) {
         self.session.tabs = self
             .tabs

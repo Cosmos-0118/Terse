@@ -1,0 +1,248 @@
+name: Release
+
+on:
+  push:
+    tags:
+      # Match semantic version tags such as v0.3.0 or v0.4.0-rc.1.
+      - "v[0-9]+.[0-9]+.[0-9]+*"
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: Existing tag to build and attach to its release (for example v0.3.0)
+        required: true
+        type: string
+
+# Every job states its own permissions; nothing is granted at the workflow level.
+permissions: {}
+
+concurrency:
+  # Never cancel a release half way through publishing.
+  group: release-${{ inputs.tag || github.ref_name }}
+  cancel-in-progress: false
+
+# Actions are pinned to full commit SHAs with the version tag in the comment.
+# Dependabot (.github/dependabot.yml) keeps both in sync.
+jobs:
+  release:
+    name: Build & Publish (Windows)
+    runs-on: windows-latest
+    timeout-minutes: 45
+    permissions:
+      contents: write # creates/updates the GitHub Release and attaches assets
+      id-token: write # signs the build provenance attestation
+      attestations: write # stores the attestation on the repository
+    env:
+      TAG: ${{ inputs.tag || github.ref_name }}
+      # Must match release-cache.yml so the restored dependency artifacts are reusable.
+      CARGO_PROFILE_DEV_DEBUG: 0
+      # Artifact attestations on private repositories need GitHub Enterprise Cloud; skip them
+      # until the repository is public.
+      ATTEST: ${{ github.event.repository.private == false }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: refs/tags/${{ inputs.tag || github.ref_name }}
+          persist-credentials: false
+
+      - name: Read version from tag
+        shell: pwsh
+        run: |
+          if ($env:TAG -notmatch '^v(?<core>\d+\.\d+\.\d+)(?<pre>-[0-9A-Za-z.-]+)?$') {
+            throw "Tag '$env:TAG' must match vX.Y.Z or vX.Y.Z-prerelease."
+          }
+          $appVersion = $Matches.core + $Matches.pre
+          $installerVersion = $Matches.core
+          $isPrerelease = [bool]$Matches.pre
+
+          # The About page shows CARGO_PKG_VERSION, so the tag must match Cargo.toml.
+          $cargo = Get-Content Cargo.toml -Raw
+          if ($cargo -notmatch '(?m)^version\s*=\s*"(?<v>[^"]+)"') { throw 'No version in Cargo.toml.' }
+          if ($Matches.v -ne $appVersion) {
+            throw "Tag $env:TAG does not match Cargo.toml version $($Matches.v). Bump Cargo.toml (and Cargo.lock) first."
+          }
+
+          "APP_VERSION=$appVersion" | Add-Content -Path $env:GITHUB_ENV
+          "INSTALLER_VERSION=$installerVersion" | Add-Content -Path $env:GITHUB_ENV
+          "IS_PRERELEASE=$($isPrerelease.ToString().ToLowerInvariant())" | Add-Content -Path $env:GITHUB_ENV
+
+      - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
+
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          # Tag runs can only restore caches written on the default branch, never a previous tag's.
+          # release-cache.yml warms this key on main (dev + release profile dependencies), so a
+          # release only compiles Terse itself. Saving here would be wasted work.
+          shared-key: terse-release
+          save-if: false
+
+      - name: Run unit tests
+        run: cargo test --locked
+
+      - name: Build release binary
+        run: cargo build --release --locked
+
+      - name: Stage release layout
+        shell: pwsh
+        run: ./scripts/stage-release.ps1 -Output artifacts/publish
+
+      - name: Create portable ZIP
+        shell: pwsh
+        run: |
+          $zipPath = "artifacts/Terse-$env:APP_VERSION-win-x64.zip"
+          Compress-Archive -Path artifacts/publish/* -DestinationPath $zipPath -Force
+
+      - name: Install Inno Setup
+        # Pinned so the compiler changes only intentionally. Keep in sync with installer/Terse.iss.
+        run: choco install innosetup --version=6.7.1 --no-progress -y
+
+      - name: Build installer
+        shell: pwsh
+        run: |
+          ./installer/build.ps1 -Version $env:INSTALLER_VERSION -PublishDir artifacts/publish -OutDir artifacts
+          $built = "artifacts/Terse-Setup-$env:INSTALLER_VERSION.exe"
+          $final = "artifacts/Terse-Setup-$env:APP_VERSION.exe"
+          if ($built -ne $final) {
+            Move-Item -Path $built -Destination $final -Force
+          }
+
+      - name: Smoke-test install, launch, and uninstall
+        shell: pwsh
+        run: ./installer/smoke-test.ps1 -Setup "artifacts/Terse-Setup-$env:APP_VERSION.exe"
+
+      - name: Write checksums and release notes
+        id: notes
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $zipName = "Terse-$env:APP_VERSION-win-x64.zip"
+          $installerName = "Terse-Setup-$env:APP_VERSION.exe"
+
+          $lines = foreach ($name in $installerName, $zipName) {
+            $hash = (Get-FileHash "artifacts/$name" -Algorithm SHA256).Hash.ToLowerInvariant()
+            "$hash  $name"
+          }
+          # LF endings so `sha256sum -c SHA256SUMS.txt` works on Linux and macOS too.
+          [IO.File]::WriteAllText("$PWD/artifacts/SHA256SUMS.txt", ($lines -join "`n") + "`n")
+          Get-Content artifacts/SHA256SUMS.txt
+          $sha = ($lines[0] -split ' ')[0]
+
+          # Preserve hand-written release notes from .github/release-notes/<tag>.md or an existing
+          # draft/published release body, appending the checksum block between markers.
+          $custom = ''
+          $notesFile = ".github/release-notes/$env:TAG.md"
+          if (Test-Path $notesFile) {
+            $custom = (Get-Content $notesFile -Raw).Trim()
+          } else {
+            try {
+              $existing = (gh release view $env:TAG --json body --jq .body 2>$null) -join "`n"
+              if ($LASTEXITCODE -eq 0 -and $existing) {
+                $existing = $existing -replace '(?s)<!-- terse-integrity:start -->.*?<!-- terse-integrity:end -->', ''
+                $custom = $existing.Trim()
+              }
+            } catch { }
+            # The probe above exits non-zero when the release does not exist yet; do not let that
+            # leftover code become this step's exit code.
+            $global:LASTEXITCODE = 0
+          }
+
+          $integrity = @(
+            '<!-- terse-integrity:start -->',
+            '## Download',
+            '',
+            "- **Installer:** ``$installerName``",
+            "- **Portable:** ``$zipName`` (unzip and run ``terse.exe``)",
+            '',
+            'Needs Windows 10 (2004) or later, x64, with the [WebView2 Runtime](https://developer.microsoft.com/microsoft-edge/webview2/) (included in Windows 11).',
+            '',
+            'Terse is not code-signed yet, so Windows SmartScreen may warn on first run. Verify the installer in PowerShell (prints `True` when it matches):',
+            '',
+            '```powershell',
+            "(Get-FileHash .\$installerName -Algorithm SHA256).Hash -eq '$sha'",
+            '```'
+          )
+          if ($env:ATTEST -eq 'true') {
+            $integrity += @(
+              '',
+              'Or verify the GitHub build provenance attestation:',
+              '',
+              '```powershell',
+              "gh attestation verify $installerName --repo ${{ github.repository }}",
+              '```'
+            )
+          }
+          $integrity += @(
+            '',
+            'All checksums are listed in `SHA256SUMS.txt`.',
+            '<!-- terse-integrity:end -->'
+          )
+          $integrity = $integrity -join "`n"
+
+          if ($custom) {
+            $body = $custom + "`n`n---`n`n" + $integrity
+            "has_custom=true" | Add-Content -Path $env:GITHUB_OUTPUT
+          } else {
+            $body = $integrity
+            "has_custom=false" | Add-Content -Path $env:GITHUB_OUTPUT
+          }
+          Set-Content -Path "$env:RUNNER_TEMP/release-notes.md" -Value $body -Encoding utf8
+
+      - name: Attest build provenance
+        if: env.ATTEST == 'true'
+        # Anyone can verify a download with:
+        #   gh attestation verify Terse-Setup-<version>.exe --repo Cosmos-0118/Terse
+        uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        with:
+          subject-path: |
+            artifacts/Terse-*-win-x64.zip
+            artifacts/Terse-Setup-*.exe
+            artifacts/SHA256SUMS.txt
+
+      - name: Upload workflow release artifacts
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: terse-windows-release
+          path: |
+            artifacts/Terse-*-win-x64.zip
+            artifacts/Terse-Setup-*.exe
+            artifacts/SHA256SUMS.txt
+          retention-days: 30
+
+      - name: Publish GitHub Release
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $files = @(
+            "artifacts/Terse-$env:APP_VERSION-win-x64.zip",
+            "artifacts/Terse-Setup-$env:APP_VERSION.exe",
+            "artifacts/SHA256SUMS.txt"
+          )
+          $exists = $false
+          try {
+            gh release view $env:TAG *> $null
+            $exists = $LASTEXITCODE -eq 0
+          } catch {
+            $exists = $false
+          }
+
+          if ($exists) {
+            gh release upload $env:TAG @files --clobber
+            if ($LASTEXITCODE -ne 0) { throw "Failed to upload release assets." }
+            gh release edit $env:TAG --notes-file "$env:RUNNER_TEMP/release-notes.md"
+            if ($LASTEXITCODE -ne 0) { throw "Failed to update release notes." }
+          } else {
+            $args = @('release', 'create', $env:TAG) + $files + @(
+              '--title', "Terse $env:TAG",
+              '--notes-file', "$env:RUNNER_TEMP/release-notes.md",
+              '--verify-tag'
+            )
+            if ('${{ steps.notes.outputs.has_custom }}' -ne 'true') {
+              $args += '--generate-notes'
+            }
+            if ($env:IS_PRERELEASE -eq 'true') {
+              $args += '--prerelease'
+            }
+            & gh @args
+            if ($LASTEXITCODE -ne 0) { throw "Failed to create GitHub release." }
+          }

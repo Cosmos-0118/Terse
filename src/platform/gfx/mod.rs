@@ -30,11 +30,11 @@ use windows::Win32::Graphics::Direct2D::{
 };
 use windows::Win32::Graphics::DirectWrite::{
     DWRITE_FACTORY_TYPE_SHARED, DWRITE_FONT_STRETCH_NORMAL, DWRITE_FONT_STYLE_NORMAL,
-    DWRITE_FONT_WEIGHT_NORMAL, DWRITE_FONT_WEIGHT_SEMI_BOLD, DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
-    DWRITE_TEXT_ALIGNMENT_CENTER, DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_TEXT_ALIGNMENT_TRAILING,
-    DWRITE_TEXT_METRICS, DWRITE_TRIMMING, DWRITE_TRIMMING_GRANULARITY_CHARACTER,
-    DWRITE_WORD_WRAPPING_NO_WRAP, DWriteCreateFactory, IDWriteFactory, IDWriteTextFormat,
-    IDWriteTextLayout,
+    DWRITE_FONT_WEIGHT_BOLD, DWRITE_FONT_WEIGHT_NORMAL, DWRITE_FONT_WEIGHT_SEMI_BOLD,
+    DWRITE_PARAGRAPH_ALIGNMENT_CENTER, DWRITE_TEXT_ALIGNMENT_CENTER, DWRITE_TEXT_ALIGNMENT_LEADING,
+    DWRITE_TEXT_ALIGNMENT_TRAILING, DWRITE_TEXT_METRICS, DWRITE_TEXT_RANGE, DWRITE_TRIMMING,
+    DWRITE_TRIMMING_GRANULARITY_CHARACTER, DWRITE_WORD_WRAPPING_NO_WRAP, DWriteCreateFactory,
+    IDWriteFactory, IDWriteTextFormat, IDWriteTextLayout,
 };
 use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_B8G8R8A8_UNORM;
 use windows::Win32::UI::WindowsAndMessaging::GetClientRect;
@@ -605,6 +605,65 @@ impl Gfx {
 
     pub fn text_center(&mut self, r: Rect, s: &str, size: f32, col: Color) {
         self.text_ex(r, s, size, col, Align::Center, false, false);
+    }
+
+    /// Draw left-aligned text vertically centred in `r`, making UTF-8 byte ranges in
+    /// `highlights` bold via native DirectWrite range styling.
+    pub fn text_highlighted(
+        &mut self,
+        r: Rect,
+        s: &str,
+        size: f32,
+        col: Color,
+        highlights: &[(usize, usize)],
+        ellipsis: bool,
+    ) {
+        if s.is_empty() || r.w() <= 0.0 || r.h() <= 0.0 {
+            return;
+        }
+        if highlights.is_empty() {
+            self.text_ex(r, s, size, col, Align::Left, false, ellipsis);
+            return;
+        }
+        let Some(fmt) = self.format(size, false, Align::Left, ellipsis) else {
+            return;
+        };
+        let wide: Vec<u16> = s.encode_utf16().collect();
+        let Ok(layout) = (unsafe {
+            self.dw
+                .CreateTextLayout(&wide, &fmt, r.w().max(1.0), r.h().max(1.0))
+        }) else {
+            return;
+        };
+        for &(start, end) in highlights {
+            let start = start.min(s.len());
+            let end = end.min(s.len());
+            if start >= end || !s.is_char_boundary(start) || !s.is_char_boundary(end) {
+                continue;
+            }
+            let u16_start = s[..start].encode_utf16().count() as u32;
+            let u16_len = s[start..end].encode_utf16().count() as u32;
+            if u16_len > 0 {
+                unsafe {
+                    let _ = layout.SetFontWeight(
+                        DWRITE_FONT_WEIGHT_BOLD,
+                        DWRITE_TEXT_RANGE {
+                            startPosition: u16_start,
+                            length: u16_len,
+                        },
+                    );
+                }
+            }
+        }
+        let origin = pt(r.l, r.t - size * 0.06);
+        unsafe {
+            self.rt().DrawTextLayout(
+                d2d_pt(origin),
+                &layout,
+                self.brush(col),
+                D2D1_DRAW_TEXT_OPTIONS_CLIP,
+            );
+        }
     }
 
     /// Width of `s` on one line.

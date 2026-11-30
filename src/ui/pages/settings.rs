@@ -491,6 +491,100 @@ fn search_section(
         let l = c.x + PAD_X + 44.0;
         row_text(ui, l, c.right() - PAD_X - 40.0, y, ROW_H, e.name(), e.domain(), theme::text_dim());
     }
+
+    c.y += 12.0;
+    group(
+        ui,
+        c,
+        "Address bar & autocomplete",
+        "Choose what appears as you type. Filters: * bookmarks, ^ history, % tabs, > commands, !yt / !gh / !w bangs.",
+    );
+    let ac = &data.settings.autocomplete;
+    let ac_card = list_card(ui, c, &[ROW_H; 6], false);
+    switch_row(
+        ui,
+        c,
+        ac_card.rows[0],
+        &Switch {
+            title: "Live search suggestions",
+            desc: "Fetch suggestions from your chosen search engine (URLs, bangs and filters are never sent)",
+            id: "ac-search-toggle",
+            on: ac.search_suggestions,
+            action: AppAction::SetAcSearchSuggestions(!ac.search_suggestions),
+            badge: None,
+        },
+        actions,
+    );
+    switch_row(
+        ui,
+        c,
+        ac_card.rows[1],
+        &Switch {
+            title: "Inline URL autofill",
+            desc: "Complete high-confidence visited domains inline as you type; turn off for strict literal input",
+            id: "ac-inline-toggle",
+            on: ac.inline_autofill,
+            action: AppAction::SetAcInlineAutofill(!ac.inline_autofill),
+            badge: None,
+        },
+        actions,
+    );
+    switch_row(
+        ui,
+        c,
+        ac_card.rows[2],
+        &Switch {
+            title: "Browsing history",
+            desc: "Suggest visited pages ranked by frequency and recency (Shift+Del removes any entry)",
+            id: "ac-history-toggle",
+            on: ac.history,
+            action: AppAction::SetAcHistory(!ac.history),
+            badge: None,
+        },
+        actions,
+    );
+    switch_row(
+        ui,
+        c,
+        ac_card.rows[3],
+        &Switch {
+            title: "Bookmarks",
+            desc: "Suggest saved bookmarks and pinned shortcuts",
+            id: "ac-bookmarks-toggle",
+            on: ac.bookmarks,
+            action: AppAction::SetAcBookmarks(!ac.bookmarks),
+            badge: None,
+        },
+        actions,
+    );
+    switch_row(
+        ui,
+        c,
+        ac_card.rows[4],
+        &Switch {
+            title: "Open tabs",
+            desc: "Offer \"Switch to tab\" when a matching page is already open",
+            id: "ac-tabs-toggle",
+            on: ac.open_tabs,
+            action: AppAction::SetAcOpenTabs(!ac.open_tabs),
+            badge: None,
+        },
+        actions,
+    );
+    switch_row(
+        ui,
+        c,
+        ac_card.rows[5],
+        &Switch {
+            title: "Calculator, bangs & commands",
+            desc: "Instant math and unit conversions, site search bangs (!yt, !gh, !w), Tab-to-Search, and > actions",
+            id: "ac-tools-toggle",
+            on: ac.quick_tools,
+            action: AppAction::SetAcQuickTools(!ac.quick_tools),
+            badge: None,
+        },
+        actions,
+    );
 }
 
 fn appearance_section(ui: &mut Ui, c: &mut Col, data: &SettingsData<'_>, actions: &mut Vec<AppAction>) {

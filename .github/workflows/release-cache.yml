@@ -1,0 +1,52 @@
+name: Release cache
+
+# Warms the Rust dependency cache that release.yml restores. Tag runs cannot read caches written by
+# other tags, only the default branch's, so the shipped-profile (LTO) dependencies must be built
+# and saved from main. Without this every release recompiles all dependencies.
+on:
+  push:
+    branches: [main]
+    paths:
+      - Cargo.toml
+      - Cargo.lock
+      - .github/workflows/release-cache.yml
+  schedule:
+    # Caches are evicted after 7 days without access; releases are infrequent, so refresh weekly.
+    - cron: "17 3 * * 1"
+  workflow_dispatch:
+
+permissions: {}
+
+concurrency:
+  group: release-cache
+  cancel-in-progress: true
+
+jobs:
+  warm:
+    name: Warm release dependency cache (Windows)
+    runs-on: windows-latest
+    timeout-minutes: 45
+    permissions:
+      contents: read
+    env:
+      # Keep identical to release.yml.
+      CARGO_PROFILE_DEV_DEBUG: 0
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
+
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          shared-key: terse-release
+          save-if: true
+
+      # Same invocations as release.yml; rust-cache drops the workspace crate before saving,
+      # so only the dependency artifacts are stored.
+      - name: Build test dependencies
+        run: cargo test --no-run --locked
+
+      - name: Build release dependencies
+        run: cargo build --release --locked

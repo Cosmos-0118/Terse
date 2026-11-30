@@ -29,11 +29,24 @@ struct Mf {
 
 impl Mf {
     fn start() -> Result<Mf, String> {
+        if !dlls_present() {
+            return Err("Media Foundation isn't installed (on Windows N, add the Media Feature Pack)".into());
+        }
         // S_FALSE / RPC_E_CHANGED_MODE just mean this thread already has COM.
         let com = unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) }.is_ok();
         unsafe { MFStartup(MF_VERSION, MFSTARTUP_FULL) }.map_err(|e| err("Media Foundation isn't available", e))?;
         Ok(Mf { com })
     }
+}
+
+/// build.rs delay-loads these DLLs so Terse still starts on Windows N editions and Windows Server,
+/// which ship without Media Foundation. Load them up front: a missing DLL then becomes an error
+/// here instead of a crash at the first Media Foundation call. They stay loaded once found.
+fn dlls_present() -> bool {
+    use windows::Win32::System::LibraryLoader::{LOAD_LIBRARY_SEARCH_SYSTEM32, LoadLibraryExW};
+    ["mfplat.dll", "mf.dll", "mfreadwrite.dll"].iter().all(|dll| {
+        unsafe { LoadLibraryExW(&HSTRING::from(*dll), None, LOAD_LIBRARY_SEARCH_SYSTEM32) }.is_ok()
+    })
 }
 
 impl Drop for Mf {

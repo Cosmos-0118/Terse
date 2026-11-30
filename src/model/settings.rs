@@ -66,7 +66,7 @@ impl ThemeId {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum SearchEngine {
     Google,
     DuckDuckGo,
@@ -132,6 +132,37 @@ impl SearchEngine {
     }
 }
 
+/// Per-source controls for address bar autocomplete.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct AutocompleteSettings {
+    /// Fetch live search suggestions from the chosen search engine (URLs & filters are never sent).
+    pub search_suggestions: bool,
+    /// Inline-complete high-confidence visited domains as you type (turn off for strict literal input).
+    pub inline_autofill: bool,
+    /// Suggest visited pages from browsing history, ranked by frecency.
+    pub history: bool,
+    /// Suggest saved bookmarks.
+    pub bookmarks: bool,
+    /// Offer "Switch to tab" for pages already open in another tab.
+    pub open_tabs: bool,
+    /// Instant calculator, unit conversions, site bangs (`!yt`, `!gh`), and `>` commands.
+    pub quick_tools: bool,
+}
+
+impl Default for AutocompleteSettings {
+    fn default() -> Self {
+        Self {
+            search_suggestions: true,
+            inline_autofill: true,
+            history: true,
+            bookmarks: true,
+            open_tabs: true,
+            quick_tools: true,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct AppSettings {
@@ -169,6 +200,8 @@ pub struct AppSettings {
     pub preload_pages: bool,
     /// Force GPU rasterization and zero-copy raster uploads.
     pub gpu_rasterization: bool,
+    /// Granular address-bar autocomplete preferences.
+    pub autocomplete: AutocompleteSettings,
 }
 
 /// Settings baked into the WebView2 environment at launch; changing one takes a restart.
@@ -213,6 +246,7 @@ impl Default for AppSettings {
             casting: false,
             preload_pages: false,
             gpu_rasterization: false,
+            autocomplete: AutocompleteSettings::default(),
         }
     }
 }

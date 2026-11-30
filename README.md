@@ -1,29 +1,26 @@
 # Terse
 
-A clean, lightweight web browser for Windows: a native Rust UI (Win32 + Direct2D) wrapped around Microsoft Edge **WebView2**, so it renders every site Edge can.
+A lightweight web browser for Windows. The interface is native Rust (Win32 + Direct2D) and pages render in Microsoft Edge WebView2, so sites work the same as in Edge.
+
+![Terse New Tab page](docs/screenshot.png)
+
+## Install
+
+Download the latest build from [Releases](https://github.com/Cosmos-0118/Terse/releases/latest):
+
+- `Terse-Setup-<version>.exe`: installer. Installs for the current user by default, no admin rights needed. If the [WebView2 Runtime](https://developer.microsoft.com/microsoft-edge/webview2/) is missing, it installs it.
+- `Terse-<version>-win-x64.zip`: portable. Unzip and run `terse.exe`. Needs the WebView2 Runtime, which comes with Windows 11.
+
+Requires Windows 10 (2004) or later on x64. `terse.exe` is a single file with everything else built in; no Visual C++ runtime needed. Builds are not code-signed yet, so SmartScreen may warn on first run. Each release lists SHA-256 checksums in `SHA256SUMS.txt`.
 
 ## Features
 
-- Chrome-style tab strip: favicons, loading spinners, close buttons, middle-click to close, drag to reorder.
-- One address bar for URLs and searches (Google, DuckDuckGo, Bing, Brave Search, or Startpage).
-- New Tab page with a search box and your most visited sites (right-click a tile to remove it).
-- Built-in ad and tracker blocking (Brave's `adblock-rust`). Download the full community lists (EasyList, EasyPrivacy, uBlock filters) from Settings. Network, cosmetic and scriptlet rules are applied; regenerate the `$redirect`/scriptlet resources with `tools/gen_resources.mjs`.
-- Restores your tabs on startup. Tabs that aren't open on screen load only when you select them.
-- Each tab has its own WebView2, so switching tabs keeps page state. Background tabs keep their caches for a short while, then drop to a low memory target.
-- Opens pages fast: the WebView2 engine starts at launch and a spare tab view is kept ready for the next page.
-- Pages can go full screen (video), and `target=_blank` links open as new tabs.
-
-## Build
-
-```powershell
-.\build.ps1            # clean, build (debug) and launch
-.\build.ps1 -Release   # same, optimized
-.\build.ps1 -Full      # wipe all of target\ first (slow rebuild)
-.\build.ps1 -NoRun     # clean and build only
-.\build.ps1 -Test      # unit tests
-```
-
-You need the [WebView2 Runtime](https://developer.microsoft.com/microsoft-edge/webview2/), which comes with Windows 11.
+- Tabs with favicons, drag to reorder, middle-click to close, reopen closed tabs.
+- One address bar for URLs and searches (Google, DuckDuckGo, Bing, Brave Search or Startpage).
+- Built-in ad and tracker blocking using Brave's `adblock-rust`, with optional EasyList, EasyPrivacy and uBlock lists from Settings.
+- Themes and a customizable Start Page: image or video wallpaper, or your own HTML, CSS and JavaScript.
+- Bookmarks, a bookmarks bar, history and a downloads page.
+- Restores your tabs on startup. Background tabs load only when you open them and release memory when idle.
 
 ## Keyboard shortcuts
 
@@ -33,27 +30,30 @@ You need the [WebView2 Runtime](https://developer.microsoft.com/microsoft-edge/w
 | `Ctrl+Shift+T` | Reopen closed tab |
 | `Ctrl+L` / `F6` | Focus address bar |
 | `Ctrl+Tab` / `Ctrl+Shift+Tab` | Next / previous tab |
-| `Ctrl+1` … `Ctrl+9` | Jump to tab |
+| `Ctrl+1` … `Ctrl+8`, `Ctrl+9` | Go to tab N, last tab |
 | `Ctrl+R` / `F5` | Reload |
 | `Alt+←` / `Alt+→` | Back / forward |
+| `Ctrl+D` | Bookmark this page |
+| `Ctrl+Shift+B` / `Ctrl+Shift+O` | Bookmarks bar / bookmarks |
+| `Ctrl+H` / `Ctrl+J` | History / downloads |
+| `Ctrl+M` | Mute tab |
 | `F11` | Full screen |
 | `Ctrl+,` | Settings |
 
-Find (`Ctrl+F`), zoom (`Ctrl` `+`/`-`), print (`Ctrl+P`), and dev tools (`F12`) are provided by WebView2.
+Find (`Ctrl+F`), zoom (`Ctrl` `+`/`-`/`0`), print (`Ctrl+P`) and DevTools (`F12`) come from WebView2.
 
-Settings, your session, and the browsing profile (cookies, logins) are stored in `%LOCALAPPDATA%\terse\Terse\data`.
+## Your data
 
-## Source layout
+Settings, session, bookmarks, history and the browsing profile (cookies, logins) are stored in `%LOCALAPPDATA%\terse\Terse\data`. Uninstalling keeps them unless you choose to delete them.
 
-```text
-src/
-├── main.rs      logging, async runtime, starts the window
-├── model/       pure data & rules: tabs, settings, session, omnibox/URL parsing, shortcuts, storage
-├── platform/    Win32 / Direct2D: main window, address-bar EDIT control, UI-thread wake, canvas (gfx/)
-├── engine/      WebView2 host (webview/), ad blocking (adblock), favicon cache
-├── ui/          immediate-mode UI: widgets, icons, theme, chrome/ (tab strip, toolbar), pages/ (new tab, settings, error)
-└── app/         browser controller: actions, tab management, frame layout
-assets/filters/  built-in ad/tracker rules (compiled into the binary)
+## Build from source
+
+Needs the [Rust toolchain](https://rustup.rs/) (stable, MSVC) and Visual Studio Build Tools with the *Desktop development with C++* workload.
+
+```powershell
+.\build.ps1            # build (debug) and launch
+.\build.ps1 -Release   # optimized build and launch
+.\build.ps1 -Test      # unit tests
 ```
 
-Dependencies point one way: `app` → `engine` / `ui` / `platform` → `model`.
+See [CONTRIBUTING.md](CONTRIBUTING.md) for the source layout and how releases are made.

@@ -34,6 +34,8 @@ pub struct OmniboxState {
     pub editing: bool,
     /// Where the shell should place the edit control (DIPs). Updated every frame.
     pub text_rect: Rect,
+    /// Full outer address pill rectangle (DIPs), used to anchor the autocomplete dropdown.
+    pub bar_rect: Rect,
     /// Set by the controller: begin editing, seeded with this text.
     pub begin: Option<String>,
 }
@@ -282,6 +284,7 @@ fn address_field(
         .or_else(|| star_rect.map(|sr| sr.l - 6.0))
         .unwrap_or(rect.r - 14.0);
     let text_rect = Rect::ltrb(text_left, rect.t, text_right, rect.b);
+    omni.bar_rect = rect;
     omni.text_rect = Rect::ltrb(
         text_left,
         rect.center().y - EDIT_H / 2.0,

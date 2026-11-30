@@ -1,0 +1,23 @@
+# Auto-detect text files and normalize line endings on commit.
+* text=auto
+
+# Shell scripts must keep LF line endings on every platform so bash does not choke on CRLF.
+*.sh text eol=lf
+
+# Windows batch, resource and Inno Setup scripts
+*.bat text eol=crlf
+*.cmd text eol=crlf
+*.iss text eol=crlf
+*.rc text eol=crlf
+
+# Binary files
+*.png binary
+*.ico binary
+*.jpg binary
+*.jpeg binary
+*.gif binary
+*.webp binary
+*.woff binary
+*.woff2 binary
+*.exe binary
+*.zip binary

@@ -1,0 +1,8 @@
+blank_issues_enabled: false
+contact_links:
+  - name: Report a security vulnerability
+    url: https://github.com/Cosmos-0118/Terse/security/advisories/new
+    about: Report security problems privately. Please do not open a public issue for them.
+  - name: Read the README
+    url: https://github.com/Cosmos-0118/Terse#readme
+    about: Install and build instructions, keyboard shortcuts, and where data is stored.

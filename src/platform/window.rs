@@ -37,14 +37,16 @@ use crate::platform::gfx::{Gfx, Pt, pt};
 use crate::model::shortcuts;
 use crate::ui::chrome::tabstrip;
 use crate::ui::{Ui, theme};
-use super::edit_box::{create_edit, ctl_color_edit, make_font, mods, set_edit_bg};
+use super::autocomplete_popup::AutocompletePopup;
+use super::edit_box::{
+    allow_inline_autofill, caret_at_end, create_edit, ctl_color_edit, make_font, mods, set_edit_bg,
+};
 use super::menu;
 use super::tooltip::TooltipPopup;
 use super::wake::{
-    WM_APP_ANIM, WM_APP_EDIT_BLUR, WM_APP_EDIT_ENTER, WM_APP_EDIT_ESC, WM_APP_KEY, WM_APP_MENU,
-    WM_APP_WAKE,
+    WM_APP_ANIM, WM_APP_EDIT_BLUR, WM_APP_EDIT_ENTER, WM_APP_EDIT_ESC, WM_APP_EDIT_NAV, WM_APP_KEY,
+    WM_APP_MENU, WM_APP_OMNI_CLICK, WM_APP_WAKE,
 };
-
 const TIMER_WAKE: usize = 2;
 /// Resize-border thickness and corner size in DIPs.
 const BORDER: f32 = 5.0;
@@ -173,6 +175,8 @@ struct Shell {
     edit: HWND,
     edit_font: HFONT,
     tooltip: TooltipPopup,
+    autocomplete: AutocompletePopup,
+    suppress_edit_change: bool,
     tracking: bool,
     minimized: bool,
     pacer: AnimPacer,
@@ -332,6 +336,7 @@ pub fn run(rt: Handle) -> i32 {
         };
         let (edit, edit_font) = create_edit(hwnd, hinst, dpi);
         let tooltip = TooltipPopup::new(hwnd, hinst, dpi);
+        let autocomplete = AutocompletePopup::new(hwnd, hinst, dpi);
         let app = TerseApp::new(hwnd.0 as isize, rt);
         let shell = Shell {
             hwnd,
@@ -340,6 +345,8 @@ pub fn run(rt: Handle) -> i32 {
             edit,
             edit_font,
             tooltip,
+            autocomplete,
+            suppress_edit_change: false,
             tracking: false,
             minimized: false,
             pacer: AnimPacer::new(hwnd),
@@ -419,6 +426,7 @@ impl Shell {
         {
             self.ui.request_frame_after(delay);
         }
+        self.sync_autocomplete();
         let i = self.ui.input;
         // Clicks may change app state after the frame was drawn, so repaint once more. Wheel
         // and hover are already reflected in the frame that consumed them.
@@ -449,8 +457,11 @@ impl Shell {
         let mut changed = false;
         unsafe {
             if let Some(seed) = self.app.omni.begin.take() {
+                self.suppress_edit_change = true;
                 let _ = SetWindowTextW(self.edit, &HSTRING::from(seed));
+                self.suppress_edit_change = false;
                 self.app.omni.editing = true;
+                self.app.on_omni_opened();
                 set_edit_bg(theme::field_hover().colorref());
                 self.place_edit();
                 let _ = ShowWindow(self.edit, SW_SHOW);
@@ -498,6 +509,8 @@ impl Shell {
     }
 
     fn end_edit(&mut self) {
+        self.autocomplete.hide();
+        self.app.on_omni_closed();
         if self.app.omni.editing {
             self.app.omni.editing = false;
             unsafe {
@@ -506,6 +519,38 @@ impl Shell {
         }
     }
 
+    fn apply_omni_edit(&mut self, upd: crate::app::OmniEditUpdate) {
+        unsafe {
+            self.suppress_edit_change = true;
+            let _ = SetWindowTextW(self.edit, &HSTRING::from(&upd.text));
+            self.suppress_edit_change = false;
+            match upd.select_from_utf16 {
+                Some(from) => {
+                    SendMessageW(self.edit, EM_SETSEL, Some(WPARAM(from)), Some(LPARAM(-1)));
+                }
+                None => {
+                    let end = upd.text.encode_utf16().count();
+                    SendMessageW(self.edit, EM_SETSEL, Some(WPARAM(end)), Some(LPARAM(end as isize)));
+                }
+            }
+        }
+    }
+
+    fn sync_autocomplete(&mut self) {
+        if self.minimized || !self.app.omni.editing {
+            self.autocomplete.hide();
+            return;
+        }
+        let scale = self.scale();
+        let bar_rect = self.app.omni.bar_rect;
+        let (open, scope, items, selected, favicons) = self.app.autocomplete_view();
+        if !open || items.is_empty() {
+            self.autocomplete.hide();
+        } else {
+            self.autocomplete
+                .sync(self.hwnd, bar_rect, scale, scope, items, selected, favicons);
+        }
+    }
     fn edit_text(&self) -> String {
         unsafe {
             let len = GetWindowTextLengthW(self.edit).max(0) as usize;
@@ -691,6 +736,7 @@ impl Shell {
             }
             self.ui.g.set_dpi(dpi);
             self.tooltip.set_dpi(dpi);
+            self.autocomplete.set_dpi(dpi);
             let new_font = make_font(dpi);
             SendMessageW(self.edit, WM_SETFONT, Some(WPARAM(new_font.0 as usize)), Some(LPARAM(1)));
             let _ = DeleteObject(self.edit_font.into());
@@ -745,6 +791,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             WM_SIZE => {
                 with_shell(|s| {
                     s.tooltip.hide();
+                    s.autocomplete.hide();
                     if wp.0 as u32 == SIZE_MINIMIZED {
                         s.minimized = true;
                         s.pacer.set_active(false);
@@ -752,7 +799,6 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                     } else {
                         s.minimized = false;
                         s.app.set_minimized(false);
-                        s.ui.g.resize();
                         // Repaint (and re-place the web view) before returning so resizing
                         // never shows a stale or half-drawn frame.
                         s.paint();
@@ -794,12 +840,35 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                 DefWindowProcW(hwnd, msg, wp, lp)
             }
             WM_MOVE => {
-                with_shell(|s| s.tooltip.hide());
+                with_shell(|s| {
+                    s.tooltip.hide();
+                    s.sync_autocomplete();
+                });
                 DefWindowProcW(hwnd, msg, wp, lp)
             }
             WM_ACTIVATE => {
                 if (wp.0 & 0xFFFF) as u32 == WA_INACTIVE {
-                    with_shell(|s| s.tooltip.hide());
+                    with_shell(|s| {
+                        s.tooltip.hide();
+                        s.autocomplete.hide();
+                    });
+                }
+                DefWindowProcW(hwnd, msg, wp, lp)
+            }
+            WM_COMMAND => {
+                let code = ((wp.0 >> 16) & 0xFFFF) as u32;
+                let ctrl_hwnd = HWND(lp.0 as *mut _);
+                if code == EN_CHANGE {
+                    with_shell(|s| {
+                        if ctrl_hwnd == s.edit && s.app.omni.editing && !s.suppress_edit_change {
+                            let text = s.edit_text();
+                            let allow_inline = allow_inline_autofill() && caret_at_end(s.edit);
+                            if let Some(upd) = s.app.on_omni_text_changed(text, allow_inline) {
+                                s.apply_omni_edit(upd);
+                            }
+                            s.sync_autocomplete();
+                        }
+                    });
                 }
                 DefWindowProcW(hwnd, msg, wp, lp)
             }
@@ -951,12 +1020,45 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                 theme::text().colorref(),
             ),
             WM_APP_EDIT_ENTER => {
+                let m = wp.0;
+                let ctrl = m & 1 != 0;
+                let alt = m & 4 != 0;
                 with_shell(|s| {
                     let text = s.edit_text();
+                    s.app.on_omni_submit(text, ctrl, alt);
                     s.end_edit();
-                    s.app.handle_action(AppAction::Submit(text));
                     s.apply_cmds();
                     invalidate(hwnd);
+                });
+                LRESULT(0)
+            }
+            WM_APP_EDIT_NAV => {
+                let nav = wp.0;
+                with_shell(|s| {
+                    if s.app.omni.editing {
+                        if let Some(upd) = s.app.on_omni_nav(nav) {
+                            s.apply_omni_edit(upd);
+                        }
+                        s.sync_autocomplete();
+                        invalidate(hwnd);
+                    }
+                });
+                LRESULT(0)
+            }
+            WM_APP_OMNI_CLICK => {
+                let idx = wp.0;
+                let mode = lp.0;
+                with_shell(|s| {
+                    if mode == 2 {
+                        s.app.on_omni_remove(idx);
+                        s.sync_autocomplete();
+                        invalidate(hwnd);
+                    } else {
+                        s.app.on_omni_pick(idx, mode == 1);
+                        s.end_edit();
+                        s.apply_cmds();
+                        invalidate(hwnd);
+                    }
                 });
                 LRESULT(0)
             }
@@ -998,13 +1100,15 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                     s.app.apply_background_work();
                     s.app.poll_events();
                     let cmds = s.sync_edit() | s.apply_cmds();
+                    if s.app.omni.editing {
+                        s.sync_autocomplete();
+                    }
                     // While vblank pacing is active, visual updates (e.g. blocked-ad counter bursts)
                     // coalesce cleanly onto the next vsync frame instead of causing mid-frame repaints.
                     !s.pacer.is_active() || cmds
                 })
                 .unwrap_or(true);
                 if need_paint {
-                    invalidate(hwnd);
                 }
                 LRESULT(0)
             }

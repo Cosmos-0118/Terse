@@ -153,6 +153,12 @@ pub enum AppAction {
     SetCasting(bool),
     SetPreloadPages(bool),
     SetGpuRasterization(bool),
+    SetAcSearchSuggestions(bool),
+    SetAcInlineAutofill(bool),
+    SetAcHistory(bool),
+    SetAcBookmarks(bool),
+    SetAcOpenTabs(bool),
+    SetAcQuickTools(bool),
 }
 /// An entry in a native Win32 popup menu requested by the controller.
 #[derive(Debug, Clone)]

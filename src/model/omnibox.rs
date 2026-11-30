@@ -1,7 +1,10 @@
 //! Address bar input handling: decide whether text is a URL or a search, and format URLs for display.
 
 use super::settings::SearchEngine;
-use super::tab::{DIAGNOSTICS_URL, DOWNLOADS_URL, HISTORY_URL, NEW_TAB_URL, PRIVACY_URL, SETTINGS_URL};
+use super::tab::{
+    BOOKMARKS_URL, CUSTOMIZE_URL, DIAGNOSTICS_URL, DOWNLOADS_URL, EDITOR_URL, HISTORY_URL,
+    NEW_TAB_URL, PRIVACY_URL, SETTINGS_URL,
+};
 
 /// Turn whatever the user typed into a URL to load.
 pub fn resolve_input(raw: &str, engine: SearchEngine) -> Option<String> {
@@ -29,6 +32,15 @@ pub fn resolve_input(raw: &str, engine: SearchEngine) -> Option<String> {
         }
         "terse://newtab" | "about:newtab" | "chrome://newtab" => {
             return Some(NEW_TAB_URL.to_string());
+        }
+        "terse://bookmarks" | "about:bookmarks" | "chrome://bookmarks" | "edge://bookmarks" => {
+            return Some(BOOKMARKS_URL.to_string());
+        }
+        "terse://settings/customize" | "terse://customize" => {
+            return Some(CUSTOMIZE_URL.to_string());
+        }
+        "terse://editor" => {
+            return Some(EDITOR_URL.to_string());
         }
         _ => {}
     }

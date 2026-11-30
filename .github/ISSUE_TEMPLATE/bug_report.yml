@@ -1,0 +1,108 @@
+name: Bug report
+description: Something in Terse does not work as expected.
+title: "[Bug]: "
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thanks for taking the time to report a problem.
+
+        **Security problems:** do not report them here. Follow the [security policy](https://github.com/Cosmos-0118/Terse/security/policy) instead.
+
+        Please search [existing issues](https://github.com/Cosmos-0118/Terse/issues?q=is%3Aissue) first to avoid duplicates.
+
+  - type: input
+    id: version
+    attributes:
+      label: Terse version
+      description: Shown in Settings → About, or the commit hash if you built it yourself.
+      placeholder: "0.3.0"
+    validations:
+      required: true
+
+  - type: dropdown
+    id: install-type
+    attributes:
+      label: How did you install it?
+      options:
+        - Installer (Terse-Setup-*.exe)
+        - Portable ZIP
+        - Built from source
+    validations:
+      required: true
+
+  - type: input
+    id: os
+    attributes:
+      label: Windows version
+      description: Run `winver` to see the version and build.
+      placeholder: "Windows 11 24H2, build 26100"
+    validations:
+      required: true
+
+  - type: dropdown
+    id: area
+    attributes:
+      label: Where did it happen?
+      options:
+        - Tabs / tab strip
+        - Address bar / search
+        - Page loading or rendering
+        - New Tab / Start Page / themes
+        - Ad and tracker blocking
+        - Bookmarks / history
+        - Downloads
+        - Settings
+        - Installer / startup
+        - Something else
+    validations:
+      required: true
+
+  - type: input
+    id: url
+    attributes:
+      label: Page URL
+      description: The site where it happened, if it is site-specific. Leave out private links.
+
+  - type: textarea
+    id: steps
+    attributes:
+      label: Steps to reproduce
+      placeholder: |
+        1. Open a new tab
+        2. Go to ...
+        3. ...
+    validations:
+      required: true
+
+  - type: textarea
+    id: expected
+    attributes:
+      label: What did you expect to happen?
+    validations:
+      required: true
+
+  - type: textarea
+    id: actual
+    attributes:
+      label: What happened instead?
+      description: Include the exact error message if there was one. Screenshots help; drag them into this box.
+    validations:
+      required: true
+
+  - type: textarea
+    id: context
+    attributes:
+      label: Anything else?
+      description: Whether it happens every time, whether it also happens in Microsoft Edge, and lines from `%LOCALAPPDATA%\terse\Terse\data\logs` if relevant.
+
+  - type: checkboxes
+    id: checks
+    attributes:
+      label: Before submitting
+      options:
+        - label: I searched existing issues and this has not been reported.
+          required: true
+        - label: I removed passwords, cookies, private URLs, and anything else I do not want public from logs and screenshots.
+          required: true

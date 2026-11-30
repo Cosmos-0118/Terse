@@ -3,6 +3,7 @@ name = "terse"
 version = "0.3.0"
 edition = "2024"
 description = "Terse — a clean, lightweight web browser built on a native Win32/Direct2D shell and WebView2."
+repository = "https://github.com/Cosmos-0118/Terse"
 
 [dependencies]
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "sync", "time", "net", "io-util", "fs"] }
@@ -66,6 +67,14 @@ opt-level = 3
 
 [profile.release.package.image]
 opt-level = 3
+
+# CI builds on every push/PR: release optimizations without LTO or single-unit codegen, so the
+# binary link stays fast. Tagged releases (release.yml) still build the `release` profile above.
+[profile.ci]
+inherits = "release"
+lto = false
+codegen-units = 16
+incremental = false
 
 # Debug builds (build.ps1 without -Release) run every dependency unoptimised, which made the
 # adblock engine ~100x slower on the UI thread. Optimise dependencies, keep this crate debuggable.

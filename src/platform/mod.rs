@@ -1,5 +1,6 @@
 //! Everything that talks to Win32 / Direct2D / DirectWrite directly.
 
+pub mod autocomplete_popup;
 pub mod clipboard;
 pub mod clock;
 pub mod edit_box;

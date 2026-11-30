@@ -15,6 +15,14 @@ fn main() {
     let out_dir = PathBuf::from(env::var("OUT_DIR").unwrap());
     let res_file = out_dir.join("terse.res");
 
+    // Media Foundation (video wallpapers) is missing on Windows N editions and Windows Server
+    // without the feature. Delay-load it so Terse starts anyway; engine/media/mf.rs checks the
+    // DLLs exist before calling into them.
+    for dll in ["mf.dll", "mfplat.dll", "mfreadwrite.dll"] {
+        println!("cargo:rustc-link-arg-bins=/DELAYLOAD:{dll}");
+    }
+    println!("cargo:rustc-link-arg-bins=delayimp.lib");
+
     let rc_exe = find_rc_exe().expect(
         "Windows Resource Compiler (rc.exe) not found. Install the Windows SDK or run via build.ps1.",
     );
