@@ -1081,6 +1081,11 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                 });
                 LRESULT(0)
             }
+            WM_MEASUREITEM => menu::on_measure_item(hwnd, lp)
+                .unwrap_or_else(|| DefWindowProcW(hwnd, msg, wp, lp)),
+            WM_DRAWITEM => {
+                menu::on_draw_item(lp).unwrap_or_else(|| DefWindowProcW(hwnd, msg, wp, lp))
+            }
             WM_APP_MENU => {
                 let req = with_shell(|s| (s.scale(), s.pending_menu.take()));
                 if let Some((scale, Some((pos, entries)))) = req

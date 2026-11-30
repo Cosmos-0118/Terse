@@ -16,6 +16,7 @@ use windows_core::{PCWSTR, w};
 use super::wake::{
     WM_APP_EDIT_BLUR, WM_APP_EDIT_ENTER, WM_APP_EDIT_ESC, WM_APP_EDIT_NAV, WM_APP_KEY,
 };
+use super::menu::{self, Row};
 use crate::model::shortcuts;
 
 pub const NAV_DOWN: usize = 1;
@@ -276,9 +277,106 @@ unsafe extern "system" fn edit_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM
                 }
             }
             WM_KILLFOCUS => post(WM_APP_EDIT_BLUR, 0, 0),
+            // The stock EDIT menu is always light; show the same themed menu as the chrome.
+            WM_CONTEXTMENU => {
+                show_edit_menu(hwnd, lp);
+                return LRESULT(0);
+            }
+            WM_MEASUREITEM => {
+                if let Some(r) = menu::on_measure_item(hwnd, lp) {
+                    return r;
+                }
+            }
+            WM_DRAWITEM => {
+                if let Some(r) = menu::on_draw_item(lp) {
+                    return r;
+                }
+            }
             _ => {}
         }
         let old: WNDPROC = std::mem::transmute(OLD_EDIT_PROC.load(Ordering::Relaxed));
         CallWindowProcW(old, hwnd, msg, wp, lp)
+    }
+}
+
+/// Themed replacement for the EDIT control's Undo / Cut / Copy / Paste / Delete / Select all menu.
+/// `lp` is the screen position, or -1 when opened from the keyboard.
+unsafe fn show_edit_menu(hwnd: HWND, lp: LPARAM) {
+    use windows::Win32::Foundation::POINT;
+    use windows::Win32::Graphics::Gdi::ClientToScreen;
+    use windows::Win32::System::DataExchange::IsClipboardFormatAvailable;
+    use windows::Win32::UI::Controls::{EM_CANUNDO, EM_UNDO};
+
+    const CF_UNICODETEXT: u32 = 13;
+    unsafe {
+        let (mut start, mut end) = (0u32, 0u32);
+        SendMessageW(
+            hwnd,
+            EM_GETSEL,
+            Some(WPARAM(&mut start as *mut u32 as usize)),
+            Some(LPARAM(&mut end as *mut u32 as isize)),
+        );
+        let has_sel = start != end;
+        let len = GetWindowTextLengthW(hwnd).max(0) as u32;
+        let can_undo = SendMessageW(hwnd, EM_CANUNDO, None, None).0 != 0;
+        let can_paste = IsClipboardFormatAvailable(CF_UNICODETEXT).is_ok();
+
+        let item = |label: &str, enabled: bool| Row::Item {
+            label: label.to_string(),
+            enabled,
+            checked: false,
+        };
+        let rows = [
+            item("Undo", can_undo),
+            Row::Separator,
+            item("Cut", has_sel),
+            item("Copy", has_sel),
+            item("Paste", can_paste),
+            item("Delete", has_sel),
+            Row::Separator,
+            item("Select all", len > 0 && !(start == 0 && end == len)),
+        ];
+
+        let mut pt = POINT {
+            x: (lp.0 & 0xFFFF) as i16 as i32,
+            y: ((lp.0 >> 16) & 0xFFFF) as i16 as i32,
+        };
+        if lp.0 == -1 {
+            pt = POINT { x: 0, y: 0 };
+            let _ = ClientToScreen(hwnd, &mut pt);
+            let mut rc = RECT::default();
+            if GetClientRect(hwnd, &mut rc).is_ok() {
+                pt.y += rc.bottom;
+            }
+        }
+
+        let Some(chosen) = menu::track(hwnd, pt, &rows) else {
+            return;
+        };
+        match chosen {
+            0 => {
+                LAST_DESTRUCTIVE.store(true, Ordering::Relaxed);
+                SendMessageW(hwnd, EM_UNDO, None, None);
+            }
+            2 => {
+                LAST_DESTRUCTIVE.store(true, Ordering::Relaxed);
+                SendMessageW(hwnd, WM_CUT, None, None);
+            }
+            3 => {
+                SendMessageW(hwnd, WM_COPY, None, None);
+            }
+            4 => {
+                LAST_DESTRUCTIVE.store(true, Ordering::Relaxed);
+                SendMessageW(hwnd, WM_PASTE, None, None);
+            }
+            5 => {
+                LAST_DESTRUCTIVE.store(true, Ordering::Relaxed);
+                SendMessageW(hwnd, WM_CLEAR, None, None);
+            }
+            7 => {
+                SendMessageW(hwnd, EM_SETSEL, Some(WPARAM(0)), Some(LPARAM(-1)));
+            }
+            _ => {}
+        }
     }
 }
