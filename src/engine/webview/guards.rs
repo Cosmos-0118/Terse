@@ -3,7 +3,6 @@
 //! embedded-frame hooks, the in-page guard script, and drive-by downloads / notification
 //! prompts / external-app launches.
 
-use crate::model::blocklog::BlockKind;
 use std::cell::RefCell;
 use std::ffi::c_void;
 use std::rc::Rc;
@@ -18,7 +17,7 @@ use webview2_com::Microsoft::Web::WebView2::Win32::{
 };
 use webview2_com::{
     AddScriptToExecuteOnDocumentCreatedCompletedHandler,
-    CreateCoreWebView2ControllerCompletedHandler, DownloadStartingEventHandler,
+    CreateCoreWebView2ControllerCompletedHandler,
     FrameChildFrameCreatedEventHandler, FrameCreatedEventHandler,
     FrameNavigationStartingEventHandler, LaunchingExternalUriSchemeEventHandler,
     PermissionRequestedEventHandler, take_pwstr,
@@ -29,7 +28,7 @@ use windows_core::{BOOL, HSTRING, Interface, PCWSTR, PWSTR};
 use super::controller::{POPUP_ID_BASE, Slot, Spare, TabNav};
 use super::environment::ControllerCtx;
 use super::handlers::remove_script;
-use super::{EventTx, WebEvent};
+use super::WebEvent;
 use crate::engine::adblock::{AdblockShield, Verdict};
 
 /// See `assets/filters/guard.js`.
@@ -230,7 +229,7 @@ const RISKY_DOWNLOADS: [&str; 18] = [
     "hta", "msix", "appx", "rar", "7z",
 ];
 
-fn risky_download(url: &str) -> bool {
+pub(super) fn risky_download(url: &str) -> bool {
     let Ok(parsed) = url::Url::parse(url) else {
         return false;
     };
@@ -239,14 +238,11 @@ fn risky_download(url: &str) -> bool {
         .is_some_and(|(_, ext)| RISKY_DOWNLOADS.contains(&ext.to_ascii_lowercase().as_str()))
 }
 
-/// Notification prompts nobody asked for, app launches and drive-by downloads.
+/// Notification prompts nobody asked for and external-app launches.
 pub(super) fn register_extra_guards(
     webview: &ICoreWebView2,
     shield: &Rc<AdblockShield>,
-    nav: &Rc<TabNav>,
     source: &Rc<RefCell<String>>,
-    tx: &EventTx,
-    tab: u64,
 ) {
     let mut token = 0i64;
     unsafe {
@@ -296,53 +292,6 @@ pub(super) fn register_extra_guards(
                 },
             ));
             let _ = wv18.add_LaunchingExternalUriScheme(&handler, &mut token);
-        }
-
-        if let Ok(wv4) = webview.cast::<ICoreWebView2_4>() {
-            let shield = Rc::clone(shield);
-            let source = Rc::clone(source);
-            let nav = Rc::clone(nav);
-            let tx = tx.clone();
-            let handler = DownloadStartingEventHandler::create(Box::new(move |_, args| {
-                let Some(args) = args else { return Ok(()) };
-                let page = source.borrow().clone();
-                if !shield.is_enabled() || shield.site_disabled(&page) {
-                    return Ok(());
-                }
-                let Ok(op) = args.DownloadOperation() else {
-                    return Ok(());
-                };
-                let mut uri = PWSTR::null();
-                if op.Uri(&mut uri).is_err() {
-                    return Ok(());
-                }
-                let url = take_pwstr(uri);
-                // The user asked for it: a recent click/key, or a navigation they started.
-                let asked = within(nav.last_gesture.get(), Duration::from_secs(5))
-                    || (within(nav.chain_started.get(), Duration::from_secs(10))
-                        && (nav.chain_host.get()
-                            || nav.chain_user.get()
-                            || nav.popup_child.get()));
-                let listed = shield.check(&url, &page, "other", "GET") == Verdict::Block;
-                let drive_by = !asked && risky_download(&url) && shield.cross_site(&url, &page);
-                telemetry::log!(
-                    tab,
-                    "DOWNLOAD",
-                    format_args!("url={url:?} asked={asked} listed={listed} drive_by={drive_by}"),
-                );
-                if listed || drive_by {
-                    let _ = args.SetCancel(true);
-                    let _ = tx.send(WebEvent::AdBlocked(tab));
-                    let _ = tx.send(WebEvent::BlockLog {
-                        kind: BlockKind::Download,
-                        url: url.clone(),
-                        resource: "",
-                        page: page.clone(),
-                    });
-                }
-                Ok(())
-            }));
-            let _ = wv4.add_DownloadStarting(&handler, &mut token);
         }
     }
 }

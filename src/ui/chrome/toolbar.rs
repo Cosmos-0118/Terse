@@ -3,14 +3,16 @@
 //! The address text itself is edited by a native EDIT control the shell positions over
 //! `OmniboxState::text_rect`; this module paints the field around it and the idle text.
 
-use crate::platform::gfx::{Align, Color, Pt, Rect, pt};
+use std::f32::consts::{FRAC_PI_2, PI, TAU};
+
+use crate::app::actions::AppAction;
+use crate::model::downloads::DownloadSummary;
 use crate::model::omnibox::{self, Security};
 use crate::model::settings::SearchEngine;
-use crate::model::tab::{EDITOR_URL, HISTORY_URL, Page, SETTINGS_URL, Tab};
-use crate::app::actions::AppAction;
+use crate::model::tab::{DOWNLOADS_URL, EDITOR_URL, HISTORY_URL, Page, SETTINGS_URL, Tab};
+use crate::platform::gfx::{Align, Color, Pt, Rect, pt};
 use crate::ui::widgets::{button, icon_button, wash};
 use crate::ui::{Ui, icons, id_of, theme};
-
 pub const HEIGHT: f32 = 46.0;
 const FIELD_H: f32 = 34.0;
 /// Toolbar buttons match the address field's height so every hover pill lines up.
@@ -42,6 +44,9 @@ pub struct ToolbarData<'a> {
     /// A popup (`true`) or redirect (`false`) was just blocked and can still be allowed.
     pub notice: Option<bool>,
     pub search_engine: SearchEngine,
+    pub downloads: DownloadSummary,
+    /// A download finished recently and the user hasn't opened `terse://downloads` yet.
+    pub download_done_badge: bool,
 }
 
 pub fn render(
@@ -95,8 +100,9 @@ pub fn render(
     // Right-hand buttons are anchored to the true right edge so PAD matches on both sides;
     // the address field fills whatever is left in between.
     let gear_left = full.r - PAD - BTN;
+    let dl_left = gear_left - BTN_GAP - BTN;
     let shield_w = shield_width(tab.blocked);
-    let shield_left = gear_left - BTN_GAP - shield_w;
+    let shield_left = dl_left - BTN_GAP - shield_w;
     let pill = data.notice.filter(|_| full.w() >= 760.0);
     let pill_left = shield_left - GAP - PILL_W;
     let field_r = if pill.is_some() { pill_left - GAP } else { shield_left - GAP };
@@ -114,6 +120,14 @@ pub fn render(
         tab.blocked,
         actions,
     );
+    downloads_button(
+        ui,
+        btn_at(dl_left, BTN),
+        data.downloads,
+        data.download_done_badge,
+        tab.page() == Page::Downloads,
+        actions,
+    );
     if icon_button(ui, id_of("tb-gear"), btn_at(gear_left, BTN), true, |g, c, col| {
         icons::gear(g, c, 16.0, col)
     })
@@ -121,7 +135,6 @@ pub fn render(
     {
         actions.push(AppAction::OpenSettings);
     }
-
     // Bottom hairline + smooth milestone-driven loading progress bar.
     let bottom = full.b - 0.5;
     ui.g.line(pt(full.l, bottom), pt(full.r, bottom), theme::frame(), 1.0);
@@ -201,6 +214,7 @@ fn address_field(
         }
         (Page::Settings, _) if !editing => icons::gear(&mut ui.g, icon_c, 13.0, theme::text_dim()),
         (Page::History, _) if !editing => icons::clock(&mut ui.g, icon_c, 14.0, theme::text_dim()),
+        (Page::Downloads, _) if !editing => icons::download(&mut ui.g, icon_c, 14.0, theme::text_dim()),
         _ => icons::search(&mut ui.g, icon_c, 14.0, theme::text_dim()),
     }
 
@@ -216,6 +230,7 @@ fn address_field(
             Page::NewTab => String::new(),
             Page::Settings => SETTINGS_URL.to_string(),
             Page::History => HISTORY_URL.to_string(),
+            Page::Downloads => DOWNLOADS_URL.to_string(),
             Page::Editor => EDITOR_URL.to_string(),
             Page::Web => omnibox::display_url(&tab.url),
         };
@@ -288,5 +303,56 @@ fn shield_button(
         } else {
             AppAction::ToggleAdblock
         });
+    }
+}
+fn downloads_button(
+    ui: &mut Ui,
+    rect: Rect,
+    summary: DownloadSummary,
+    done_badge: bool,
+    on_page: bool,
+    actions: &mut Vec<AppAction>,
+) {
+    let id = id_of("tb-downloads");
+    let resp = ui.interact(id, rect);
+    let (h, p) = ui.hover_press(id, &resp);
+    if on_page {
+        ui.g.fill_rect(rect, BTN / 2.0, theme::selected());
+    }
+    if h > 0.0 {
+        ui.g.fill_rect(rect, BTN / 2.0, wash(h, p));
+    }
+
+    let c = rect.center();
+    if summary.transferring {
+        let r = 12.5;
+        ui.g.stroke_circle(c, r, theme::border(), 1.8);
+        if let Some(frac) = summary.progress {
+            let eased = ui.anim(id_of("tb-dl-prog"), frac.clamp(0.0, 1.0), 0.16);
+            let sweep = (TAU * eased).max(0.28);
+            ui.g.arc(c, r, -FRAC_PI_2, sweep, theme::accent(), 2.0);
+        } else {
+            let start = (ui.time * 4.2) as f32 % TAU;
+            ui.g.arc(c, r, start, PI * 0.85, theme::accent(), 2.0);
+            ui.request_animation();
+        }
+        icons::download(&mut ui.g, c, 12.5, theme::accent());
+    } else if summary.paused > 0 {
+        ui.g.stroke_circle(c, 12.5, theme::warn().mul_alpha(0.6), 1.8);
+        icons::download(&mut ui.g, c, 12.5, theme::warn());
+    } else if done_badge {
+        ui.g.stroke_circle(c, 12.5, theme::success().mul_alpha(0.75), 1.8);
+        icons::download(&mut ui.g, c, 13.0, theme::success());
+    } else {
+        let col = if on_page {
+            theme::accent()
+        } else {
+            theme::icon().lerp(theme::text(), h)
+        };
+        icons::download(&mut ui.g, c, 15.0, col);
+    }
+
+    if resp.clicked {
+        actions.push(AppAction::OpenDownloads);
     }
 }

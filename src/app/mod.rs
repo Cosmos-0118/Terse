@@ -14,20 +14,22 @@ use crate::engine::adblock::AdblockShield;
 use crate::engine::favicon::FaviconCache;
 use crate::engine::webview::{PhysicalRect, StartView, WebEvent, WebViewHost};
 use crate::model::blocklog::{self, BlockEntry, BlockLog};
+use crate::model::downloads::{DownloadState, Downloads, default_downloads_dir};
 use crate::model::history::{History, now_secs};
 use crate::model::omnibox::{self, host_of};
 use crate::model::session::{SavedTab, Session};
-use crate::model::settings::{AppSettings, MAX_SHORTCUTS};
+use crate::model::settings::{AppSettings, EngineFlags, MAX_SHORTCUTS};
 use crate::model::shortcuts::Shortcut;
-use crate::model::tab::{HISTORY_URL, NEW_TAB_URL, Page, Tab};
+use crate::model::tab::{DOWNLOADS_URL, HISTORY_URL, NEW_TAB_URL, Page, Tab};
 use crate::platform::clock::local_offset_secs;
 use crate::platform::gfx::Rect;
 use crate::platform::wake::Waker;
 use crate::ui::chrome::tabstrip::{self, TabStripState};
 use crate::ui::chrome::toolbar::{self, OmniboxState, ToolbarData};
+use crate::ui::pages::downloads::{self, DownloadsData, DownloadsState};
 use crate::ui::pages::history::{self, HistoryData, HistoryState};
-use crate::ui::pages::settings::{self, FilterStatus, SettingsData, SettingsState};
 use crate::ui::pages::newtab::Tile;
+use crate::ui::pages::settings::{self, FilterStatus, SettingsData, SettingsState};
 use crate::ui::pages::{error, newtab};
 use crate::ui::{Ui, theme};
 
@@ -78,11 +80,18 @@ pub struct TerseApp {
     history_rev: u64,
     history_dirty: bool,
     last_history_save: Instant,
+    downloads: Downloads,
+    downloads_rev: u64,
+    downloads_dirty: bool,
+    last_downloads_save: Instant,
+    /// Timestamp of the last completed download, for the brief toolbar completion ring.
+    download_done_at: Option<Instant>,
+    /// Engine switches the WebView2 environment booted with (changes need a restart).
+    engine_at_boot: EngineFlags,
     /// What the shield stopped this run (memory only).
     blocklog: BlockLog,
     /// Cached New Tab tiles; cleared whenever visit data changes.
     top_sites: Option<Vec<Tile>>,
-    /// The next address-bar submit pins a site instead of navigating.
     adding_shortcut: bool,
 
     tabs: Vec<Tab>,
@@ -94,6 +103,7 @@ pub struct TerseApp {
     pub omni: OmniboxState,
     settings_ui: SettingsState,
     history_ui: HistoryState,
+    downloads_ui: DownloadsState,
     filter_status: FilterStatus,
     init_error: Option<String>,
     pub fullscreen: bool,
@@ -140,8 +150,18 @@ impl TerseApp {
         crate::ui::theme::set(settings.theme);
         let shield = Rc::new(AdblockShield::new(settings.adblock_enabled, waker));
         WebViewHost::set_blank_canvas(page_rgb());
-        let webview = WebViewHost::new(hwnd, Rc::clone(&shield), waker);
+        let downloads = Downloads::load();
+        let engine_at_boot = EngineFlags::from_settings(&settings);
+        let webview = WebViewHost::new(
+            hwnd,
+            Rc::clone(&shield),
+            waker,
+            engine_at_boot,
+            settings.download_dir.clone(),
+            downloads.next_id(),
+        );
         webview.set_appearance(crate::ui::theme::is_dark(), settings.force_dark_pages);
+        webview.set_autofill(settings.save_passwords, settings.autofill_forms);
         let session = Session::load();
         let (filter_tx, filter_rx) = mpsc::channel();
         let (media_tx, media_rx) = mpsc::channel();
@@ -163,6 +183,12 @@ impl TerseApp {
             history_rev: 0,
             history_dirty: false,
             last_history_save: Instant::now(),
+            downloads,
+            downloads_rev: 0,
+            downloads_dirty: false,
+            last_downloads_save: Instant::now(),
+            download_done_at: None,
+            engine_at_boot,
             blocklog: BlockLog::default(),
             tabs: Vec::new(),
             active: 0,
@@ -172,6 +198,7 @@ impl TerseApp {
             omni: OmniboxState::default(),
             settings_ui: SettingsState::default(),
             history_ui: HistoryState::default(),
+            downloads_ui: DownloadsState::default(),
             filter_status: FilterStatus::Idle,
             init_error: None,
             fullscreen: false,
@@ -378,6 +405,58 @@ impl TerseApp {
                 | WebEvent::StartChrome(_)) => {
                     self.handle_start_event(ev);
                 }
+                WebEvent::DownloadStarted {
+                    id,
+                    url,
+                    path,
+                    mime,
+                    total_bytes,
+                } => {
+                    self.downloads
+                        .start(id, url, path, mime, total_bytes, now_secs());
+                    self.downloads_rev += 1;
+                    self.downloads_dirty = true;
+                }
+                WebEvent::DownloadProgress {
+                    id,
+                    received,
+                    total,
+                } => {
+                    if self
+                        .downloads
+                        .update_progress(id, received, total, Instant::now())
+                    {
+                        self.downloads_rev += 1;
+                    }
+                }
+                WebEvent::DownloadState {
+                    id,
+                    state,
+                    received,
+                    total,
+                    can_resume,
+                    reason,
+                    path,
+                } => {
+                    if self.downloads.update_state(
+                        id,
+                        state,
+                        received,
+                        total,
+                        can_resume,
+                        reason,
+                        path,
+                        now_secs(),
+                    ) {
+                        self.downloads_rev += 1;
+                        self.downloads_dirty = true;
+                        if state == DownloadState::Completed
+                            && self.tabs[self.active_index()].page() != Page::Downloads
+                        {
+                            self.download_done_at = Some(Instant::now());
+                        }
+                    }
+                }
             }
         }
 
@@ -495,9 +574,12 @@ impl TerseApp {
             Shortcut::OpenSettings => self.open_settings(),
             Shortcut::ResetCustomization => self.reset_customization(),
             Shortcut::OpenHistory => self.open_internal(HISTORY_URL),
+            Shortcut::OpenDownloads => {
+                self.download_done_at = None;
+                self.open_internal(DOWNLOADS_URL);
+            }
         }
     }
-
     /// Activates the chosen theme in the chrome and tells pages which colour scheme to prefer.
     fn apply_theme(&mut self) {
         crate::ui::theme::set(self.settings.theme);
@@ -543,6 +625,10 @@ impl TerseApp {
             }
             AppAction::OpenSettings => self.open_settings(),
             AppAction::OpenHistory => self.open_internal(HISTORY_URL),
+            AppAction::OpenDownloads => {
+                self.download_done_at = None;
+                self.open_internal(DOWNLOADS_URL);
+            }
             AppAction::OpenNewTab(url) => {
                 let at = self.active_index() + 1;
                 self.open_tab(&url, at);
@@ -679,9 +765,99 @@ impl TerseApp {
                 self.top_sites = None;
                 self.session_dirty = true;
             }
+            AppAction::OpenDownload(id) => {
+                if let Some(e) = self.downloads.get(id) {
+                    crate::platform::filedialog::open_file(&e.path);
+                }
+            }
+            AppAction::ShowDownloadInFolder(id) => {
+                if let Some(e) = self.downloads.get(id) {
+                    crate::platform::filedialog::show_in_folder(&e.path);
+                }
+            }
+            AppAction::PauseDownload(id) => self.webview.pause_download(id),
+            AppAction::ResumeDownload(id) => self.webview.resume_download(id),
+            AppAction::CancelDownload(id) => self.webview.cancel_download(id),
+            AppAction::RetryDownload(id) => {
+                if let Some(url) = self.downloads.get(id).map(|e| e.url.clone())
+                    && (url.starts_with("http://") || url.starts_with("https://"))
+                {
+                    let at = self.active_index() + 1;
+                    self.open_tab(&url, at);
+                }
+            }
+            AppAction::CopyDownloadUrl(id) => {
+                if let Some(url) = self.downloads.get(id).map(|e| e.url.clone()) {
+                    crate::platform::clipboard::set_text(self.waker.0, &url);
+                    self.downloads_ui.mark_copied(id);
+                }
+            }
+            AppAction::RemoveDownload(id) => {
+                if self.downloads.remove(id) {
+                    self.downloads_rev += 1;
+                    self.downloads_dirty = true;
+                }
+            }
+            AppAction::ClearFinishedDownloads => {
+                if self.downloads.clear_finished() {
+                    self.downloads_rev += 1;
+                    self.downloads_dirty = true;
+                }
+            }
+            AppAction::ChooseDownloadFolder => {
+                if let Some(dir) =
+                    crate::platform::filedialog::pick_folder(self.waker.0, "Choose download folder")
+                {
+                    let s = dir.to_string_lossy().into_owned();
+                    self.settings.download_dir = Some(s.clone());
+                    self.settings.save();
+                    self.webview.set_download_dir(Some(s));
+                }
+            }
+            AppAction::ResetDownloadFolder => {
+                self.settings.download_dir = None;
+                self.settings.save();
+                self.webview.set_download_dir(None);
+            }
+            AppAction::OpenDownloadFolder => {
+                let dir = self
+                    .settings
+                    .download_dir
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(std::path::PathBuf::from)
+                    .unwrap_or_else(default_downloads_dir);
+                crate::platform::filedialog::open_folder(&dir);
+            }
+            AppAction::SetParallelDownloads(on) => {
+                self.settings.parallel_downloads = on;
+                self.settings.save();
+            }
+            AppAction::SetSavePasswords(on) => {
+                self.settings.save_passwords = on;
+                self.settings.save();
+                self.webview.set_autofill(on, self.settings.autofill_forms);
+            }
+            AppAction::SetAutofillForms(on) => {
+                self.settings.autofill_forms = on;
+                self.settings.save();
+                self.webview.set_autofill(self.settings.save_passwords, on);
+            }
+            AppAction::SetCasting(on) => {
+                self.settings.casting = on;
+                self.settings.save();
+            }
+            AppAction::SetPreloadPages(on) => {
+                self.settings.preload_pages = on;
+                self.settings.save();
+            }
+            AppAction::SetGpuRasterization(on) => {
+                self.settings.gpu_rasterization = on;
+                self.settings.save();
+            }
         }
     }
-
     // ----------------------------------------------------------- session
 
     /// Finish background work that must run on the UI thread but outside request callbacks.
@@ -719,6 +895,9 @@ impl TerseApp {
         if std::mem::take(&mut self.history_dirty) {
             self.history.save();
         }
+        if std::mem::take(&mut self.downloads_dirty) {
+            self.downloads.save();
+        }
     }
 
     fn save_history_in_background(&mut self) {
@@ -728,6 +907,12 @@ impl TerseApp {
         self.rt.spawn_blocking(move || history.save());
     }
 
+    fn save_downloads_in_background(&mut self) {
+        self.downloads_dirty = false;
+        self.last_downloads_save = Instant::now();
+        let downloads = self.downloads.clone();
+        self.rt.spawn_blocking(move || downloads.save());
+    }
     // -------------------------------------------------------------- frame
 
     /// Apply the layout `frame` computed to the native web views. Call after the frame has
@@ -855,6 +1040,21 @@ impl TerseApp {
             drop(_p);
             let bar = Rect::ltrb(0.0, tabstrip::HEIGHT, w, tabstrip::HEIGHT + toolbar::HEIGHT);
             let _p = crate::perf::scope("toolbar", 0);
+            let dl_summary = self.downloads.summary();
+            if page == Page::Downloads {
+                self.download_done_at = None;
+            }
+            let download_done_badge = match self.download_done_at {
+                Some(at) if at.elapsed() < Duration::from_secs(8) => {
+                    ui.request_frame_after(Duration::from_secs(8).saturating_sub(at.elapsed()));
+                    true
+                }
+                Some(_) => {
+                    self.download_done_at = None;
+                    false
+                }
+                None => false,
+            };
             toolbar::render(
                 ui,
                 bar,
@@ -869,6 +1069,8 @@ impl TerseApp {
                         .filter(|n| n.tab == active_id && n.at.elapsed() < NOTICE_TTL)
                         .map(|n| n.popup),
                     search_engine: self.settings.search_engine,
+                    downloads: dl_summary,
+                    download_done_badge,
                 },
                 &mut actions,
             );
@@ -920,6 +1122,7 @@ impl TerseApp {
                     offset: local_offset_secs(),
                     telemetry: self.settings.telemetry,
                     perf_log: self.settings.perf_log,
+                    engine_at_boot: self.engine_at_boot,
                     themes: &self.themes,
                     can_undo: self.can_undo,
                     media: &self.media_status,
@@ -940,6 +1143,23 @@ impl TerseApp {
                     offset: local_offset_secs(),
                 },
                 &mut self.favicons,
+                &mut actions,
+            ),
+            Page::Downloads => downloads::render(
+                ui,
+                content,
+                &mut self.downloads_ui,
+                DownloadsData {
+                    entries: &self.downloads.entries,
+                    summary: self.downloads.summary(),
+                    revision: self.downloads_rev,
+                    now: now_secs(),
+                    offset: local_offset_secs(),
+                    custom_dir: self.settings.download_dir.as_deref(),
+                    parallel_downloads: self.settings.parallel_downloads,
+                    parallel_restart_needed: self.settings.parallel_downloads
+                        != self.engine_at_boot.parallel_downloads,
+                },
                 &mut actions,
             ),
             Page::Web => {
@@ -1017,6 +1237,13 @@ impl TerseApp {
                 self.save_history_in_background();
             } else {
                 ui.request_frame_after(Duration::from_secs(3));
+            }
+        }
+        if self.downloads_dirty {
+            if self.last_downloads_save.elapsed() >= Duration::from_secs(2) {
+                self.save_downloads_in_background();
+            } else {
+                ui.request_frame_after(Duration::from_secs(2));
             }
         }
     }

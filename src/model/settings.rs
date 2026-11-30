@@ -153,6 +153,40 @@ pub struct AppSettings {
     pub shield_off_sites: Vec<String>,
     /// Id of the active Start Page theme under `<data dir>/themes`; `None` keeps the native page.
     pub start_page: Option<String>,
+    /// Custom folder for downloads (`None` uses the system Downloads folder).
+    pub download_dir: Option<String>,
+    /// Enable Chromium's built-in multi-stream parallel downloading for large files.
+    pub parallel_downloads: bool,
+    /// Offer to save passwords in the WebView2 profile (off: use a password manager).
+    pub save_passwords: bool,
+    /// Fill addresses and other form fields from what was typed before.
+    pub autofill_forms: bool,
+    /// Let sites discover Chromecast / smart-TV receivers on the local network.
+    pub casting: bool,
+    /// Speculatively load pages a site hints you'll open next (Prerender2).
+    pub preload_pages: bool,
+    /// Force GPU rasterization and zero-copy raster uploads.
+    pub gpu_rasterization: bool,
+}
+
+/// Settings baked into the WebView2 environment at launch; changing one takes a restart.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct EngineFlags {
+    pub parallel_downloads: bool,
+    pub casting: bool,
+    pub preload_pages: bool,
+    pub gpu_rasterization: bool,
+}
+
+impl EngineFlags {
+    pub fn from_settings(s: &AppSettings) -> Self {
+        Self {
+            parallel_downloads: s.parallel_downloads,
+            casting: s.casting,
+            preload_pages: s.preload_pages,
+            gpu_rasterization: s.gpu_rasterization,
+        }
+    }
 }
 
 impl Default for AppSettings {
@@ -169,6 +203,13 @@ impl Default for AppSettings {
             shortcuts: Vec::new(),
             shield_off_sites: Vec::new(),
             start_page: None,
+            download_dir: None,
+            parallel_downloads: true,
+            save_passwords: false,
+            autofill_forms: false,
+            casting: false,
+            preload_pages: false,
+            gpu_rasterization: false,
         }
     }
 }

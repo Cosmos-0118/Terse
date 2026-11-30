@@ -22,8 +22,8 @@ pub enum AppAction {
     Stop,
     OpenSettings,
     OpenHistory,
+    OpenDownloads,
     ToggleAdblock,
-    /// Open the popup / follow the redirect the shield just blocked.
     AllowBlocked,
     /// Turn shields off (or back on) for the current site.
     ToggleSiteTrust,
@@ -82,8 +82,26 @@ pub enum AppAction {
     MatchTopBar,
     /// Open the theme code editor in its own tab.
     OpenEditor,
+    /// Downloads page and transfer controls.
+    OpenDownload(u64),
+    ShowDownloadInFolder(u64),
+    PauseDownload(u64),
+    ResumeDownload(u64),
+    CancelDownload(u64),
+    RetryDownload(u64),
+    CopyDownloadUrl(u64),
+    RemoveDownload(u64),
+    ClearFinishedDownloads,
+    ChooseDownloadFolder,
+    ResetDownloadFolder,
+    OpenDownloadFolder,
+    SetParallelDownloads(bool),
+    SetSavePasswords(bool),
+    SetAutofillForms(bool),
+    SetCasting(bool),
+    SetPreloadPages(bool),
+    SetGpuRasterization(bool),
 }
-
 /// Window operations the controller asks the shell to perform.
 pub enum WinCmd {
     Minimize,

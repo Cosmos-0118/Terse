@@ -17,10 +17,10 @@ pub enum Shortcut {
     ToggleFullscreen,
     OpenSettings,
     OpenHistory,
+    OpenDownloads,
     /// Ctrl+Shift+Alt+R: drop every Start Page and top-bar customization.
     ResetCustomization,
 }
-
 /// Map a Win32 virtual-key code + modifier state to a shortcut (used for keys pressed inside web pages).
 /// Only keys the browser shell owns are listed; everything else stays with the page.
 pub fn from_virtual_key(vk: u32, ctrl: bool, shift: bool, alt: bool) -> Option<Shortcut> {
@@ -56,6 +56,7 @@ pub fn from_virtual_key(vk: u32, ctrl: bool, shift: bool, alt: bool) -> Option<S
         _ if vk == VK_PRIOR && !shift => Some(Shortcut::PrevTab),
         _ if vk == VK_OEM_COMMA && !shift => Some(Shortcut::OpenSettings),
         _ if letter(b'H') && !shift => Some(Shortcut::OpenHistory),
+        _ if letter(b'J') && !shift => Some(Shortcut::OpenDownloads),
         _ if (b'1' as u32..=b'8' as u32).contains(&vk) && !shift => {
             Some(Shortcut::SelectTab((vk - b'1' as u32) as usize))
         }
@@ -113,7 +114,10 @@ mod tests {
             from_virtual_key(0x7A, false, false, false),
             Some(Shortcut::ToggleFullscreen)
         );
-        // Plain typing and page-owned combos are left alone.
+        assert_eq!(
+            from_virtual_key(b'J' as u32, true, false, false),
+            Some(Shortcut::OpenDownloads)
+        );
         assert_eq!(from_virtual_key(b'T' as u32, false, false, false), None);
         assert_eq!(from_virtual_key(b'C' as u32, true, false, false), None);
         assert_eq!(from_virtual_key(b'T' as u32, true, false, true), None);

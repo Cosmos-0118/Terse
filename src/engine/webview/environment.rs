@@ -10,7 +10,7 @@ use std::ffi::c_void;
 use webview2_com::Microsoft::Web::WebView2::Win32::{
     CreateCoreWebView2EnvironmentWithOptions, ICoreWebView2Controller, ICoreWebView2Controller2,
     ICoreWebView2Environment,
-    ICoreWebView2EnvironmentOptions, ICoreWebView2Settings4, ICoreWebView2Settings8,
+    ICoreWebView2EnvironmentOptions, ICoreWebView2Settings8,
 };
 use webview2_com::{
     CoreWebView2EnvironmentOptions, CreateCoreWebView2ControllerCompletedHandler,
@@ -20,22 +20,64 @@ use windows::Win32::Foundation::HWND;
 use windows_core::{HSTRING, Interface, PCWSTR};
 
 use super::WebViewHost;
+use crate::model::settings::EngineFlags;
 use super::controller::*;
 
-const BROWSER_ARGS: &str = concat!(
-    "--disable-component-update ",
-    "--disable-domain-reliability ",
-    "--disable-breakpad ",
-    "--disable-sync ",
-    "--disable-default-apps ",
-    "--no-pings ",
-    "--no-default-browser-check ",
-    "--no-first-run ",
-    "--disable-features=Prerender2,OptimizationGuideModelDownloading,OptimizationHints,",
-    "OptimizationTargetPrediction,MediaRouter,DialMediaRouteProvider,",
-    "Translate,NetworkTimeServiceQuerying,AutofillServerCommunication,AttributionReporting,",
-    "PrivacySandboxSettings4,InterestFeedContentSuggestions",
-);
+/// Switches every launch gets. Component updates stay on: they keep CRLSets (revoked
+/// certificates) fresh and let bundled components such as Widevine initialise.
+const BASE_SWITCHES: &[&str] = &[
+    "--disable-domain-reliability",
+    "--disable-breakpad",
+    "--disable-sync",
+    "--disable-default-apps",
+    "--no-pings",
+    "--no-default-browser-check",
+    "--no-first-run",
+    "--enable-quic",
+];
+
+/// Features that are always off: ad measurement, server hints / on-device models, time-server
+/// queries, autofill crowdsourcing, and Edge UI features WebView2 doesn't ship.
+const ALWAYS_DISABLED: &[&str] = &[
+    "OptimizationGuideModelDownloading",
+    "OptimizationHints",
+    "OptimizationTargetPrediction",
+    "Translate",
+    "NetworkTimeServiceQuerying",
+    "AutofillServerCommunication",
+    "AttributionReporting",
+    "PrivacySandboxSettings4",
+    "InterestFeedContentSuggestions",
+];
+
+/// Command line for the browser process. WebView2 doesn't merge repeated switches (the last
+/// `--enable-features=` wins), so each feature list is emitted exactly once.
+pub(super) fn browser_args(f: EngineFlags) -> String {
+    let mut switches = BASE_SWITCHES.to_vec();
+    if f.gpu_rasterization {
+        switches.extend(["--enable-gpu-rasterization", "--enable-zero-copy"]);
+    }
+    let mut disabled = ALWAYS_DISABLED.to_vec();
+    if !f.preload_pages {
+        disabled.push("Prerender2");
+    }
+    if !f.casting {
+        disabled.extend(["MediaRouter", "DialMediaRouteProvider"]);
+    }
+    let mut enabled = Vec::new();
+    if f.parallel_downloads {
+        enabled.push("ParallelDownloading");
+    }
+
+    let mut args = switches.join(" ");
+    args.push_str(" --disable-features=");
+    args.push_str(&disabled.join(","));
+    if !enabled.is_empty() {
+        args.push_str(" --enable-features=");
+        args.push_str(&enabled.join(","));
+    }
+    args
+}
 
 /// Everything a controller-completion callback needs, cloned out of the host.
 #[derive(Clone)]
@@ -52,14 +94,16 @@ impl WebViewHost {
         let _ = std::fs::create_dir_all(&user_data_dir);
         let user_data = HSTRING::from(user_data_dir.as_os_str());
         let env_options = CoreWebView2EnvironmentOptions::default();
-        // Drop everything a plain browser shell doesn't need: background network traffic,
-        // component updates, crash/domain-reliability reporting, hyperlink-audit pings, sync,
-        // speculative prerender, on-device ML model downloads, Cast discovery, translate and
-        // ads-measurement APIs. SmartScreen phishing/malware protection stays on, and so does
-        // background networking it may depend on. Back/forward cache and autoplay stay at
-        // Chromium defaults so page behaviour matches Chrome/Edge.
+        // Drop what a plain browser shell doesn't need: crash/domain-reliability reporting,
+        // hyperlink-audit pings, sync, on-device ML model downloads, translate and
+        // ads-measurement APIs. Prerender and Cast discovery are opt-in (Settings). Component
+        // updates, SmartScreen and the background networking it depends on stay on.
+        // Back/forward cache and autoplay stay at Chromium defaults.
+        // Custom crash reporting keeps crash dumps on this machine instead of sending them
+        // to Microsoft through Windows Error Reporting.
         unsafe {
-            env_options.set_additional_browser_arguments(BROWSER_ARGS.to_string());
+            env_options.set_additional_browser_arguments(browser_args(self.engine));
+            env_options.set_is_custom_crash_reporting_enabled(true);
         }
         let options: ICoreWebView2EnvironmentOptions = env_options.into();
         // Controllers' child windows exist before their completion callback runs; this makes
@@ -241,11 +285,8 @@ impl ControllerCtx {
                 let _ = settings.SetIsStatusBarEnabled(true);
                 let _ = settings.SetAreDefaultContextMenusEnabled(true);
                 let _ = settings.SetIsZoomControlEnabled(true);
-                // No Edge-hosted autofill/password store; SmartScreen reputation checks stay on.
-                if let Ok(s4) = settings.cast::<ICoreWebView2Settings4>() {
-                    let _ = s4.SetIsPasswordAutosaveEnabled(false);
-                    let _ = s4.SetIsGeneralAutofillEnabled(false);
-                }
+                // Password saving and form autofill are opt-in; SmartScreen stays on.
+                apply_autofill(&settings);
                 if let Ok(s8) = settings.cast::<ICoreWebView2Settings8>() {
                     let _ = s8.SetIsReputationCheckingRequired(true);
                 }
@@ -254,6 +295,8 @@ impl ControllerCtx {
                 let _ = c2.SetDefaultBackgroundColor(blank_canvas());
             }
             apply_appearance(&webview, tab);
+            let download_dir = self.shared.borrow().downloads.default_dir.clone();
+            super::downloads::apply_profile_download_dir(&webview, download_dir.as_deref());
             self.register_handlers(env, tab, &controller, &webview, source, nav);
         }
 
@@ -284,5 +327,41 @@ impl ControllerCtx {
             slot.live = Some(live);
         }
         let _ = self.tx.send(WebEvent::Ready(tab));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn count(args: &str, prefix: &str) -> usize {
+        args.split(' ').filter(|a| a.starts_with(prefix)).count()
+    }
+
+    #[test]
+    fn defaults_keep_component_updates_and_block_optional_features() {
+        let args = browser_args(EngineFlags { parallel_downloads: true, ..Default::default() });
+        assert!(!args.contains("--disable-component-update"));
+        assert!(args.contains("Prerender2"));
+        assert!(args.contains("MediaRouter,DialMediaRouteProvider"));
+        assert!(!args.contains("--enable-gpu-rasterization"));
+        assert!(args.contains("--enable-features=ParallelDownloading"));
+        assert_eq!(count(&args, "--disable-features="), 1);
+        assert_eq!(count(&args, "--enable-features="), 1);
+    }
+
+    #[test]
+    fn opting_in_lifts_the_matching_blocks() {
+        let args = browser_args(EngineFlags {
+            parallel_downloads: false,
+            casting: true,
+            preload_pages: true,
+            gpu_rasterization: true,
+        });
+        assert!(!args.contains("Prerender2"));
+        assert!(!args.contains("MediaRouter"));
+        assert!(args.contains("--enable-gpu-rasterization --enable-zero-copy"));
+        assert!(args.contains("AttributionReporting"));
+        assert_eq!(count(&args, "--enable-features="), 0);
     }
 }

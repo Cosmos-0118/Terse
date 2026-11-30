@@ -23,9 +23,9 @@ use windows_core::{BOOL, Interface};
 
 use crate::engine::adblock::AdblockShield;
 use crate::model::blocklog::BlockKind;
+use crate::model::downloads::DownloadState;
 use crate::model::shortcuts::Shortcut;
 use crate::platform::wake::Waker;
-
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct PhysicalRect {
     pub x: i32,
@@ -90,10 +90,32 @@ pub enum WebEvent {
     StartCustomize,
     /// `terse.setChrome(overrides)`: JSON of top-bar colour overrides.
     StartChrome(String),
+    DownloadStarted {
+        id: u64,
+        url: String,
+        path: String,
+        mime: String,
+        total_bytes: Option<u64>,
+    },
+    DownloadProgress {
+        id: u64,
+        received: u64,
+        total: Option<u64>,
+    },
+    DownloadState {
+        id: u64,
+        state: DownloadState,
+        received: u64,
+        total: Option<u64>,
+        can_resume: bool,
+        reason: Option<String>,
+        path: Option<String>,
+    },
 }
 
 mod cdp;
 mod controller;
+mod downloads;
 mod environment;
 mod guards;
 mod handlers;
@@ -102,6 +124,7 @@ pub use startpage::StartView;
 
 use controller::*;
 use environment::ControllerCtx;
+use crate::model::settings::EngineFlags;
 
 /// Event channel that also wakes the UI thread, so page events are handled without input.
 #[derive(Clone)]
@@ -124,12 +147,21 @@ pub struct WebViewHost {
     shared: Rc<RefCell<Shared>>,
     tx: EventTx,
     rx: Receiver<WebEvent>,
+    /// Launch-time engine switches (feature flags on the browser command line).
+    engine: EngineFlags,
 }
 
 impl WebViewHost {
     /// Starts booting the WebView2 environment immediately, so the browser/GPU processes
     /// are warm by the time the first page is requested (even from the New Tab page).
-    pub fn new(parent: isize, shield: Rc<AdblockShield>, waker: Waker) -> Self {
+    pub fn new(
+        parent: isize,
+        shield: Rc<AdblockShield>,
+        waker: Waker,
+        engine: EngineFlags,
+        download_dir: Option<String>,
+        next_download_id: u64,
+    ) -> Self {
         let (tx, rx) = mpsc::channel();
         let tx = EventTx { tx, waker };
         let mut host = Self {
@@ -143,15 +175,42 @@ impl WebViewHost {
                 next_popup: 0,
                 scroll: HashMap::new(),
                 start: Default::default(),
+                downloads: downloads::DownloadStore::new(next_download_id, download_dir),
             })),
             tx,
             rx,
+            engine,
         };
         if parent != 0 {
             host.shared.borrow_mut().env = EnvState::Creating;
             host.create_environment();
         }
         host
+    }
+
+    pub fn pause_download(&self, id: u64) {
+        downloads::pause_op(&self.shared, id);
+    }
+
+    pub fn resume_download(&self, id: u64) {
+        downloads::resume_op(&self.shared, id);
+    }
+
+    pub fn cancel_download(&self, id: u64) {
+        downloads::cancel_op(&self.shared, id);
+    }
+
+    pub fn set_download_dir(&self, dir: Option<String>) {
+        let live_wv = {
+            let mut sh = self.shared.borrow_mut();
+            sh.downloads.default_dir = dir.clone();
+            sh.slots
+                .values()
+                .find_map(|s| s.live.as_ref().map(|l| l.webview.clone()))
+        };
+        if let Some(wv) = live_wv {
+            downloads::apply_profile_download_dir(&wv, dir.as_deref());
+        }
     }
 
     pub fn poll_events(&mut self) -> Vec<WebEvent> {
@@ -405,6 +464,18 @@ impl WebViewHost {
         for (&tab, slot) in self.shared.borrow().slots.iter() {
             if let Some(live) = &slot.live {
                 controller::apply_appearance(&live.webview, tab);
+            }
+        }
+    }
+
+    /// Turn password saving and form autofill on or off for open tabs and new ones.
+    pub fn set_autofill(&self, passwords: bool, forms: bool) {
+        controller::set_autofill(passwords, forms);
+        for slot in self.shared.borrow().slots.values() {
+            if let Some(live) = &slot.live
+                && let Ok(settings) = unsafe { live.webview.Settings() }
+            {
+                controller::apply_autofill(&settings);
             }
         }
     }

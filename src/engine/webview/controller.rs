@@ -13,7 +13,7 @@ use webview2_com::Microsoft::Web::WebView2::Win32::{
     COREWEBVIEW2_COLOR, COREWEBVIEW2_PREFERRED_COLOR_SCHEME_DARK,
     COREWEBVIEW2_PREFERRED_COLOR_SCHEME_LIGHT, COREWEBVIEW2_WEB_RESOURCE_REQUEST_SOURCE_KINDS_ALL,
     ICoreWebView2, ICoreWebView2Controller2, ICoreWebView2_13, ICoreWebView2_19, ICoreWebView2_22, ICoreWebView2Controller,
-    ICoreWebView2Environment,
+    ICoreWebView2Environment, ICoreWebView2Settings, ICoreWebView2Settings4,
 };
 use webview2_com::ExecuteScriptCompletedHandler;
 use windows::Win32::Foundation::RECT;
@@ -81,6 +81,25 @@ static FORCE_DARK: AtomicBool = AtomicBool::new(false);
 pub(super) fn set_appearance(prefer_dark: bool, force_dark: bool) {
     PREFER_DARK.store(prefer_dark, Ordering::Relaxed);
     FORCE_DARK.store(force_dark, Ordering::Relaxed);
+}
+
+/// Password saving and form autofill (opt-in, off by default).
+static SAVE_PASSWORDS: AtomicBool = AtomicBool::new(false);
+static AUTOFILL_FORMS: AtomicBool = AtomicBool::new(false);
+
+pub(super) fn set_autofill(passwords: bool, forms: bool) {
+    SAVE_PASSWORDS.store(passwords, Ordering::Relaxed);
+    AUTOFILL_FORMS.store(forms, Ordering::Relaxed);
+}
+
+/// Applies the password-saving and autofill switches to one tab's settings.
+pub(super) fn apply_autofill(settings: &ICoreWebView2Settings) {
+    if let Ok(s4) = settings.cast::<ICoreWebView2Settings4>() {
+        unsafe {
+            let _ = s4.SetIsPasswordAutosaveEnabled(SAVE_PASSWORDS.load(Ordering::Relaxed));
+            let _ = s4.SetIsGeneralAutofillEnabled(AUTOFILL_FORMS.load(Ordering::Relaxed));
+        }
+    }
 }
 
 /// Applies the page colour scheme and auto-dark switch to one tab.
@@ -254,8 +273,9 @@ pub(super) struct Shared {
     pub(super) scroll: HashMap<u64, (String, f64)>,
     /// The shared Start Page web view (custom New Tab themes).
     pub(super) start: super::startpage::StartPage,
+    /// Live WebView2 download operations and default download directory.
+    pub(super) downloads: super::downloads::DownloadStore,
 }
-
 /// Page script run when a tab is hidden: its address and vertical scroll offset.
 pub(super) const SCROLL_PROBE: &str =
     "JSON.stringify([location.href, Math.round(window.scrollY || 0)])";

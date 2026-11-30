@@ -1,7 +1,7 @@
 //! Address bar input handling: decide whether text is a URL or a search, and format URLs for display.
 
 use super::settings::SearchEngine;
-use super::tab::{DIAGNOSTICS_URL, HISTORY_URL, NEW_TAB_URL, PRIVACY_URL, SETTINGS_URL};
+use super::tab::{DIAGNOSTICS_URL, DOWNLOADS_URL, HISTORY_URL, NEW_TAB_URL, PRIVACY_URL, SETTINGS_URL};
 
 /// Turn whatever the user typed into a URL to load.
 pub fn resolve_input(raw: &str, engine: SearchEngine) -> Option<String> {
@@ -16,6 +16,9 @@ pub fn resolve_input(raw: &str, engine: SearchEngine) -> Option<String> {
         }
         "terse://history" | "about:history" | "chrome://history" | "edge://history" => {
             return Some(HISTORY_URL.to_string());
+        }
+        "terse://downloads" | "about:downloads" | "chrome://downloads" | "edge://downloads" => {
+            return Some(DOWNLOADS_URL.to_string());
         }
         "terse://settings/privacy" | "chrome://settings/privacy" | "edge://settings/privacy" | "terse://adblock"
         | "about:adblock" | "terse://blocked" => {
@@ -170,9 +173,9 @@ mod tests {
             "https://duckduckgo.com/?q=rust%20egui"
         );
         assert_eq!(resolve_input("about:settings", e).unwrap(), SETTINGS_URL);
+        assert_eq!(resolve_input("terse://downloads", e).unwrap(), DOWNLOADS_URL);
         assert!(resolve_input("   ", e).is_none());
     }
-
     #[test]
     fn formats_display_urls() {
         assert_eq!(display_url("https://www.github.com/"), "github.com");

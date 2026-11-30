@@ -5,9 +5,9 @@ use super::omnibox::host_of;
 pub const NEW_TAB_URL: &str = "terse://newtab";
 pub const SETTINGS_URL: &str = "terse://settings";
 pub const HISTORY_URL: &str = "terse://history";
+pub const DOWNLOADS_URL: &str = "terse://downloads";
 /// Settings opened on Privacy and security (ad blocking and the activity log).
 pub const PRIVACY_URL: &str = "terse://settings/privacy";
-/// The theme code editor.
 pub const EDITOR_URL: &str = "terse://editor";
 /// Settings opened on Customize (Start Page themes, effects, top-bar colours).
 pub const CUSTOMIZE_URL: &str = "terse://settings/customize";
@@ -22,6 +22,7 @@ pub enum Page {
     NewTab,
     Settings,
     History,
+    Downloads,
     /// The Start Page theme editor (shown by the shared Start Page web view).
     Editor,
     Web,
@@ -34,6 +35,7 @@ impl Page {
             SETTINGS_URL | PRIVACY_URL | DIAGNOSTICS_URL | CUSTOMIZE_URL => Page::Settings,
             u if LEGACY_SETTINGS_URLS.contains(&u) => Page::Settings,
             HISTORY_URL => Page::History,
+            DOWNLOADS_URL => Page::Downloads,
             EDITOR_URL => Page::Editor,
             _ => Page::Web,
         }
@@ -235,6 +237,7 @@ impl Tab {
             Page::NewTab => "New Tab".to_string(),
             Page::Settings => "Settings".to_string(),
             Page::History => "History".to_string(),
+            Page::Downloads => "Downloads".to_string(),
             Page::Editor => "Edit theme".to_string(),
             Page::Web => host_of(&self.url).unwrap_or_else(|| self.url.clone()),
         }
@@ -258,13 +261,13 @@ mod tests {
         assert_eq!(Page::of(NEW_TAB_URL), Page::NewTab);
         assert_eq!(Page::of(SETTINGS_URL), Page::Settings);
         assert_eq!(Page::of(HISTORY_URL), Page::History);
+        assert_eq!(Page::of(DOWNLOADS_URL), Page::Downloads);
         assert_eq!(Page::of(PRIVACY_URL), Page::Settings);
         assert_eq!(Page::of("terse://adblock"), Page::Settings);
         assert_eq!(Page::of(DIAGNOSTICS_URL), Page::Settings);
         assert_eq!(Page::of("terse://diagnostics"), Page::Settings);
         assert_eq!(Page::of("https://example.com"), Page::Web);
     }
-
     #[test]
     fn load_progress_reaches_completion_and_idles() {
         let mut p = LoadProgress::default();

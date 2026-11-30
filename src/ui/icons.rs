@@ -241,6 +241,205 @@ pub fn keyboard(g: &mut Gfx, c: Pt, s: f32, col: Color) {
     let y = body.t + body.h() * 0.74;
     g.line(pt(body.l + body.w() * 0.3, y), pt(body.r - body.w() * 0.3, y), col, 1.4);
 }
+/// Crisp downward arrow + tray for downloads.
+pub fn download(g: &mut Gfx, c: Pt, s: f32, col: Color) {
+    let r = s * 0.44;
+    let tip_y = c.y + r * 0.34;
+    let head = r * 0.52;
+    g.line(pt(c.x, c.y - r * 0.88), pt(c.x, tip_y), col, W);
+    g.polyline(
+        &[
+            pt(c.x - head, tip_y - head),
+            pt(c.x, tip_y),
+            pt(c.x + head, tip_y - head),
+        ],
+        col,
+        W,
+    );
+    let tray_y = c.y + r * 0.88;
+    g.polyline(
+        &[
+            pt(c.x - r * 0.82, tray_y - r * 0.34),
+            pt(c.x - r * 0.82, tray_y),
+            pt(c.x + r * 0.82, tray_y),
+            pt(c.x + r * 0.82, tray_y - r * 0.34),
+        ],
+        col,
+        W,
+    );
+}
+
+/// Folder outline (Show in folder / download location).
+pub fn folder(g: &mut Gfx, c: Pt, s: f32, col: Color) {
+    let w = s * 0.92;
+    let h = s * 0.72;
+    let l = c.x - w * 0.5;
+    let r = c.x + w * 0.5;
+    let t = c.y - h * 0.5;
+    let b = c.y + h * 0.5;
+    let tab_r = l + w * 0.40;
+    let body_t = t + h * 0.24;
+    g.polygon_stroke(
+        &[
+            pt(l, t),
+            pt(tab_r - h * 0.14, t),
+            pt(tab_r, body_t),
+            pt(r, body_t),
+            pt(r, b),
+            pt(l, b),
+        ],
+        col,
+        1.45,
+    );
+}
+
+/// Two vertical bars (Pause).
+pub fn pause(g: &mut Gfx, c: Pt, s: f32, col: Color) {
+    let h = s * 0.68;
+    let bw = (s * 0.20).max(2.0);
+    let off = s * 0.21;
+    g.fill_rect(Rect::center_size(pt(c.x - off, c.y), bw, h), 1.0, col);
+    g.fill_rect(Rect::center_size(pt(c.x + off, c.y), bw, h), 1.0, col);
+}
+
+/// Right-pointing triangle (Resume).
+pub fn play(g: &mut Gfx, c: Pt, s: f32, col: Color) {
+    let r = s * 0.38;
+    g.polygon_fill(
+        &[
+            pt(c.x - r * 0.62, c.y - r * 0.92),
+            pt(c.x + r * 0.95, c.y),
+            pt(c.x - r * 0.62, c.y + r * 0.92),
+        ],
+        col,
+    );
+}
+
+/// Overlapping sheets (Copy URL).
+pub fn copy(g: &mut Gfx, c: Pt, s: f32, col: Color) {
+    let w = s * 0.58;
+    let h = s * 0.68;
+    let d = s * 0.16;
+    let front = Rect::center_size(pt(c.x + d * 0.65, c.y + d * 0.65), w, h);
+    g.stroke_rect(front, 1.8, col, 1.4);
+    let bl = front.l - d * 1.4;
+    let bt = front.t - d * 1.4;
+    g.polyline(
+        &[
+            pt(front.l, bt + h * 0.72),
+            pt(bl, bt + h * 0.72),
+            pt(bl, bt),
+            pt(bl + w * 0.72, bt),
+            pt(bl + w * 0.72, front.t),
+        ],
+        col,
+        1.4,
+    );
+}
+
+/// Crisp checkmark (Completed / Copied).
+pub fn check(g: &mut Gfx, c: Pt, s: f32, col: Color) {
+    let r = s * 0.42;
+    g.polyline(
+        &[
+            pt(c.x - r * 0.9, c.y + r * 0.05),
+            pt(c.x - r * 0.2, c.y + r * 0.72),
+            pt(c.x + r * 0.95, c.y - r * 0.68),
+        ],
+        col,
+        W,
+    );
+}
+
+/// File icon tailored to a download category.
+pub fn file_category(g: &mut Gfx, c: Pt, s: f32, col: Color, cat: crate::model::downloads::FileCategory) {
+    use crate::model::downloads::FileCategory;
+    match cat {
+        FileCategory::Document => {
+            let r = Rect::center_size(c, s * 0.70, s * 0.88);
+            g.stroke_rect(r, 2.0, col, 1.45);
+            let pad = r.w() * 0.22;
+            for frac in [0.33, 0.54, 0.74] {
+                let y = r.t + r.h() * frac;
+                let end = if frac > 0.7 { r.r - pad * 1.8 } else { r.r - pad };
+                g.line(pt(r.l + pad, y), pt(end, y), col, 1.3);
+            }
+        }
+        FileCategory::Image => {
+            let r = Rect::center_size(c, s * 0.88, s * 0.74);
+            g.stroke_rect(r, 2.2, col, 1.45);
+            g.fill_circle(pt(r.l + r.w() * 0.30, r.t + r.h() * 0.34), s * 0.075, col);
+            g.polyline(
+                &[
+                    pt(r.l + r.w() * 0.14, r.b - r.h() * 0.18),
+                    pt(r.l + r.w() * 0.44, r.t + r.h() * 0.48),
+                    pt(r.l + r.w() * 0.62, r.b - r.h() * 0.32),
+                    pt(r.l + r.w() * 0.75, r.t + r.h() * 0.54),
+                    pt(r.r - r.w() * 0.12, r.b - r.h() * 0.18),
+                ],
+                col,
+                1.35,
+            );
+        }
+        FileCategory::Media => {
+            g.stroke_circle(c, s * 0.44, col, 1.45);
+            play(g, pt(c.x + s * 0.03, c.y), s * 0.56, col);
+        }
+        FileCategory::Archive => {
+            let r = Rect::center_size(c, s * 0.84, s * 0.78);
+            g.stroke_rect(r, 2.2, col, 1.45);
+            let band_y = r.t + r.h() * 0.32;
+            g.line(pt(r.l, band_y), pt(r.r, band_y), col, 1.35);
+            let latch = Rect::center_size(pt(c.x, r.t + r.h() * 0.58), s * 0.24, s * 0.14);
+            g.stroke_rect(latch, 1.0, col, 1.3);
+        }
+        FileCategory::App => {
+            let r = Rect::center_size(c, s * 0.84, s * 0.84);
+            g.stroke_rect(r, 2.4, col, 1.45);
+            let top = r.t + r.h() * 0.28;
+            g.line(pt(r.l, top), pt(r.r, top), col, 1.3);
+            g.polyline(
+                &[
+                    pt(r.l + r.w() * 0.28, r.t + r.h() * 0.52),
+                    pt(r.l + r.w() * 0.44, r.t + r.h() * 0.64),
+                    pt(r.l + r.w() * 0.28, r.t + r.h() * 0.76),
+                ],
+                col,
+                1.35,
+            );
+            g.line(
+                pt(r.l + r.w() * 0.54, r.t + r.h() * 0.74),
+                pt(r.r - r.w() * 0.22, r.t + r.h() * 0.74),
+                col,
+                1.35,
+            );
+        }
+        FileCategory::Other => {
+            let r = Rect::center_size(c, s * 0.70, s * 0.88);
+            let fold = r.w() * 0.34;
+            g.polygon_stroke(
+                &[
+                    pt(r.l, r.t),
+                    pt(r.r - fold, r.t),
+                    pt(r.r, r.t + fold),
+                    pt(r.r, r.b),
+                    pt(r.l, r.b),
+                ],
+                col,
+                1.45,
+            );
+            g.polyline(
+                &[
+                    pt(r.r - fold, r.t),
+                    pt(r.r - fold, r.t + fold),
+                    pt(r.r, r.t + fold),
+                ],
+                col,
+                1.3,
+            );
+        }
+    }
+}
 
 /// Indeterminate spinner for loading tabs.
 pub fn spinner(g: &mut Gfx, c: Pt, s: f32, col: Color, time: f64) {
@@ -251,7 +450,6 @@ pub fn spinner(g: &mut Gfx, c: Pt, s: f32, col: Color, time: f64) {
     let sweep = PI * (0.45 + breathe * 1.05);
     g.arc(c, r, start, sweep, col, 1.9);
 }
-
 /// Letter avatar used when a site has no favicon.
 pub fn letter_badge(g: &mut Gfx, c: Pt, s: f32, label: &str) {
     let letter = label

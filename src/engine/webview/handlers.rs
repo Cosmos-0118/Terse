@@ -1079,7 +1079,16 @@ impl ControllerCtx {
                     tab,
                 },
             );
-            guards::register_extra_guards(webview, &self.shield, &nav, &source, &self.tx, tab);
+            guards::register_extra_guards(webview, &self.shield, &source);
+            super::downloads::register_download_handler(
+                webview,
+                &self.shared,
+                &self.shield,
+                &nav,
+                &source,
+                &self.tx,
+                tab,
+            );
             super::cdp::attach(
                 webview,
                 tab,

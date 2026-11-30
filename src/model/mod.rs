@@ -2,6 +2,7 @@
 
 pub mod blocklog;
 pub mod datetime;
+pub mod downloads;
 pub mod history;
 pub mod omnibox;
 pub mod session;

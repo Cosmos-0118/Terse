@@ -9,7 +9,7 @@ use crate::platform::gfx::{Align, Color, Gfx, Pt, Rect, pt};
 use crate::model::blocklog::{BlockEntry, BlockKind, BlockLog, MAX_ENTRIES};
 use crate::model::datetime::clock24;
 use crate::model::omnibox::host_of;
-use crate::model::settings::{AppSettings, MAX_SHORTCUTS, SearchEngine, ThemeId};
+use crate::model::settings::{AppSettings, EngineFlags, MAX_SHORTCUTS, SearchEngine, ThemeId};
 use crate::model::storage;
 use crate::model::themes::Wallpaper;
 use std::time::Instant;
@@ -52,6 +52,8 @@ pub struct SettingsData<'a> {
     pub offset: i64,
     pub telemetry: bool,
     pub perf_log: bool,
+    /// Engine switches the browser started with, to flag settings that need a restart.
+    pub engine_at_boot: EngineFlags,
     /// Installed Start Page themes (Customize).
     pub themes: &'a [String],
     /// The active theme has a snapshot to go back to.
@@ -73,6 +75,10 @@ enum Section {
     Customize,
     /// Not a pane: opens the History page in its own tab.
     History,
+    /// Not a pane: opens the Downloads page in its own tab.
+    Downloads,
+    /// Opt-in engine features: casting and GPU rasterization.
+    System,
     /// Opt-in logging switches and where log files go.
     Diagnostics,
     Shortcuts,
@@ -80,7 +86,7 @@ enum Section {
 }
 
 impl Section {
-    const ALL: [Section; 10] = [
+    const ALL: [Section; 12] = [
         Section::Search,
         Section::Appearance,
         Section::Privacy,
@@ -88,11 +94,12 @@ impl Section {
         Section::NewTab,
         Section::Customize,
         Section::History,
+        Section::Downloads,
+        Section::System,
         Section::Diagnostics,
         Section::Shortcuts,
         Section::About,
     ];
-
     fn title(self) -> &'static str {
         match self {
             Section::Search => "Search engine",
@@ -102,12 +109,13 @@ impl Section {
             Section::NewTab => "New tab page",
             Section::Customize => "Customize",
             Section::History => "History",
+            Section::Downloads => "Downloads",
+            Section::System => "System",
             Section::Diagnostics => "Diagnostics",
             Section::Shortcuts => "Keyboard shortcuts",
             Section::About => "About Terse",
         }
     }
-
     fn blurb(self) -> &'static str {
         match self {
             Section::Search => "Used for searches typed in the address bar and on the New Tab page.",
@@ -116,13 +124,14 @@ impl Section {
             Section::Startup => "Choose what Terse shows when it starts.",
             Section::NewTab => "Choose the sites shown on the New Tab page.",
             Section::Customize => "Make the New Tab page and the top bar your own.",
+            Section::System => "Optional engine features. Off by default; changes apply after you restart Terse.",
             Section::Diagnostics => "Off by default. While a switch is off, nothing is measured, collected or written.",
             Section::History => "",
-            Section::Shortcuts => "Shortcuts that work everywhere in Terse.",
-            Section::About => "Version and build information.",
+            Section::Downloads => "",
+            Section::Shortcuts => "Keys you can press anywhere in Terse.",
+            Section::About => "A small browser built for speed and quiet.",
         }
     }
-
     /// First item of a new sidebar group (a divider is drawn above it).
     fn starts_group(self) -> bool {
         matches!(self, Section::Shortcuts | Section::About)
@@ -132,10 +141,10 @@ impl Section {
     fn opens_tab(self) -> Option<AppAction> {
         match self {
             Section::History => Some(AppAction::OpenHistory),
+            Section::Downloads => Some(AppAction::OpenDownloads),
             _ => None,
         }
     }
-
     fn icon(self, g: &mut Gfx, c: Pt, col: Color) {
         let s = 18.0;
         match self {
@@ -146,6 +155,8 @@ impl Section {
             Section::NewTab => icons::grid(g, c, s, col),
             Section::Customize => icons::pencil(g, c, s, col),
             Section::History => icons::clock(g, c, s, col),
+            Section::Downloads => icons::download(g, c, s, col),
+            Section::System => icons::gear(g, c, s, col),
             Section::Diagnostics => icons::activity(g, c, s, col),
             Section::Shortcuts => icons::keyboard(g, c, s, col),
             Section::About => icons::info(g, c, s, col),
@@ -202,6 +213,7 @@ const SHORTCUTS: &[(&str, &[&[&str]])] = &[
     ("Zoom in / out", &[&["Ctrl", "+"], &["Ctrl", "−"]]),
     ("Full screen", &[&["F11"]]),
     ("History", &[&["Ctrl", "H"]]),
+    ("Downloads", &[&["Ctrl", "J"]]),
     ("Developer tools", &[&["F12"]]),
 ];
 
@@ -287,8 +299,9 @@ pub fn render(
         Section::Customize => customize_section(ui, &mut c, state, &data, actions),
         Section::Shortcuts => shortcuts_section(ui, &mut c),
         Section::About => about_section(ui, &mut c),
+        Section::System => system_section(ui, &mut c, &data, actions),
         Section::Diagnostics => diagnostics_section(ui, &mut c, state, &data, actions),
-        Section::History => {}
+        Section::History | Section::Downloads => {}
     }
     state.content_h = c.y - top + 2.0 * TOP_PAD;
 
@@ -504,7 +517,109 @@ fn privacy_section(
     }
     c.y += ROW_H * 2.0;
 
+    group_label(ui, c, "Autofill and passwords");
+    switch_card(
+        ui,
+        c,
+        &[
+            Switch {
+                title: "Offer to save passwords",
+                desc: "Keep off if you use a password manager",
+                id: "passwords-toggle",
+                on: s.save_passwords,
+                action: AppAction::SetSavePasswords(!s.save_passwords),
+            },
+            Switch {
+                title: "Fill in forms automatically",
+                desc: "Addresses and other details you've typed before",
+                id: "autofill-toggle",
+                on: s.autofill_forms,
+                action: AppAction::SetAutofillForms(!s.autofill_forms),
+            },
+        ],
+        actions,
+    );
+
+    group_label(ui, c, "Preloading");
+    let pending = s.preload_pages != data.engine_at_boot.preload_pages;
+    switch_card(
+        ui,
+        c,
+        &[Switch {
+            title: "Preload pages",
+            desc: if pending {
+                "Restart Terse to apply"
+            } else {
+                "Load pages a site expects you to open next. Uses more memory and data"
+            },
+            id: "preload-toggle",
+            on: s.preload_pages,
+            action: AppAction::SetPreloadPages(!s.preload_pages),
+        }],
+        actions,
+    );
+
     activity_log(ui, c, pane, state, data, actions);
+}
+
+fn system_section(ui: &mut Ui, c: &mut Col, data: &SettingsData<'_>, actions: &mut Vec<AppAction>) {
+    let s = data.settings;
+    let boot = data.engine_at_boot;
+    let desc = |pending: bool, text: &'static str| if pending { "Restart Terse to apply" } else { text };
+    switch_card(
+        ui,
+        c,
+        &[
+            Switch {
+                title: "Cast to devices",
+                desc: desc(
+                    s.casting != boot.casting,
+                    "Lets sites find Chromecast and smart TVs on your network",
+                ),
+                id: "casting-toggle",
+                on: s.casting,
+                action: AppAction::SetCasting(!s.casting),
+            },
+            Switch {
+                title: "GPU rasterization",
+                desc: desc(
+                    s.gpu_rasterization != boot.gpu_rasterization,
+                    "Draw pages on the graphics card. Uses more GPU memory",
+                ),
+                id: "gpu-raster-toggle",
+                on: s.gpu_rasterization,
+                action: AppAction::SetGpuRasterization(!s.gpu_rasterization),
+            },
+        ],
+        actions,
+    );
+}
+
+/// One on/off row in a [`switch_card`].
+struct Switch {
+    title: &'static str,
+    desc: &'static str,
+    id: &'static str,
+    on: bool,
+    action: AppAction,
+}
+
+/// A card of on/off rows; pushes a row's action when its switch is clicked.
+fn switch_card(ui: &mut Ui, c: &mut Col, rows: &[Switch], actions: &mut Vec<AppAction>) {
+    let text_r = c.right() - PAD_X - 110.0;
+    let card_y = c.y;
+    card(ui, c, ROW_H * rows.len() as f32);
+    for (i, row) in rows.iter().enumerate() {
+        let y = card_y + i as f32 * ROW_H;
+        if i > 0 {
+            divider(ui, c, y);
+        }
+        row_text(ui, c.x + PAD_X, text_r, y, ROW_H, row.title, row.desc, theme::text_dim());
+        if toggle(ui, id_of(row.id), pt(c.right() - PAD_X - 36.0, y + (ROW_H - 20.0) / 2.0), row.on) {
+            actions.push(row.action.clone());
+        }
+    }
+    c.y += ROW_H * rows.len() as f32;
 }
 
 /// What the shield stopped this session: search, kind filters and a compact table.
