@@ -1,13 +1,16 @@
 //! New Tab page: optionally, site tiles (typing happens in the address bar).
 
+use std::cell::Cell;
+use std::time::{Duration, Instant};
+
 use crate::app::actions::AppAction;
 use crate::engine::favicon::FaviconCache;
-use crate::engine::tor::TorState;
+use crate::engine::tor::{TOR_VERSION, TorSession, TorState, TorStep};
 use crate::model::downloads::format_bytes;
 use crate::model::tab::INCOGNITO_URL;
-use crate::platform::gfx::{Align, Rect, pt};
+use crate::platform::gfx::{Align, Color, Pt, Rect, pt};
 use crate::ui::widgets::{button, wash};
-use crate::ui::{Ui, icons, id_of, theme};
+use crate::ui::{Ui, ease_out, icons, id_of, theme};
 
 const TILE_W: f32 = 112.0;
 const TILE_H: f32 = 104.0;
@@ -132,140 +135,139 @@ pub fn render(
     ui.g.pop_clip();
 }
 
-/// Minimal New Tab page shown inside Incognito and Tor windows: emblem, title, optional live Tor
-/// bootstrap bar while connecting, and a single eye button opening `terse://incognito`.
+/// Length of the Incognito New Tab entrance: tile, then the pixel mark, then the text.
+const INTRO_SECS: f32 = 0.85;
+/// Where the pixel mark starts assembling, in seconds into the entrance.
+const MARK_DELAY: f32 = 0.12;
+/// How long the finished Tor checklist stays up after connecting, before it folds away.
+const READY_HOLD: f32 = 1.4;
+const CARD_W: f32 = 360.0;
+const CARD_PAD: f32 = 16.0;
+const STEP_H: f32 = 30.0;
+const _: () = assert!(MARK_DELAY + icons::INCOGNITO_REVEAL_SECS <= INTRO_SECS);
+
+thread_local! {
+    /// Seconds of the entrance played so far (`None` until the page is first shown). Each window
+    /// is its own process, so this plays once, when the window opens.
+    static INTRO: Cell<Option<f32>> = const { Cell::new(None) };
+}
+
+/// Advances the entrance clock by this frame's (clamped) delta, so a slow first frame never
+/// skips the animation. Starts finished when Windows animation effects are off.
+fn intro_clock(ui: &mut Ui) -> f32 {
+    let t = INTRO.with(|c| {
+        let t = match c.get() {
+            None if crate::platform::animations_enabled() => 0.0,
+            None => INTRO_SECS,
+            Some(t) => (t + ui.dt).min(INTRO_SECS),
+        };
+        c.set(Some(t));
+        t
+    });
+    if t < INTRO_SECS {
+        ui.request_animation();
+    }
+    t
+}
+
+/// Eased 0..=1 for a segment of the entrance starting at `delay` and lasting `dur`.
+fn phase(t: f32, delay: f32, dur: f32) -> f32 {
+    ease_out(((t - delay) / dur).clamp(0.0, 1.0))
+}
+
+/// Minimal New Tab page shown inside Incognito and Tor windows: emblem, title, the Tor
+/// connection checklist while connecting, and a single eye button opening `terse://incognito`.
 pub fn render_incognito(
     ui: &mut Ui,
     full: Rect,
-    tor_state: Option<&TorState>,
+    tor: Option<&TorSession>,
     proxy_label: Option<&str>,
     actions: &mut Vec<AppAction>,
 ) {
     ui.g.fill_rect(full, 0.0, theme::page());
     ui.g.push_clip(full);
 
+    let t = intro_clock(ui);
+    let tile_in = phase(t, 0.0, 0.34);
+    let title_in = phase(t, 0.30, 0.36);
+    let body_in = phase(t, 0.42, 0.40);
+    let rise = |a: f32| (1.0 - a) * 8.0;
+
+    let since_ready = tor.and_then(|s| s.ready_at).map(|at| at.elapsed().as_secs_f32());
+    let card = tor.is_some_and(|_| since_ready.is_none_or(|s| s < READY_HOLD));
     let cx = full.center().x;
-    let cy = (full.t + full.h() * 0.44).round();
+    let cy = (full.t + full.h() * if card { 0.36 } else { 0.44 }).round();
+    let cy = ui.smooth(id_of("incog-cy"), cy, 10.0);
 
-    // Emblem
-    let badge_c = pt(cx, cy - 28.0);
-    ui.g.fill_circle(badge_c, 36.0, theme::accent().mul_alpha(0.14));
-    ui.g.stroke_circle(badge_c, 36.0, theme::accent().mul_alpha(0.28), 1.0);
-    icons::incognito(&mut ui.g, badge_c, 40.0, theme::accent());
+    // Emblem: a soft tile the pixel mark assembles on.
+    let badge_c = pt(cx, cy - 32.0);
+    let side = 80.0 * (0.92 + 0.08 * tile_in);
+    let tile = Rect::center_size(badge_c, side, side);
+    ui.g.fill_rect(tile, 22.0, theme::accent().mul_alpha(0.12 * tile_in));
+    ui.g.stroke_rect(tile, 22.0, theme::accent().mul_alpha(0.26 * tile_in), 1.0);
+    icons::incognito_reveal(&mut ui.g, badge_c, 52.0, theme::accent(), t - MARK_DELAY);
 
-    let title = match tor_state {
-        Some(TorState::Downloading { .. } | TorState::Extracting | TorState::Bootstrapping { .. }) => {
-            "Connecting to Tor"
-        }
+    let title = match tor.map(|s| &s.state) {
         Some(TorState::Failed(_)) => "Tor connection failed",
         Some(TorState::Ready { .. }) => "Tor",
-        _ => "Incognito",
+        Some(_) => "Connecting to Tor",
+        None => "Incognito",
     };
-
+    let ty = cy + 20.0 + rise(title_in);
     ui.g.text_ex(
-        Rect::ltrb(full.l + 24.0, cy + 20.0, full.r - 24.0, cy + 50.0),
+        Rect::ltrb(full.l + 24.0, ty, full.r - 24.0, ty + 30.0),
         title,
         22.0,
-        theme::text(),
+        theme::text().mul_alpha(title_in),
         Align::Center,
         true,
         true,
     );
 
-    let mut eye_y = cy + 78.0;
-    match tor_state {
-        Some(TorState::Downloading { received, total }) => {
-            let frac = total
-                .filter(|&t| t > 0)
-                .map_or(0.2, |t| (*received as f32 / t as f32).clamp(0.02, 1.0));
-            let msg = match total {
-                Some(t) if *t > 0 => format!(
-                    "Downloading Tor ({} / {})",
-                    format_bytes(*received),
-                    format_bytes(*t)
-                ),
-                _ => format!("Downloading Tor ({})", format_bytes(*received)),
-            };
-            draw_progress(ui, cx, cy + 62.0, frac, &msg);
-            eye_y = cy + 124.0;
-        }
-        Some(TorState::Extracting) => {
-            draw_progress(ui, cx, cy + 62.0, 0.95, "Verifying & extracting Tor...");
-            eye_y = cy + 124.0;
-        }
-        Some(TorState::Bootstrapping { pct, summary }) => {
-            let frac = (*pct as f32 / 100.0).clamp(0.04, 1.0);
-            let msg = format!("{pct}% \u{00B7} {summary}");
-            draw_progress(ui, cx, cy + 62.0, frac, &msg);
-            eye_y = cy + 124.0;
-        }
-        Some(TorState::Failed(err)) => {
-            ui.g.text_ex(
-                Rect::ltrb(full.l + 40.0, cy + 56.0, full.r - 40.0, cy + 78.0),
-                err,
-                12.5,
-                theme::danger(),
-                Align::Center,
-                false,
-                true,
-            );
-            let retry = Rect::center_size(pt(cx, cy + 102.0), 108.0, 32.0);
-            if button(ui, id_of("tor-retry"), retry, "Retry Tor", true) {
-                actions.push(AppAction::RetryTor);
+    let a = body_in;
+    let mut y = cy + 62.0 + rise(a);
+    match tor {
+        Some(s) if card => {
+            // Fold the finished checklist away at the end of the hold.
+            let fade = since_ready.map_or(1.0, |s| 1.0 - phase(s, READY_HOLD - 0.3, 0.3));
+            y = tor_card(ui, full, cx, y, s, a * fade, actions) + 12.0;
+            if since_ready.is_some() {
+                ui.request_animation();
             }
-            eye_y = cy + 148.0;
         }
-        Some(TorState::Ready { .. }) => {
-            ui.g.text_ex(
-                Rect::ltrb(full.l + 24.0, cy + 52.0, full.r - 24.0, cy + 72.0),
-                "Routed via Tor",
-                12.5,
-                theme::accent(),
-                Align::Center,
-                false,
-                true,
-            );
-            eye_y = cy + 98.0;
+        Some(_) => {
+            let a = a * since_ready.map_or(1.0, |s| phase(s, READY_HOLD, 0.3));
+            if a < 1.0 {
+                ui.request_animation();
+            }
+            note(ui, full, y, "Routed via Tor", theme::accent().mul_alpha(a));
+            y += 20.0;
         }
-        _ => {
+        None => {
             if let Some(proxy) = proxy_label {
-                let label = format!("Proxy \u{00B7} {proxy}");
-                ui.g.text_ex(
-                    Rect::ltrb(full.l + 24.0, cy + 52.0, full.r - 24.0, cy + 72.0),
-                    &label,
-                    12.5,
-                    theme::accent(),
-                    Align::Center,
-                    false,
-                    true,
-                );
-                eye_y = cy + 98.0;
+                note(ui, full, y, &format!("Proxy \u{00B7} {proxy}"), theme::accent().mul_alpha(a));
+                y += 20.0;
             }
         }
     }
 
-    // Eye button -> `terse://incognito`
-    let eye_c = pt(cx, eye_y);
+    // Eye button -> `terse://incognito`; glides when the content above it changes height.
+    let eye_c = pt(cx, ui.smooth(id_of("incog-eye-y"), y + 16.0, 12.0));
     let eye_rect = Rect::center_size(eye_c, 38.0, 38.0);
     let eid = id_of("incog-info-eye");
     let resp = ui.interact(eid, eye_rect);
     let (h, p) = ui.hover_press(eid, &resp);
-    ui.g.fill_circle(eye_c, 19.0, theme::card());
+    ui.g.fill_circle(eye_c, 19.0, theme::card().mul_alpha(a));
     if h > 0.0 {
-        ui.g.fill_circle(eye_c, 19.0, wash(h, p));
+        ui.g.fill_circle(eye_c, 19.0, wash(h, p).mul_alpha(a));
     }
     ui.g.stroke_circle(
         eye_c,
         19.0,
-        theme::card_border().lerp(theme::accent().mul_alpha(0.45), h),
+        theme::card_border().lerp(theme::accent().mul_alpha(0.45), h).mul_alpha(a),
         1.0,
     );
-    icons::eye(
-        &mut ui.g,
-        eye_c,
-        18.0,
-        theme::text_dim().lerp(theme::accent(), h),
-    );
+    icons::eye(&mut ui.g, eye_c, 18.0, theme::text_dim().lerp(theme::accent(), h).mul_alpha(a));
     ui.tooltip(eid, eye_rect, "Incognito details");
     if resp.clicked {
         actions.push(AppAction::Open(INCOGNITO_URL.to_string()));
@@ -274,19 +276,178 @@ pub fn render_incognito(
     ui.g.pop_clip();
 }
 
-fn draw_progress(ui: &mut Ui, cx: f32, y: f32, frac: f32, label: &str) {
-    let w = 260.0;
-    let bar = Rect::xywh(cx - w / 2.0, y, w, 5.0);
-    ui.g.fill_rect(bar, 2.5, theme::card());
-    let fill = Rect::xywh(bar.l, bar.t, (bar.w() * frac).max(8.0), bar.h());
-    ui.g.fill_rect(fill, 2.5, theme::accent());
+/// One centred line of accent text under the title (proxy in use, routed via Tor).
+fn note(ui: &mut Ui, full: Rect, y: f32, text: &str, col: Color) {
     ui.g.text_ex(
-        Rect::ltrb(cx - 240.0, y + 14.0, cx + 240.0, y + 34.0),
-        label,
+        Rect::ltrb(full.l + 24.0, y - 10.0, full.r - 24.0, y + 10.0),
+        text,
         12.5,
-        theme::text_dim(),
+        col,
         Align::Center,
         false,
         true,
     );
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum StepStatus {
+    Done,
+    Active,
+    Pending,
+    Failed,
+}
+
+/// Tor's startup as a checklist card (in the spirit of a deployment log): what it is doing, how
+/// long it has taken, one smooth bar for the whole startup, a row per phase with a status dot,
+/// and Tor's own progress message. Returns the bottom of what it drew.
+fn tor_card(ui: &mut Ui, full: Rect, cx: f32, top: f32, s: &TorSession, a: f32, actions: &mut Vec<AppAction>) -> f32 {
+    let ready = matches!(s.state, TorState::Ready { .. });
+    let failed = matches!(s.state, TorState::Failed(_));
+    let status = |step: TorStep| {
+        if ready || step < s.step {
+            StepStatus::Done
+        } else if step > s.step {
+            StepStatus::Pending
+        } else if failed {
+            StepStatus::Failed
+        } else {
+            StepStatus::Active
+        }
+    };
+
+    let mut rows: Vec<(String, String, StepStatus)> = Vec::with_capacity(3);
+    if s.fetched {
+        let meta = match &s.state {
+            TorState::Downloading { received, total } => match total {
+                Some(t) if *t > 0 => format!("{} / {}", format_bytes(*received), format_bytes(*t)),
+                _ => format_bytes(*received),
+            },
+            _ => String::new(),
+        };
+        rows.push((format!("Download Tor {TOR_VERSION}"), meta, status(TorStep::Download)));
+        let st = status(TorStep::Unpack);
+        let meta = if st == StepStatus::Done { "SHA-256 verified" } else { "" };
+        rows.push(("Verify and unpack".into(), meta.into(), st));
+    } else {
+        rows.push(("Tor runtime".into(), "On this device".into(), StepStatus::Done));
+    }
+    let meta = match &s.state {
+        TorState::Bootstrapping { pct, .. } if s.step == TorStep::Connect => format!("{pct}%"),
+        _ => String::new(),
+    };
+    rows.push(("Connect to the Tor network".into(), meta, status(TorStep::Connect)));
+
+    let (headline, detail, detail_col) = match &s.state {
+        TorState::Ready { .. } => ("Connected", "Pages in this window now go through Tor".to_string(), theme::text_dim()),
+        TorState::Failed(err) => ("Stopped", err.clone(), theme::danger()),
+        TorState::Downloading { .. } => ("Downloading", "One-time download, kept on this device".into(), theme::text_dim()),
+        TorState::Extracting => ("Verifying", "Checking the pinned SHA-256 digest".into(), theme::text_dim()),
+        TorState::Bootstrapping { summary, .. } => {
+            let head = if s.step == TorStep::Download { "Starting" } else { "Connecting" };
+            (head, summary.clone(), theme::text_dim())
+        }
+    };
+    let accent = if ready {
+        theme::success()
+    } else if failed {
+        theme::danger()
+    } else {
+        theme::accent()
+    };
+
+    // Panel.
+    let w = CARD_W.min(full.w() - 48.0);
+    let x = cx - w / 2.0;
+    let h = CARD_PAD + 20.0 + 12.0 + 4.0 + 10.0 + rows.len() as f32 * STEP_H + 6.0 + 18.0 + CARD_PAD;
+    let card = Rect::xywh(x, top, w, h);
+    ui.g.fill_rect(card, 12.0, theme::card().mul_alpha(a));
+    ui.g.stroke_rect(card, 12.0, theme::card_border().mul_alpha(a), 1.0);
+    let (l, r) = (card.l + CARD_PAD, card.r - CARD_PAD);
+    let mut y = card.t + CARD_PAD;
+
+    // Headline with a live status dot, elapsed time on the right.
+    let dot_c = pt(l + 4.0, y + 10.0);
+    if ready || failed {
+        ui.g.fill_circle(dot_c, 4.0, accent.mul_alpha(a));
+    } else {
+        pulse(ui, dot_c, accent, a);
+    }
+    ui.g.text_ex(Rect::ltrb(l + 16.0, y, r - 60.0, y + 20.0), headline, 13.5, theme::text().mul_alpha(a), Align::Left, true, true);
+    let elapsed = s.ready_at.unwrap_or_else(Instant::now).saturating_duration_since(s.started).as_secs();
+    if !failed {
+        let clock = format!("{}:{:02}", elapsed / 60, elapsed % 60);
+        ui.g.text_ex(Rect::ltrb(r - 60.0, y, r, y + 20.0), &clock, 12.5, theme::text_dim().mul_alpha(a), Align::Right, false, false);
+    }
+    y += 20.0 + 12.0;
+
+    // One bar for the whole startup, gliding between Tor's coarse progress updates.
+    let bar = Rect::xywh(l, y, r - l, 4.0);
+    ui.g.fill_rect(bar, 2.0, theme::text().mul_alpha(0.08 * a));
+    let v = ui.smooth(id_of(("tor-bar", s.started)), s.progress, 5.0);
+    let fill = Rect::xywh(bar.l, bar.t, (bar.w() * v).max(4.0), bar.h());
+    ui.g.fill_rect(fill, 2.0, accent.mul_alpha(a));
+    if !ready && !failed && fill.w() > 24.0 {
+        // A soft highlight sweeping along the filled part says "still working" between updates.
+        let band = 56.0;
+        let k = (ui.time % 1.8 / 1.8) as f32;
+        let bx = fill.l - band + (fill.w() + band) * k;
+        ui.g.push_clip(fill);
+        ui.g.fill_rect_gradient_h(
+            Rect::xywh(bx, fill.t, band, fill.h()),
+            &[(0.0, Color::WHITE.mul_alpha(0.0)), (0.5, Color::WHITE.mul_alpha(0.45 * a)), (1.0, Color::WHITE.mul_alpha(0.0))],
+        );
+        ui.g.pop_clip();
+    }
+    y += 4.0 + 10.0;
+
+    // Checklist.
+    for (label, meta, st) in &rows {
+        let c = pt(l + 4.0, y + STEP_H / 2.0);
+        match st {
+            StepStatus::Done => {
+                ui.g.fill_circle(c, 7.0, theme::success().mul_alpha(0.16 * a));
+                icons::check(&mut ui.g, c, 9.0, theme::success().mul_alpha(a));
+            }
+            StepStatus::Active => pulse(ui, c, theme::accent(), a),
+            StepStatus::Pending => ui.g.stroke_circle(c, 3.5, theme::text_faint().mul_alpha(a), 1.2),
+            StepStatus::Failed => {
+                ui.g.fill_circle(c, 7.0, theme::danger().mul_alpha(0.16 * a));
+                icons::close(&mut ui.g, c, 6.0, theme::danger().mul_alpha(a));
+            }
+        }
+        let text_col = if *st == StepStatus::Pending { theme::text_faint() } else { theme::text() };
+        let meta_w = if meta.is_empty() { 0.0 } else { ui.g.measure(meta, 12.0, false) + 12.0 };
+        let row = (y, y + STEP_H);
+        ui.g.text_ex(Rect::ltrb(l + 16.0, row.0, r - meta_w, row.1), label, 13.0, text_col.mul_alpha(a), Align::Left, false, true);
+        if !meta.is_empty() {
+            ui.g.text_ex(Rect::ltrb(r - meta_w, row.0, r, row.1), meta, 12.0, theme::text_dim().mul_alpha(a), Align::Right, false, false);
+        }
+        y += STEP_H;
+    }
+
+    // Tor's own words for what it is doing, or why it stopped.
+    y += 6.0;
+    ui.g.text_ex(Rect::ltrb(l, y, r, y + 18.0), &detail, 12.0, detail_col.mul_alpha(a), Align::Left, false, true);
+
+    if !ready && !failed {
+        // The pulse and the clock only need a modest frame rate.
+        ui.request_frame_after(Duration::from_millis(33));
+    }
+
+    let mut bottom = card.b;
+    if failed {
+        let retry = Rect::center_size(pt(cx, bottom + 30.0), 108.0, 32.0);
+        if button(ui, id_of("tor-retry"), retry, "Retry Tor", true) {
+            actions.push(AppAction::RetryTor);
+        }
+        bottom = retry.b;
+    }
+    bottom
+}
+
+/// Status dot for work in progress: a solid dot with a ring breathing out of it.
+fn pulse(ui: &mut Ui, c: Pt, col: Color, a: f32) {
+    let k = (ui.time % 1.4 / 1.4) as f32;
+    ui.g.fill_circle(c, 3.5 + 5.0 * ease_out(k), col.mul_alpha(0.4 * (1.0 - k) * a));
+    ui.g.fill_circle(c, 3.5, col.mul_alpha(a));
 }

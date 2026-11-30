@@ -198,6 +198,23 @@ impl Ui {
         out
     }
 
+    /// Glide a value toward `target` (any range) with exponential easing: fast at first, settling
+    /// softly. `rate` is how quickly it closes the gap (per second); frame-rate independent.
+    pub fn smooth(&mut self, id: u64, target: f32, rate: f32) -> f32 {
+        let (v, seen) = self.anims.entry(id).or_insert((target, 0));
+        *seen = self.frame;
+        let k = 1.0 - (-rate * self.dt).exp();
+        *v += (target - *v) * k;
+        if (target - *v).abs() < 0.0005 {
+            *v = target;
+        }
+        let out = *v;
+        if out != target {
+            self.animating = true;
+        }
+        out
+    }
+
     /// Smoothed hover and press amounts for a response.
     pub fn hover_press(&mut self, id: u64, r: &Resp) -> (f32, f32) {
         let h = self.anim(id ^ 0x1, (r.hovered || r.down) as u8 as f32, 0.14);
@@ -206,7 +223,8 @@ impl Ui {
     }
 }
 
-fn ease_out(t: f32) -> f32 {
+/// Cubic ease-out over 0..=1.
+pub fn ease_out(t: f32) -> f32 {
     1.0 - (1.0 - t).powi(3)
 }
 

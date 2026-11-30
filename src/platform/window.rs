@@ -4,7 +4,7 @@
 use std::cell::RefCell;
 use std::os::windows::process::CommandExt;
 use std::process::{Command, Stdio};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicIsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
@@ -16,8 +16,8 @@ use windows::Win32::Graphics::Dwm::{
     DwmSetWindowAttribute,
 };
 use windows::Win32::Graphics::Gdi::{
-    BeginPaint, DeleteObject, EndPaint, GetMonitorInfoW, HDC, HFONT,
-    InvalidateRect, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromWindow, PAINTSTRUCT,
+    BeginPaint, DeleteObject, EndPaint, GetMonitorInfoW, HDC, HFONT, InvalidateRect,
+    MONITOR_DEFAULTTONEAREST, MONITOR_DEFAULTTONULL, MONITORINFO, MonitorFromRect, MonitorFromWindow, PAINTSTRUCT,
     ScreenToClient, UpdateWindow, ValidateRect,
 };
 use windows::Win32::UI::Controls::{EM_SETSEL, MARGINS, WM_MOUSELEAVE};
@@ -34,7 +34,7 @@ use windows::Win32::UI::Shell::SetCurrentProcessExplicitAppUserModelID;
 use windows::Win32::UI::WindowsAndMessaging::*;
 use windows_core::{HSTRING, PCWSTR, w};
 
-use crate::app::actions::ContextMenuEntry;
+use crate::app::actions::{ContextMenuEntry, WindowPlacement};
 use crate::app::{AppAction, LaunchConfig, TerseApp, WinCmd};
 use crate::platform::gfx::{Gfx, Pt, pt};
 use crate::model::shortcuts;
@@ -263,7 +263,78 @@ unsafe fn load_app_icon(hinst: HINSTANCE, dpi: u32, big: bool) -> HICON {
 
 // ------------------------------------------------------------------- entry
 
-/// Launches a fresh Terse browser window (normal, Incognito, or Incognito with Tor), optionally opening `url`.
+/// This process's browser window, so windows spawned from it can open where it is.
+static WINDOW: AtomicIsize = AtomicIsize::new(0);
+
+/// Where a window opened from this one should go: the same monitor, maximized when this window
+/// is maximized or full screen, otherwise the same size nudged down and right (cascade).
+fn child_placement() -> Option<WindowPlacement> {
+    let hwnd = HWND(WINDOW.load(Ordering::Relaxed) as *mut _);
+    if hwnd.is_invalid() {
+        return None;
+    }
+    unsafe {
+        if IsIconic(hwnd).as_bool() {
+            return None;
+        }
+        let mut rc = RECT::default();
+        GetWindowRect(hwnd, &mut rc).ok()?;
+        let mut mi = MONITORINFO {
+            cbSize: size_of::<MONITORINFO>() as u32,
+            ..Default::default()
+        };
+        if !GetMonitorInfoW(MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST), &mut mi).as_bool() {
+            return None;
+        }
+        let work = mi.rcWork;
+        let (work_w, work_h) = (work.right - work.left, work.bottom - work.top);
+        let full_screen = rc == mi.rcMonitor;
+        if IsZoomed(hwnd).as_bool() || full_screen {
+            // Restored size: the window's own when it has one smaller than the screen.
+            let mut wp = WINDOWPLACEMENT {
+                length: size_of::<WINDOWPLACEMENT>() as u32,
+                ..Default::default()
+            };
+            let _ = GetWindowPlacement(hwnd, &mut wp);
+            let n = wp.rcNormalPosition;
+            let w = (n.right - n.left).clamp(200, work_w.max(200));
+            let h = (n.bottom - n.top).clamp(200, work_h.max(200));
+            return Some(WindowPlacement {
+                x: work.left + (work_w - w) / 2,
+                y: work.top + (work_h - h) / 2,
+                w,
+                h,
+                maximized: true,
+            });
+        }
+        let (w, h) = (rc.right - rc.left, rc.bottom - rc.top);
+        let step = (32 * GetDpiForWindow(hwnd) as i32) / 96;
+        Some(WindowPlacement {
+            x: (rc.left + step).min(work.right - w).max(work.left),
+            y: (rc.top + step).min(work.bottom - h).max(work.top),
+            w,
+            h,
+            maximized: false,
+        })
+    }
+}
+
+/// The placement to create this window with, if it still lands on a connected monitor.
+fn usable_placement(p: Option<WindowPlacement>) -> Option<WindowPlacement> {
+    p.filter(|p| {
+        let rc = RECT {
+            left: p.x,
+            top: p.y,
+            right: p.x + p.w,
+            bottom: p.y + p.h,
+        };
+        unsafe { !MonitorFromRect(&rc, MONITOR_DEFAULTTONULL).is_invalid() }
+    })
+}
+
+/// Launches a fresh Terse browser window (normal, Incognito, or Incognito with Tor), optionally
+/// opening `url`. It opens on this window's monitor, maximized if this window is maximized or
+/// full screen.
 pub fn spawn_window(incognito: bool, tor: bool, url: Option<&str>) {
     const CREATE_NEW_PROCESS_GROUP: u32 = 0x0000_0200;
     let Ok(exe) = std::env::current_exe() else {
@@ -274,6 +345,9 @@ pub fn spawn_window(incognito: bool, tor: bool, url: Option<&str>) {
         cmd.arg("--incognito").arg("--tor");
     } else if incognito {
         cmd.arg("--incognito");
+    }
+    if let Some(place) = child_placement() {
+        cmd.arg(place.to_arg());
     }
     if let Some(u) = url.map(str::trim).filter(|u| !u.is_empty()) {
         cmd.arg("--").arg(u);
@@ -332,6 +406,16 @@ pub fn run(rt: Handle, launch: LaunchConfig) -> i32 {
             w!("Terse")
         };
         let sys_scale = sys_dpi as f32 / 96.0;
+        let place = usable_placement(launch.window);
+        let (x, y, w, h) = match place {
+            Some(p) => (p.x, p.y, p.w, p.h),
+            None => (
+                CW_USEDEFAULT,
+                CW_USEDEFAULT,
+                (1280.0 * sys_scale) as i32,
+                (820.0 * sys_scale) as i32,
+            ),
+        };
         let Ok(hwnd) = CreateWindowExW(
             WINDOW_EX_STYLE(0),
             class,
@@ -343,10 +427,10 @@ pub fn run(rt: Handle, launch: LaunchConfig) -> i32 {
                 | WS_MAXIMIZEBOX
                 | WS_CLIPCHILDREN
                 | WS_CLIPSIBLINGS,
-            CW_USEDEFAULT,
-            CW_USEDEFAULT,
-            (1280.0 * sys_scale) as i32,
-            (820.0 * sys_scale) as i32,
+            x,
+            y,
+            w,
+            h,
             None,
             None,
             Some(hinst),
@@ -354,6 +438,7 @@ pub fn run(rt: Handle, launch: LaunchConfig) -> i32 {
         ) else {
             return 1;
         };
+        WINDOW.store(hwnd.0 as isize, Ordering::Relaxed);
 
         let dpi = GetDpiForWindow(hwnd);
         if dpi != sys_dpi {
@@ -407,7 +492,12 @@ pub fn run(rt: Handle, launch: LaunchConfig) -> i32 {
         // the window before Direct2D has drawn into it, so there is no white launch flash.
         with_shell(|s| s.sync_dwm_theme());
         set_cloak(hwnd, true);
-        let _ = ShowWindow(hwnd, SW_SHOWDEFAULT);
+        let show = if place.is_some_and(|p| p.maximized) {
+            SW_SHOWMAXIMIZED
+        } else {
+            SW_SHOWDEFAULT
+        };
+        let _ = ShowWindow(hwnd, show);
         let _ = UpdateWindow(hwnd);
         set_cloak(hwnd, false);
         invalidate(hwnd);

@@ -8,6 +8,7 @@ mod platform;
 mod ui;
 
 use crate::app::LaunchConfig;
+use crate::app::actions::WindowPlacement;
 
 /// Parses command-line arguments (`--incognito` / `-i` / `--private`, optional `--`, and an
 /// optional initial URL). Unknown flags before `--` are ignored to prevent flag injection.
@@ -38,6 +39,10 @@ where
             if s.eq_ignore_ascii_case("--tor") {
                 cfg.incognito = true;
                 cfg.tor = true;
+                continue;
+            }
+            if let Some(place) = WindowPlacement::parse(s) {
+                cfg.window = Some(place);
                 continue;
             }
             if s.starts_with('-') {
@@ -87,11 +92,13 @@ mod tests {
             incognito: true,
             tor: false,
             initial_url: None,
+            window: None,
         });
         assert_eq!(parse_launch_args(["--tor"]), LaunchConfig {
             incognito: true,
             tor: true,
             initial_url: None,
+            window: None,
         });
         assert_eq!(
             parse_launch_args(["--incognito", "--tor", "--", "http://example.onion"]),
@@ -99,6 +106,7 @@ mod tests {
                 incognito: true,
                 tor: true,
                 initial_url: Some("http://example.onion".into()),
+                window: None,
             }
         );
         assert_eq!(
@@ -107,6 +115,7 @@ mod tests {
                 incognito: true,
                 tor: false,
                 initial_url: Some("https://example.com".into()),
+                window: None,
             }
         );
         assert_eq!(
@@ -115,6 +124,7 @@ mod tests {
                 incognito: true,
                 tor: false,
                 initial_url: Some("https://example.com/a?b=1".into()),
+                window: None,
             }
         );
         assert_eq!(
@@ -123,6 +133,7 @@ mod tests {
                 incognito: true,
                 tor: false,
                 initial_url: Some("https://rust-lang.org".into()),
+                window: None,
             }
         );
         assert_eq!(
@@ -131,7 +142,28 @@ mod tests {
                 incognito: false,
                 tor: false,
                 initial_url: Some("https://example.com".into()),
+                window: None,
             }
         );
+    }
+
+    #[test]
+    fn parses_inherited_window_placement() {
+        let place = WindowPlacement {
+            x: -1920,
+            y: 0,
+            w: 1280,
+            h: 820,
+            maximized: true,
+        };
+        let cfg = parse_launch_args([place.to_arg().as_str(), "--tor"]);
+        assert_eq!(cfg.window, Some(place));
+        assert!(cfg.tor);
+        // Malformed or absurd placements are dropped, never half-applied.
+        for bad in ["--window=1,2,3", "--window=0,0,50,50,0", "--window=0,0,800,600,2", "--window=a,0,800,600,0"] {
+            assert_eq!(parse_launch_args([bad]).window, None, "{bad}");
+        }
+        // After `--` it is a URL, not a flag.
+        assert_eq!(parse_launch_args(["--", "--window=0,0,800,600,0"]).window, None);
     }
 }

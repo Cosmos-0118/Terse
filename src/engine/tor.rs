@@ -51,6 +51,14 @@ pub enum TorState {
     Failed(String),
 }
 
+/// The phase of Tor startup shown as one row of the connecting checklist.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub enum TorStep {
+    Download,
+    Unpack,
+    Connect,
+}
+
 #[derive(Debug, Clone)]
 enum TorEvent {
     Downloading { received: u64, total: Option<u64> },
@@ -92,6 +100,31 @@ pub struct TorSession {
     cookie_path: Option<PathBuf>,
     last_newnym: Option<Instant>,
     pub state: TorState,
+    /// The phase in progress, or the one that failed.
+    pub step: TorStep,
+    /// True when this session has to fetch the bundle before connecting.
+    pub fetched: bool,
+    /// Overall progress (0..=1) across download, unpack and bootstrap; kept on failure.
+    pub progress: f32,
+    /// When this session started (for the elapsed-time readout).
+    pub started: Instant,
+    /// When Tor reached `Ready`.
+    pub ready_at: Option<Instant>,
+}
+
+/// Maps a phase and its own progress (0..=1) onto one bar: when the bundle is fetched, the
+/// download takes the first half, unpacking a sliver and bootstrapping the rest; otherwise
+/// bootstrapping is the whole bar.
+fn overall_progress(fetched: bool, step: TorStep, frac: f32) -> f32 {
+    let frac = frac.clamp(0.0, 1.0);
+    if !fetched {
+        return if step == TorStep::Connect { frac } else { 0.0 };
+    }
+    match step {
+        TorStep::Download => frac * 0.5,
+        TorStep::Unpack => 0.55,
+        TorStep::Connect => 0.6 + frac * 0.4,
+    }
 }
 
 /// Where Terse stores the extracted Tor Expert Bundle (`<data_dir>/tor/bundle`).
@@ -127,6 +160,7 @@ impl TorSession {
         let cancel = Arc::new(AtomicBool::new(false));
         let child: Arc<Mutex<Option<RunningChild>>> = Arc::new(Mutex::new(None));
 
+        let fetched = !is_bundle_installed();
         let cancel_bg = Arc::clone(&cancel);
         let child_bg = Arc::clone(&child);
         rt.spawn(async move {
@@ -142,8 +176,13 @@ impl TorSession {
             last_newnym: None,
             state: TorState::Bootstrapping {
                 pct: 0,
-                summary: "Starting Tor...".into(),
+                summary: "Starting Tor".into(),
             },
+            step: if fetched { TorStep::Download } else { TorStep::Connect },
+            fetched,
+            progress: 0.0,
+            started: Instant::now(),
+            ready_at: None,
         }
     }
 
@@ -153,12 +192,20 @@ impl TorSession {
         while let Ok(ev) = self.rx.try_recv() {
             match ev {
                 TorEvent::Downloading { received, total } => {
+                    self.fetched = true;
+                    self.step = TorStep::Download;
+                    let frac = total.filter(|&t| t > 0).map_or(0.0, |t| received as f32 / t as f32);
+                    self.progress = overall_progress(true, TorStep::Download, frac);
                     self.state = TorState::Downloading { received, total };
                 }
                 TorEvent::Extracting => {
+                    self.step = TorStep::Unpack;
+                    self.progress = overall_progress(self.fetched, TorStep::Unpack, 0.0);
                     self.state = TorState::Extracting;
                 }
                 TorEvent::Bootstrapping { pct, summary } => {
+                    self.step = TorStep::Connect;
+                    self.progress = overall_progress(self.fetched, TorStep::Connect, pct as f32 / 100.0);
                     self.state = TorState::Bootstrapping { pct, summary };
                 }
                 TorEvent::Ready {
@@ -170,6 +217,9 @@ impl TorSession {
                     self.control_port = control_port;
                     self.cookie_path = cookie_path;
                     self.state = TorState::Ready { socks_port, managed };
+                    self.step = TorStep::Connect;
+                    self.progress = 1.0;
+                    self.ready_at = Some(Instant::now());
                     newly_ready = Some(socks_port);
                 }
                 TorEvent::Failed(msg) => {
@@ -771,6 +821,24 @@ pub fn sha256_hex(data: &[u8]) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn overall_progress_only_moves_forward_through_the_phases() {
+        // Fetching first: download, unpack and bootstrap share one bar, in order.
+        let fetched = [
+            overall_progress(true, TorStep::Download, 0.0),
+            overall_progress(true, TorStep::Download, 1.0),
+            overall_progress(true, TorStep::Unpack, 0.0),
+            overall_progress(true, TorStep::Connect, 0.0),
+            overall_progress(true, TorStep::Connect, 1.0),
+        ];
+        assert!(fetched.windows(2).all(|w| w[0] <= w[1]), "{fetched:?}");
+        assert_eq!(fetched[4], 1.0);
+        // Already installed: bootstrap is the whole bar, and stray values are clamped.
+        assert_eq!(overall_progress(false, TorStep::Connect, 0.5), 0.5);
+        assert_eq!(overall_progress(false, TorStep::Connect, 7.0), 1.0);
+        assert_eq!(overall_progress(true, TorStep::Download, -1.0), 0.0);
+    }
 
     #[test]
     fn sha256_matches_nist_vectors() {

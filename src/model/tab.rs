@@ -10,6 +10,8 @@ pub const BOOKMARKS_URL: &str = "terse://bookmarks";
 pub const INCOGNITO_URL: &str = "terse://incognito";
 /// Settings opened on Privacy and security (ad blocking and the activity log).
 pub const PRIVACY_URL: &str = "terse://settings/privacy";
+/// Settings opened on Blocked requests (what the shield stopped this session).
+pub const BLOCKED_URL: &str = "terse://settings/blocked";
 pub const EDITOR_URL: &str = "terse://editor";
 /// Settings opened on Customize (Start Page themes, effects, top-bar colours).
 pub const CUSTOMIZE_URL: &str = "terse://settings/customize";
@@ -37,7 +39,7 @@ impl Page {
     pub fn of(url: &str) -> Page {
         match url {
             "" | NEW_TAB_URL | "about:blank" => Page::NewTab,
-            SETTINGS_URL | PRIVACY_URL | DIAGNOSTICS_URL | CUSTOMIZE_URL => Page::Settings,
+            SETTINGS_URL | PRIVACY_URL | BLOCKED_URL | DIAGNOSTICS_URL | CUSTOMIZE_URL => Page::Settings,
             u if LEGACY_SETTINGS_URLS.contains(&u) => Page::Settings,
             HISTORY_URL => Page::History,
             DOWNLOADS_URL => Page::Downloads,
@@ -305,6 +307,7 @@ mod tests {
         assert_eq!(Page::of(BOOKMARKS_URL), Page::Bookmarks);
         assert_eq!(Page::of(INCOGNITO_URL), Page::Incognito);
         assert_eq!(Page::of(PRIVACY_URL), Page::Settings);
+        assert_eq!(Page::of(BLOCKED_URL), Page::Settings);
         assert_eq!(Page::of("terse://adblock"), Page::Settings);
         assert_eq!(Page::of(DIAGNOSTICS_URL), Page::Settings);
         assert_eq!(Page::of("terse://diagnostics"), Page::Settings);

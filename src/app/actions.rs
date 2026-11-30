@@ -9,6 +9,44 @@ pub struct LaunchConfig {
     pub incognito: bool,
     pub tor: bool,
     pub initial_url: Option<String>,
+    /// Where to open, inherited from the window that spawned this one.
+    pub window: Option<WindowPlacement>,
+}
+
+/// Screen rectangle (physical pixels) and state for a newly spawned window, so it opens on its
+/// opener's monitor and is maximized when the opener is maximized or full screen.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct WindowPlacement {
+    pub x: i32,
+    pub y: i32,
+    pub w: i32,
+    pub h: i32,
+    pub maximized: bool,
+}
+
+impl WindowPlacement {
+    const FLAG: &str = "--window=";
+
+    pub fn to_arg(self) -> String {
+        let Self { x, y, w, h, maximized } = self;
+        format!("{}{x},{y},{w},{h},{}", Self::FLAG, maximized as u8)
+    }
+
+    /// Parses `--window=x,y,w,h,maximized`; anything malformed is ignored.
+    pub fn parse(arg: &str) -> Option<Self> {
+        let mut it = arg.strip_prefix(Self::FLAG)?.split(',');
+        let mut num = || it.next()?.trim().parse::<i32>().ok();
+        let (x, y, w, h, max) = (num()?, num()?, num()?, num()?, num()?);
+        if it.next().is_some() || !(200..=32_000).contains(&w) || !(200..=32_000).contains(&h) {
+            return None;
+        }
+        let maximized = match max {
+            0 => false,
+            1 => true,
+            _ => return None,
+        };
+        Some(Self { x, y, w, h, maximized })
+    }
 }
 
 /// UI -> controller requests.

@@ -2073,7 +2073,6 @@ impl TerseApp {
                 });
             }
             Page::NewTab if self.incognito => {
-                let tor_state = self.tor.as_ref().map(|t| &t.state);
                 let proxy_label = if !self.tor_mode {
                     self.incognito_net.proxy.as_ref().map(ParsedProxy::display)
                 } else {
@@ -2082,7 +2081,7 @@ impl TerseApp {
                 newtab::render_incognito(
                     ui,
                     content,
-                    tor_state,
+                    self.tor.as_ref(),
                     proxy_label.as_deref(),
                     &mut actions,
                 );

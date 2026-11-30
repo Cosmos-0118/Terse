@@ -14,7 +14,7 @@ use super::omnibox::{display_url, host_of, looks_like_url, normalize_url, origin
 use super::session::Session;
 use super::settings::{AutocompleteSettings, SearchEngine, SiteShortcut};
 use super::tab::{
-    BOOKMARKS_URL, CUSTOMIZE_URL, DIAGNOSTICS_URL, DOWNLOADS_URL, EDITOR_URL, HISTORY_URL,
+    BLOCKED_URL, BOOKMARKS_URL, CUSTOMIZE_URL, DIAGNOSTICS_URL, DOWNLOADS_URL, EDITOR_URL, HISTORY_URL,
     INCOGNITO_URL, PRIVACY_URL, Page, SETTINGS_URL, Tab,
 };
 
@@ -359,6 +359,11 @@ const INTERNAL_PAGES: &[InternalPageSpec] = &[
         url: PRIVACY_URL,
         title: "Privacy and security",
         keywords: "terse://settings/privacy adblock shield",
+    },
+    InternalPageSpec {
+        url: BLOCKED_URL,
+        title: "Blocked requests",
+        keywords: "terse://settings/blocked blocked log trackers ads",
     },
     InternalPageSpec {
         url: CUSTOMIZE_URL,

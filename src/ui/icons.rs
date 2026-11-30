@@ -514,36 +514,83 @@ pub fn file_category(g: &mut Gfx, c: Pt, s: f32, col: Color, cat: crate::model::
     }
 }
 
-/// Incognito silhouette: fedora hat + glasses.
+/// Incognito mark as pixel art: a hat over a pair of glasses.
+const INCOGNITO_PX: [&str; 9] = [
+    "....#####....",
+    "...#######...",
+    "...#######...",
+    "...#######...",
+    "#############",
+    ".............",
+    ".####...####.",
+    ".#..#####..#.",
+    ".####...####.",
+];
+const INCOGNITO_COLS: usize = 13;
+/// Delay between successive diagonals of the reveal, and how long each pixel takes to land.
+const REVEAL_STAGGER: f32 = 0.022;
+const REVEAL_POP: f32 = 0.24;
+/// Seconds [`incognito_reveal`] takes from first pixel to last.
+pub const INCOGNITO_REVEAL_SECS: f32 =
+    (INCOGNITO_COLS + INCOGNITO_PX.len() - 2) as f32 * REVEAL_STAGGER + REVEAL_POP;
+
+/// Cell size and top-left corner of the incognito grid for size `s`, snapped to whole device
+/// pixels so every cell stays sharp at any display scale.
+fn incognito_grid(g: &Gfx, c: Pt, s: f32) -> (f32, Pt) {
+    let scale = g.scale.max(0.5);
+    let cell = (s * scale / INCOGNITO_COLS as f32).round().max(1.0) / scale;
+    let snap = |v: f32| (v * scale).round() / scale;
+    let w = cell * INCOGNITO_COLS as f32;
+    let h = cell * INCOGNITO_PX.len() as f32;
+    (cell, pt(snap(c.x - w / 2.0), snap(c.y - h / 2.0)))
+}
+
+/// Pixel incognito mark (hat and glasses), `s` wide. Each run of pixels is one rectangle.
 pub fn incognito(g: &mut Gfx, c: Pt, s: f32, col: Color) {
-    let w = (s * 0.1).clamp(1.4, 2.4);
-    // Brim
-    let brim_y = c.y - s * 0.03;
-    g.line(pt(c.x - s * 0.45, brim_y), pt(c.x + s * 0.45, brim_y), col, w);
-    // Hat crown
-    g.polyline(
-        &[
-            pt(c.x - s * 0.30, brim_y),
-            pt(c.x - s * 0.21, c.y - s * 0.38),
-            pt(c.x, c.y - s * 0.33),
-            pt(c.x + s * 0.21, c.y - s * 0.38),
-            pt(c.x + s * 0.30, brim_y),
-        ],
-        col,
-        w,
-    );
-    // Glasses lenses + bridge
-    let lens_y = c.y + s * 0.23;
-    let lens_dx = s * 0.21;
-    let lens_r = s * 0.145;
-    g.stroke_circle(pt(c.x - lens_dx, lens_y), lens_r, col, w);
-    g.stroke_circle(pt(c.x + lens_dx, lens_y), lens_r, col, w);
-    g.line(
-        pt(c.x - lens_dx + lens_r, lens_y - s * 0.02),
-        pt(c.x + lens_dx - lens_r, lens_y - s * 0.02),
-        col,
-        w,
-    );
+    let (cell, o) = incognito_grid(g, c, s);
+    for (row, line) in INCOGNITO_PX.iter().enumerate() {
+        let bytes = line.as_bytes();
+        let y = o.y + row as f32 * cell;
+        let mut i = 0;
+        while i < bytes.len() {
+            if bytes[i] != b'#' {
+                i += 1;
+                continue;
+            }
+            let start = i;
+            while i < bytes.len() && bytes[i] == b'#' {
+                i += 1;
+            }
+            g.fill_rect(Rect::ltrb(o.x + start as f32 * cell, y, o.x + i as f32 * cell, y + cell), 0.0, col);
+        }
+    }
+}
+
+/// The incognito mark assembling itself: pixels pop in along a top-left to bottom-right sweep,
+/// each overshooting slightly before settling. `t` is seconds since the reveal began; once it
+/// passes [`INCOGNITO_REVEAL_SECS`] this draws exactly what [`incognito`] does.
+pub fn incognito_reveal(g: &mut Gfx, c: Pt, s: f32, col: Color, t: f32) {
+    if t >= INCOGNITO_REVEAL_SECS {
+        return incognito(g, c, s, col);
+    }
+    let (cell, o) = incognito_grid(g, c, s);
+    for (row, line) in INCOGNITO_PX.iter().enumerate() {
+        for (x, b) in line.bytes().enumerate() {
+            if b != b'#' {
+                continue;
+            }
+            let k = ((t - (row + x) as f32 * REVEAL_STAGGER) / REVEAL_POP).clamp(0.0, 1.0);
+            if k <= 0.0 {
+                continue;
+            }
+            // Ease-out-back: grows a touch past full size, then settles.
+            let (c1, c3) = (1.4_f32, 2.4_f32);
+            let size = (1.0 + c3 * (k - 1.0).powi(3) + c1 * (k - 1.0).powi(2)) * cell;
+            let center = pt(o.x + (x as f32 + 0.5) * cell, o.y + (row as f32 + 0.5) * cell);
+            let alpha = (k * 2.0).min(1.0);
+            g.fill_rect(Rect::center_size(center, size, size), 0.0, col.mul_alpha(alpha));
+        }
+    }
 }
 
 /// Eye glyph (used to open Incognito details).

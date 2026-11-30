@@ -17,7 +17,7 @@ use crate::model::settings::{
 use crate::model::storage;
 use crate::model::themes::Wallpaper;
 use std::time::Instant;
-use crate::model::tab::{CUSTOMIZE_URL, DIAGNOSTICS_URL, PRIVACY_URL};
+use crate::model::tab::{BLOCKED_URL, CUSTOMIZE_URL, DIAGNOSTICS_URL, PRIVACY_URL};
 use crate::app::actions::AppAction;
 use crate::engine::favicon::FaviconCache;
 use crate::ui::widgets::{toggle, wash};
@@ -80,6 +80,8 @@ enum Section {
     Search,
     Appearance,
     Privacy,
+    /// What the shield stopped this session, on its own page so it can grow freely.
+    Blocked,
     Startup,
     NewTab,
     /// Start Page themes, the user's effects and top-bar colours.
@@ -100,13 +102,14 @@ enum Section {
 
 impl Section {
     /// Sidebar order; consecutive sections with the same [`Section::group`] share a heading.
-    const ALL: [Section; 13] = [
+    const ALL: [Section; 14] = [
         Section::Search,
         Section::Startup,
         Section::Appearance,
         Section::NewTab,
         Section::Customize,
         Section::Privacy,
+        Section::Blocked,
         Section::Bookmarks,
         Section::History,
         Section::Downloads,
@@ -120,6 +123,7 @@ impl Section {
             Section::Search => "Search engine",
             Section::Appearance => "Appearance",
             Section::Privacy => "Privacy and security",
+            Section::Blocked => "Blocked requests",
             Section::Startup => "On startup",
             Section::NewTab => "New tab page",
             Section::Customize => "Customize",
@@ -136,7 +140,8 @@ impl Section {
         match self {
             Section::Search => "Used for searches typed in the address bar and on the New Tab page.",
             Section::Appearance => "Choose how Terse looks and how websites are shown.",
-            Section::Privacy => "Block ads and trackers, control autofill and see what was stopped.",
+            Section::Privacy => "Block ads and trackers and control autofill.",
+            Section::Blocked => "What the shield stopped while you browsed this session.",
             Section::Startup => "Choose what Terse shows when it starts.",
             Section::NewTab => "Choose the sites shown on the New Tab page.",
             Section::Customize => "Make the New Tab page and the top bar your own.",
@@ -154,7 +159,11 @@ impl Section {
         match self {
             Section::Search | Section::Startup => "General",
             Section::Appearance | Section::NewTab | Section::Customize => "Look and feel",
-            Section::Privacy | Section::Bookmarks | Section::History | Section::Downloads => "Privacy and data",
+            Section::Privacy
+            | Section::Blocked
+            | Section::Bookmarks
+            | Section::History
+            | Section::Downloads => "Privacy and data",
             Section::System | Section::Diagnostics => "Advanced",
             Section::Shortcuts | Section::About => "Help",
         }
@@ -174,6 +183,7 @@ impl Section {
             Section::Search => icons::search(g, c, s, col),
             Section::Appearance => icons::palette(g, c, s, col),
             Section::Privacy => icons::shield(g, c, s, col, false),
+            Section::Blocked => icons::shield(g, c, s, col, true),
             Section::Startup => icons::power(g, c, s, col),
             Section::NewTab => icons::grid(g, c, s, col),
             Section::Customize => icons::pencil(g, c, s, col),
@@ -209,10 +219,11 @@ impl SettingsState {
         self.copied_at = Some(Instant::now());
     }
 
-    /// Show the section a deep link names (terse://settings/privacy, .../diagnostics), from the top.
+    /// Show the section a deep link names (terse://settings/privacy, .../blocked, .../diagnostics), from the top.
     pub fn deep_link(&mut self, url: &str) {
         self.section = match url {
             PRIVACY_URL => Section::Privacy,
+            BLOCKED_URL => Section::Blocked,
             DIAGNOSTICS_URL => Section::Diagnostics,
             CUSTOMIZE_URL => Section::Customize,
             _ => return,
@@ -366,7 +377,8 @@ pub fn render(
     match sec {
         Section::Search => search_section(ui, &mut c, &data, favicons, actions),
         Section::Appearance => appearance_section(ui, &mut c, &data, actions),
-        Section::Privacy => privacy_section(ui, &mut c, pane, state, &data, actions),
+        Section::Privacy => privacy_section(ui, &mut c, state, &data, actions),
+        Section::Blocked => activity_log(ui, &mut c, pane, state, &data, actions),
         Section::Startup => startup_section(ui, &mut c, &data, actions),
         Section::NewTab => newtab_section(ui, &mut c, &data, favicons, actions),
         Section::Customize => customize_section(ui, &mut c, state, &data, actions),
@@ -732,7 +744,6 @@ fn mini_window(g: &mut Gfx, a: Rect, p: &theme::Palette) {
 fn privacy_section(
     ui: &mut Ui,
     c: &mut Col,
-    pane: Rect,
     state: &mut SettingsState,
     data: &SettingsData<'_>,
     actions: &mut Vec<AppAction>,
@@ -1029,7 +1040,7 @@ fn privacy_section(
         row_text(ui, c.x + PAD_X, ob.l - 16.0, y, ROW_H, "Incognito with Tor", &tor_desc, theme::text_dim());
     }
 
-    activity_log(ui, c, pane, state, data, actions);
+    blocked_log_link(ui, c, state, data);
 }
 
 fn system_section(ui: &mut Ui, c: &mut Col, data: &SettingsData<'_>, actions: &mut Vec<AppAction>) {
@@ -1088,7 +1099,7 @@ fn activity_log(
     let log = data.log;
 
     // Heading, with the session total on the right.
-    let head = group(ui, c, "Blocked requests", "What the shield stopped while you browsed this session.");
+    let head = group(ui, c, "This session", "");
     let total = match data.blocked_total {
         0 => "Nothing stopped yet".to_string(),
         n => format!("{} stopped", thousands(n)),
@@ -1299,7 +1310,11 @@ fn diagnostics_section(
         );
     }
 
-    // Blocked requests are listed under Privacy and security.
+    blocked_log_link(ui, c, state, data);
+}
+
+/// A card that opens the Blocked requests section, with the size of this session's log.
+fn blocked_log_link(ui: &mut Ui, c: &mut Col, state: &mut SettingsState, data: &SettingsData<'_>) {
     group(ui, c, "Blocked requests", "");
     let card = list_card(ui, c, &[ROW_H], false);
     let y = card.rows[0];
@@ -1310,7 +1325,7 @@ fn diagnostics_section(
     };
     let (b, hit) = btn(ui, id_of("view-log"), c.right() - PAD_X, y + ROW_H / 2.0, "View log", Btn::Secondary, true);
     if hit {
-        state.section = Section::Privacy;
+        state.section = Section::Blocked;
         state.scroll = 0.0;
     }
     row_text(ui, c.x + PAD_X, b.l - 16.0, y, ROW_H, "Session log", &desc, theme::text_dim());

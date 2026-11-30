@@ -2,7 +2,7 @@
 
 use super::settings::SearchEngine;
 use super::tab::{
-    BOOKMARKS_URL, CUSTOMIZE_URL, DIAGNOSTICS_URL, DOWNLOADS_URL, EDITOR_URL, HISTORY_URL,
+    BLOCKED_URL, BOOKMARKS_URL, CUSTOMIZE_URL, DIAGNOSTICS_URL, DOWNLOADS_URL, EDITOR_URL, HISTORY_URL,
     INCOGNITO_URL, NEW_TAB_URL, PRIVACY_URL, SETTINGS_URL,
 };
 
@@ -24,8 +24,11 @@ pub fn resolve_input(raw: &str, engine: SearchEngine) -> Option<String> {
             return Some(DOWNLOADS_URL.to_string());
         }
         "terse://settings/privacy" | "chrome://settings/privacy" | "edge://settings/privacy" | "terse://adblock"
-        | "about:adblock" | "terse://blocked" => {
+        | "about:adblock" => {
             return Some(PRIVACY_URL.to_string());
+        }
+        "terse://settings/blocked" | "terse://blocked" => {
+            return Some(BLOCKED_URL.to_string());
         }
         "terse://settings/diagnostics" | "terse://diagnostics" | "about:diagnostics" => {
             return Some(DIAGNOSTICS_URL.to_string());
