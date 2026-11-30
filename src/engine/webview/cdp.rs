@@ -143,26 +143,46 @@ const AUTO_ATTACH: &str =
     r#"{"autoAttach":true,"waitForDebuggerOnStart":true,"flatten":true}"#;
 
 fn call(wv: &ICoreWebView2, session: &str, tab: u64, method: &'static str, params: &str) {
+    call_then(wv, session, tab, method, params, || {});
+}
+
+fn call_then(
+    wv: &ICoreWebView2,
+    session: &str,
+    tab: u64,
+    method: &'static str,
+    params: &str,
+    after: impl FnOnce() + 'static,
+) {
     let m = HSTRING::from(method);
     let p = HSTRING::from(params);
+    let mut after = Some(after);
     let done = CallDevToolsProtocolMethodCompletedHandler::create(Box::new(move |res, out| {
         if res.is_err() {
             telemetry::log!(tab, "CDP-ERR", format_args!("{method} failed: {out}"));
         }
+        if let Some(f) = after.take() {
+            f();
+        }
         Ok(())
     }));
-    unsafe {
+    let sent = unsafe {
         if session.is_empty() {
-            let _ = wv.CallDevToolsProtocolMethod(PCWSTR(m.as_ptr()), PCWSTR(p.as_ptr()), &done);
+            wv.CallDevToolsProtocolMethod(PCWSTR(m.as_ptr()), PCWSTR(p.as_ptr()), &done)
         } else if let Ok(wv11) = wv.cast::<ICoreWebView2_11>() {
             let s = HSTRING::from(session);
-            let _ = wv11.CallDevToolsProtocolMethodForSession(
+            wv11.CallDevToolsProtocolMethodForSession(
                 PCWSTR(s.as_ptr()),
                 PCWSTR(m.as_ptr()),
                 PCWSTR(p.as_ptr()),
                 &done,
-            );
+            )
+        } else {
+            return;
         }
+    };
+    if sent.is_err() {
+        telemetry::log!(tab, "CDP-ERR", format_args!("{method} dispatch failed"));
     }
 }
 
@@ -334,15 +354,16 @@ fn on_request_paused(wv: &ICoreWebView2, tab: u64, session: &str, v: &Value) {
     let Some(net) = net_for(tab) else { return proceed(wv) };
     let url = st(v, "/request/url");
     let rtype = st(v, "/resourceType");
-    // The page itself, and any other top-level document, is never blocked. (It must not be held
-    // either: WebView2 completes script registrations only while that request is running.)
+    // The page itself, internal schemes, and any top-level document are never blocked. (It must
+    // not be held either: WebView2 completes script registrations only while that request runs.)
     if rtype == "Preflight"
+        || (!url.starts_with("http://") && !url.starts_with("https://"))
         || (rtype == "Document" && !net.subframes.borrow().contains(st(v, "/frameId")))
     {
         return proceed(wv);
     }
     let page = net.source.borrow().clone();
-    if page.is_empty() {
+    if page.is_empty() || url == page {
         return proceed(wv);
     }
     let method = match st(v, "/request/method") {
@@ -498,17 +519,41 @@ fn on_event(wv: &ICoreWebView2, tab: u64, name: &str, session: &str, v: &Value, 
         "Target.attachedToTarget" => {
             let kind = st(v, "/targetInfo/type");
             let sid = st(v, "/sessionId");
+            let target_url = st(v, "/targetInfo/url");
             telemetry::log!(
                 tab,
                 "CDP-ATTACH",
                 format_args!(
                     "type={kind} target={} url={:?} opener={:?} from_session={ses}",
                     cut(st(v, "/targetInfo/targetId"), 8),
-                    cut(st(v, "/targetInfo/url"), 200),
+                    cut(target_url, 200),
                     cut(st(v, "/targetInfo/openerId"), 8)
                 ),
             );
             if sid.is_empty() {
+                return;
+            }
+            // Built-in browser targets (most notably Edge's PDF viewer extension / MimeHandlerView
+            // guest) must not have `Fetch.enable` or recursive `Target.setAutoAttach` enabled on
+            // them, or the PDF viewer stalls on a blank grey viewport. Resume and detach right away.
+            let is_pdf_subframe = kind == "iframe"
+                && net_for(tab).is_some_and(|n| {
+                    let src = n.source.borrow();
+                    !src.is_empty() && target_url == *src
+                });
+            if is_internal_target(kind, target_url) || is_pdf_subframe {
+                let wv2 = wv.clone();
+                let parent_session = session.to_string();
+                let child_sid = sid.to_string();
+                call_then(wv, sid, tab, "Runtime.runIfWaitingForDebugger", "{}", move || {
+                    call(
+                        &wv2,
+                        &parent_session,
+                        tab,
+                        "Target.detachFromTarget",
+                        &json!({ "sessionId": child_sid }).to_string(),
+                    );
+                });
                 return;
             }
             if let Some(net) = net_for(tab) {
@@ -787,4 +832,14 @@ fn on_event(wv: &ICoreWebView2, tab: u64, name: &str, session: &str, v: &Value, 
             telemetry::log!(tab, "CDP", format_args!("[{ses}] {name} {}", cut(&v.to_string(), 300)));
         }
     }
+}
+/// Targets owned by Chromium/Edge itself (PDF viewer extension, MimeHandlerView guest, internal
+/// pages) rather than web content. Attaching CDP `Fetch` / `AutoAttach` to them breaks rendering.
+fn is_internal_target(kind: &str, url: &str) -> bool {
+    matches!(kind, "webview" | "other" | "browser" | "background_page")
+        || url.starts_with("chrome-extension://")
+        || url.starts_with("extension://")
+        || url.starts_with("edge://")
+        || url.starts_with("chrome://")
+        || url.starts_with("devtools://")
 }

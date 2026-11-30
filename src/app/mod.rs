@@ -663,6 +663,7 @@ impl TerseApp {
             AppAction::ReloadStartPage => self.reload_start_page(),
             AppAction::OpenThemeFolder => self.open_theme_folder(),
             AppAction::OpenEffectsFolder => self.open_folder(crate::model::themes::effects_dir()),
+            AppAction::OpenLogsFolder => self.open_folder(crate::model::storage::logs_dir()),
             AppAction::ResetCustomization => self.reset_customization(),
             AppAction::DeleteTheme(id) => self.delete_theme(&id),
             AppAction::CopyAgentPrompt => self.copy_agent_prompt(),

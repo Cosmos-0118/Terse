@@ -69,6 +69,8 @@ pub enum AppAction {
     ReloadStartPage,
     OpenThemeFolder,
     OpenEffectsFolder,
+    /// Show the diagnostics log folder in Explorer.
+    OpenLogsFolder,
     /// Drop every Start Page and top-bar customization.
     ResetCustomization,
     /// Permanently delete a theme folder.

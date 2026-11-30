@@ -522,10 +522,11 @@ impl ControllerCtx {
                         let mut kind = COREWEBVIEW2_WEB_RESOURCE_CONTEXT_ALL;
                         let _ = args.ResourceContext(&mut kind);
                         let src = source.borrow();
-                        if kind == COREWEBVIEW2_WEB_RESOURCE_CONTEXT_DOCUMENT && uri == *src {
+                        if uri == *src {
                             // Hold the page's own document until its scriptlets are registered;
-                            // top-level navigations are never blocked here.
-                            if cosmetic.pending.get() > 0
+                            // top-level navigations and PDF self-fetches are never blocked here.
+                            if kind == COREWEBVIEW2_WEB_RESOURCE_CONTEXT_DOCUMENT
+                                && cosmetic.pending.get() > 0
                                 && let Ok(deferral) = args.GetDeferral()
                             {
                                 cosmetic.waiters.borrow_mut().push(deferral);
@@ -760,7 +761,12 @@ impl ControllerCtx {
                                     return Ok(());
                                 }
                                 if let Some(wv) = sender.as_ref() {
-                                    cosmetic.register(wv, shield.cosmetic_page(&uri, false));
+                                    let page_cosmetic = if is_pdf_url(&uri) {
+                                        None
+                                    } else {
+                                        shield.cosmetic_page(&uri, false)
+                                    };
+                                    cosmetic.register(wv, page_cosmetic);
                                 }
                                 *source.borrow_mut() = uri;
                             }
@@ -1191,4 +1197,9 @@ pub(super) fn resource_type(ctx: COREWEBVIEW2_WEB_RESOURCE_CONTEXT) -> &'static 
         COREWEBVIEW2_WEB_RESOURCE_CONTEXT_OTHER => "other",
         _ => "other",
     }
+}
+fn is_pdf_url(uri: &str) -> bool {
+    url::Url::parse(uri)
+        .ok()
+        .is_some_and(|u| u.path().to_ascii_lowercase().ends_with(".pdf"))
 }

@@ -5,9 +5,12 @@
 //  - rate-limits alert/confirm/prompt loops that lock a tab.
 (function () {
     'use strict';
+    // Never run in internal browser/extension frames or Chromium's synthetic PDF viewer document.
+    if (!/^https?:$/i.test(location.protocol) || document.contentType === 'application/pdf') {
+        return;
+    }
     var wv = window.chrome && window.chrome.webview;
     function active() {
-        return !!(navigator.userActivation && navigator.userActivation.isActive);
     }
 
     // Temporary telemetry: the host swaps this for true when it writes telemetry.log.
@@ -213,9 +216,9 @@
         var whyNotGlass = function (el) {
             try {
                 if (!el || el.nodeType !== 1 || el === document.body || el === document.documentElement) { return 'root'; }
+                if (VISUAL[String(el.tagName).toUpperCase()]) { return 'visual:' + el.tagName; }
                 var cs = getComputedStyle(el);
                 if (cs.position !== 'fixed' && cs.position !== 'absolute') { return 'position=' + cs.position; }
-                if (cs.display === 'none' || cs.visibility === 'hidden') { return 'hidden'; }
                 if (cs.pointerEvents === 'none') { return 'pointer-events:none'; }
                 var r = el.getBoundingClientRect();
                 if (r.width < innerWidth * 0.5 || r.height < innerHeight * 0.5) { return 'small ' + Math.round(r.width) + 'x' + Math.round(r.height); }

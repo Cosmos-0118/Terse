@@ -1,8 +1,9 @@
 //! Settings page (terse://settings), drawn natively in the tab's content area.
 //!
-//! Laid out like modern browser / SaaS settings: a fixed sidebar of categories on the left
-//! (collapsing to an icon rail when the window is narrow) and the selected category in a
-//! centred, scrollable column on the right.
+//! Modelled on the settings screens of Vercel, Linear and GitHub: a quiet sidebar of grouped
+//! categories on the left (an icon rail when the window is narrow) and, on the right, a centred
+//! column with a page header and titled groups. Each group is a bordered card of rows (label on
+//! the left, control on the right), optionally closed by a tinted footer with a note and actions.
 
 use super::kit;
 use crate::platform::gfx::{Align, Color, Gfx, Pt, Rect, pt};
@@ -16,8 +17,8 @@ use std::time::Instant;
 use crate::model::tab::{CUSTOMIZE_URL, DIAGNOSTICS_URL, PRIVACY_URL};
 use crate::app::actions::AppAction;
 use crate::engine::favicon::FaviconCache;
-use crate::ui::widgets::{button, toggle, wash};
-use crate::ui::{Ui, icons, id_of, theme};
+use crate::ui::widgets::{toggle, wash};
+use crate::ui::{Resp, Ui, icons, id_of, theme};
 
 #[derive(Debug, Clone, Default)]
 pub enum FilterStatus {
@@ -46,7 +47,7 @@ pub struct SettingsData<'a> {
     pub top_site_count: usize,
     /// Waiting for the user to type a site to pin in the address bar.
     pub adding_shortcut: bool,
-    /// What the shield stopped this session (Privacy and security > Activity).
+    /// What the shield stopped this session (Privacy and security > Blocked requests).
     pub log: &'a BlockLog,
     /// Local UTC offset in seconds.
     pub offset: i64,
@@ -86,13 +87,14 @@ enum Section {
 }
 
 impl Section {
+    /// Sidebar order; consecutive sections with the same [`Section::group`] share a heading.
     const ALL: [Section; 12] = [
         Section::Search,
-        Section::Appearance,
-        Section::Privacy,
         Section::Startup,
+        Section::Appearance,
         Section::NewTab,
         Section::Customize,
+        Section::Privacy,
         Section::History,
         Section::Downloads,
         Section::System,
@@ -119,12 +121,12 @@ impl Section {
     fn blurb(self) -> &'static str {
         match self {
             Section::Search => "Used for searches typed in the address bar and on the New Tab page.",
-            Section::Appearance => "Pick a colour theme for Terse and how websites are shown.",
-            Section::Privacy => "Block ads and trackers, and see what was stopped.",
+            Section::Appearance => "Choose how Terse looks and how websites are shown.",
+            Section::Privacy => "Block ads and trackers, control autofill and see what was stopped.",
             Section::Startup => "Choose what Terse shows when it starts.",
             Section::NewTab => "Choose the sites shown on the New Tab page.",
             Section::Customize => "Make the New Tab page and the top bar your own.",
-            Section::System => "Optional engine features. Off by default; changes apply after you restart Terse.",
+            Section::System => "Optional engine features. All are off by default.",
             Section::Diagnostics => "Off by default. While a switch is off, nothing is measured, collected or written.",
             Section::History => "",
             Section::Downloads => "",
@@ -132,9 +134,15 @@ impl Section {
             Section::About => "A small browser built for speed and quiet.",
         }
     }
-    /// First item of a new sidebar group (a divider is drawn above it).
-    fn starts_group(self) -> bool {
-        matches!(self, Section::Shortcuts | Section::About)
+    /// Sidebar heading the section is listed under.
+    fn group(self) -> &'static str {
+        match self {
+            Section::Search | Section::Startup => "General",
+            Section::Appearance | Section::NewTab | Section::Customize => "Look and feel",
+            Section::Privacy | Section::History | Section::Downloads => "Privacy and data",
+            Section::System | Section::Diagnostics => "Advanced",
+            Section::Shortcuts | Section::About => "Help",
+        }
     }
 
     /// Sidebar entries that open their own tab instead of showing a pane here.
@@ -145,8 +153,7 @@ impl Section {
             _ => None,
         }
     }
-    fn icon(self, g: &mut Gfx, c: Pt, col: Color) {
-        let s = 18.0;
+    fn icon(self, g: &mut Gfx, c: Pt, s: f32, col: Color) {
         match self {
             Section::Search => icons::search(g, c, s, col),
             Section::Appearance => icons::palette(g, c, s, col),
@@ -174,8 +181,8 @@ pub struct SettingsState {
     log_filter: Option<BlockKind>,
     /// Resolved the first time Diagnostics is shown, not on every frame.
     logs_dir: Option<String>,
-    /// Customize: theme whose Delete button asked to be confirmed, and when.
-    confirm_delete: Option<(String, Instant)>,
+    /// Destructive button that asked to be confirmed (by key), and when.
+    confirm: Option<(String, Instant)>,
     /// Customize: when the agent prompt was last copied ("Copied!" feedback).
     copied_at: Option<Instant>,
 }
@@ -197,36 +204,70 @@ impl SettingsState {
     }
 }
 
-/// (action, alternatives); each alternative is a key combination drawn as keycaps.
-const SHORTCUTS: &[(&str, &[&[&str]])] = &[
-    ("New tab", &[&["Ctrl", "T"]]),
-    ("Close tab", &[&["Ctrl", "W"]]),
-    ("Reopen closed tab", &[&["Ctrl", "Shift", "T"]]),
-    ("Focus address bar", &[&["Ctrl", "L"], &["F6"]]),
-    ("Next tab", &[&["Ctrl", "Tab"]]),
-    ("Previous tab", &[&["Ctrl", "Shift", "Tab"]]),
-    ("Go to tab 1–9", &[&["Ctrl", "1–9"]]),
-    ("Reload", &[&["Ctrl", "R"], &["F5"]]),
-    ("Back", &[&["Alt", "←"]]),
-    ("Forward", &[&["Alt", "→"]]),
-    ("Find in page", &[&["Ctrl", "F"]]),
-    ("Zoom in / out", &[&["Ctrl", "+"], &["Ctrl", "−"]]),
-    ("Full screen", &[&["F11"]]),
-    ("History", &[&["Ctrl", "H"]]),
-    ("Downloads", &[&["Ctrl", "J"]]),
-    ("Developer tools", &[&["F12"]]),
+/// A key combination: its keys, drawn as keycaps.
+type Combo = &'static [&'static str];
+
+/// An action and the key combinations that trigger it.
+type Shortcut = (&'static str, &'static [Combo]);
+
+/// Shortcut groups: (heading, shortcuts).
+const SHORTCUTS: &[(&str, &[Shortcut])] = &[
+    (
+        "Tabs",
+        &[
+            ("New tab", &[&["Ctrl", "T"]]),
+            ("Close tab", &[&["Ctrl", "W"]]),
+            ("Reopen closed tab", &[&["Ctrl", "Shift", "T"]]),
+            ("Next tab", &[&["Ctrl", "Tab"]]),
+            ("Previous tab", &[&["Ctrl", "Shift", "Tab"]]),
+            ("Go to tab 1–9", &[&["Ctrl", "1–9"]]),
+        ],
+    ),
+    (
+        "Navigation",
+        &[
+            ("Focus address bar", &[&["Ctrl", "L"], &["F6"]]),
+            ("Back", &[&["Alt", "←"]]),
+            ("Forward", &[&["Alt", "→"]]),
+            ("Reload", &[&["Ctrl", "R"], &["F5"]]),
+        ],
+    ),
+    (
+        "Page",
+        &[
+            ("Find in page", &[&["Ctrl", "F"]]),
+            ("Zoom in / out", &[&["Ctrl", "+"], &["Ctrl", "−"]]),
+            ("Full screen", &[&["F11"]]),
+        ],
+    ),
+    (
+        "Browser",
+        &[
+            ("History", &[&["Ctrl", "H"]]),
+            ("Downloads", &[&["Ctrl", "J"]]),
+            ("Developer tools", &[&["F12"]]),
+        ],
+    ),
 ];
 
-const SIDEBAR_W: f32 = 260.0;
-const RAIL_W: f32 = 68.0;
+const SIDEBAR_W: f32 = 240.0;
+const RAIL_W: f32 = 64.0;
 /// Below this content width the sidebar collapses to an icon rail.
 const COMPACT_BELOW: f32 = 800.0;
-const NAV_H: f32 = 40.0;
+const NAV_H: f32 = 32.0;
+const RAIL_ITEM: f32 = 36.0;
 const CONTENT_MAX: f32 = 720.0;
-const TOP_PAD: f32 = 36.0;
+const TOP_PAD: f32 = 40.0;
+/// Row with a title and a description.
 const ROW_H: f32 = 64.0;
+/// Row with a title only.
+const ROW_H_SM: f32 = 48.0;
+const FOOTER_H: f32 = 52.0;
 const PAD_X: f32 = 20.0;
-const RADIUS: f32 = 12.0;
+const RADIUS: f32 = 10.0;
+/// Space between one group's card and the next group's heading.
+const GROUP_GAP: f32 = 40.0;
+const BTN_H: f32 = 32.0;
 
 // Activity log table.
 const LOG_HEAD_H: f32 = 36.0;
@@ -237,11 +278,16 @@ const PAGE_W: f32 = 168.0;
 /// Below this column width the "Page" column is dropped.
 const PAGE_MIN_W: f32 = 600.0;
 
+const CONFIRM_FOR: std::time::Duration = std::time::Duration::from_secs(4);
+const FEEDBACK_FOR: std::time::Duration = std::time::Duration::from_secs(3);
+
 /// Left edge, width and running y of the content column.
 struct Col {
     x: f32,
     w: f32,
     y: f32,
+    /// Nothing has been placed below the page header yet (no gap above the first group).
+    first: bool,
 }
 
 impl Col {
@@ -274,21 +320,22 @@ pub fn render(
     }
     let max_scroll = (state.content_h - pane.h()).max(0.0);
     state.scroll = (state.scroll + ui.input.wheel).clamp(0.0, max_scroll);
+    if state.confirm.as_ref().is_some_and(|(_, at)| at.elapsed() >= CONFIRM_FOR) {
+        state.confirm = None;
+    }
 
-    let col_w = (pane.w() - 64.0).clamp(280.0, CONTENT_MAX);
+    let col_w = (pane.w() - 80.0).clamp(280.0, CONTENT_MAX);
     let mut c = Col {
         x: pane.l + ((pane.w() - col_w) / 2.0).max(16.0),
         w: col_w,
         y: pane.t + TOP_PAD - state.scroll,
+        first: true,
     };
     let top = c.y;
 
     ui.g.push_clip(pane);
     let sec = state.section;
-    ui.g.text_ex(Rect::xywh(c.x, c.y, c.w, 34.0), sec.title(), 24.0, theme::text(), Align::Left, true, true);
-    c.y += 34.0 + 2.0;
-    ui.g.text_ex(Rect::xywh(c.x, c.y, c.w, 20.0), sec.blurb(), 13.5, theme::text_dim(), Align::Left, false, true);
-    c.y += 20.0 + 24.0;
+    page_header(ui, &mut c, sec.title(), sec.blurb());
 
     match sec {
         Section::Search => search_section(ui, &mut c, &data, favicons, actions),
@@ -319,30 +366,37 @@ pub fn render(
 // ------------------------------------------------------------------ sidebar
 
 fn sidebar(ui: &mut Ui, side: Rect, state: &mut SettingsState, compact: bool, actions: &mut Vec<AppAction>) {
-    let logo_x = if compact { side.l + (side.w() - 36.0) / 2.0 } else { side.l + 24.0 };
-    let logo = Rect::xywh(logo_x, side.t + 20.0, 36.0, 36.0);
-    icons::gear(&mut ui.g, logo.center(), 24.0, theme::accent());
-    if !compact {
-        ui.g.text_ex(
-            Rect::ltrb(logo.r + 12.0, logo.t, side.r - 16.0, logo.b),
-            "Settings",
-            20.0,
-            theme::text(),
-            Align::Left,
-            true,
-            true,
-        );
+    if compact {
+        icons::gear(&mut ui.g, pt(side.center().x, side.t + 38.0), 20.0, theme::text());
+    } else {
+        let head = Rect::xywh(side.l + 24.0, side.t + 24.0, side.w() - 48.0, 28.0);
+        ui.g.text_ex(head, "Settings", 18.0, theme::text(), Align::Left, true, true);
     }
 
-    let mut y = logo.b + 24.0;
+    let mut y = side.t + 72.0;
+    let mut last_group = "";
     for sec in Section::ALL {
-        if sec.starts_group() {
-            let ly = (y + 8.0).round() + 0.5;
-            ui.g.line(pt(side.l + 16.0, ly), pt(side.r - 16.0, ly), theme::divider(), 1.0);
-            y += 17.0;
+        let group = sec.group();
+        if group != last_group {
+            if compact {
+                if !last_group.is_empty() {
+                    let ly = (y + 5.0).round() + 0.5;
+                    ui.g.line(pt(side.l + 18.0, ly), pt(side.r - 18.0, ly), theme::divider(), 1.0);
+                    y += 11.0;
+                }
+            } else {
+                if !last_group.is_empty() {
+                    y += 14.0;
+                }
+                let label = Rect::xywh(side.l + 24.0, y, side.w() - 48.0, 22.0);
+                ui.g.text_ex(label, group, 12.0, theme::text_faint(), Align::Left, true, true);
+                y += 26.0;
+            }
+            last_group = group;
         }
+
         let r = if compact {
-            Rect::xywh(side.l + (side.w() - 44.0) / 2.0, y, 44.0, NAV_H)
+            Rect::xywh(side.l + (side.w() - RAIL_ITEM) / 2.0, y, RAIL_ITEM, RAIL_ITEM)
         } else {
             Rect::xywh(side.l + 12.0, y, side.w() - 24.0, NAV_H)
         };
@@ -351,17 +405,22 @@ fn sidebar(ui: &mut Ui, side: Rect, state: &mut SettingsState, compact: bool, ac
         let (h, p) = ui.hover_press(id, &resp);
         let on = state.section == sec;
         if on {
-            ui.g.fill_rect(r, 10.0, theme::selected());
+            ui.g.fill_rect(r, 6.0, theme::text().mul_alpha(0.08));
+            if !compact {
+                ui.g.fill_rect(Rect::xywh(r.l, r.t + 8.0, 3.0, r.h() - 16.0), 1.5, theme::accent());
+            }
         } else if h > 0.0 {
-            ui.g.fill_rect(r, 10.0, wash(h, p));
+            ui.g.fill_rect(r, 6.0, wash(h, p));
         }
-        let col = if on { theme::accent() } else { theme::icon().lerp(theme::text(), h) };
+        let col = if on { theme::text() } else { theme::text_dim().lerp(theme::text(), h) };
         let icon_at = if compact { r.center() } else { pt(r.l + 22.0, r.center().y) };
-        sec.icon(&mut ui.g, icon_at, col);
+        sec.icon(&mut ui.g, icon_at, 16.0, col);
         if !compact {
-            let text_col = if on { theme::accent() } else { theme::text() };
-            let label = Rect::ltrb(r.l + 44.0, r.t, r.r - 8.0, r.b);
-            ui.g.text_ex(label, sec.title(), 13.5, text_col, Align::Left, on, true);
+            let label = Rect::ltrb(r.l + 42.0, r.t, r.r - 28.0, r.b);
+            ui.g.text_ex(label, sec.title(), 13.5, col, Align::Left, on, true);
+            if sec.opens_tab().is_some() {
+                external_arrow(&mut ui.g, pt(r.r - 16.0, r.center().y), theme::text_faint().lerp(theme::text_dim(), h));
+            }
         }
         if resp.clicked && let Some(action) = sec.opens_tab() {
             actions.push(action);
@@ -369,11 +428,18 @@ fn sidebar(ui: &mut Ui, side: Rect, state: &mut SettingsState, compact: bool, ac
             state.section = sec;
             state.scroll = 0.0;
         }
-        y += NAV_H + 4.0;
+        y += (if compact { RAIL_ITEM } else { NAV_H }) + 2.0;
     }
 
     let x = side.r.round() - 0.5;
     ui.g.line(pt(x, side.t), pt(x, side.b), theme::divider(), 1.0);
+}
+
+/// Small "opens elsewhere" arrow (↗).
+fn external_arrow(g: &mut Gfx, c: Pt, col: Color) {
+    let k = 3.5;
+    g.line(pt(c.x - k, c.y + k), pt(c.x + k, c.y - k), col, 1.3);
+    g.polyline(&[pt(c.x - k + 1.0, c.y - k), pt(c.x + k, c.y - k), pt(c.x + k, c.y + k - 1.0)], col, 1.3);
 }
 
 // ----------------------------------------------------------------- sections
@@ -385,14 +451,11 @@ fn search_section(
     favicons: &mut FaviconCache,
     actions: &mut Vec<AppAction>,
 ) {
-    let h = 56.0;
     let engines = SearchEngine::ALL;
-    card(ui, c, engines.len() as f32 * h);
+    let card = list_card(ui, c, &vec![ROW_H; engines.len()], false);
     for (i, e) in engines.into_iter().enumerate() {
-        let row = Rect::xywh(c.x, c.y + i as f32 * h, c.w, h);
-        if i > 0 {
-            divider(ui, c, row.t);
-        }
+        let y = card.rows[i];
+        let row = Rect::xywh(c.x, y, c.w, ROW_H);
         let on = e == data.settings.search_engine;
         if choice_row(ui, id_of(("engine", i)), row, on) && !on {
             actions.push(AppAction::SetSearchEngine(e));
@@ -411,74 +474,110 @@ fn search_section(
             }
             None => icons::letter_badge(&mut ui.g, logo_c, 28.0, e.name()),
         }
-        let l = c.x + PAD_X + 42.0;
-        row_text(ui, l, c.right() - PAD_X - 40.0, row.t, h, e.name(), e.domain(), theme::text_dim());
+        let l = c.x + PAD_X + 44.0;
+        row_text(ui, l, c.right() - PAD_X - 40.0, y, ROW_H, e.name(), e.domain(), theme::text_dim());
+        if on {
+            title_badge(ui, l, y, ROW_H, e.name(), true, "Default", theme::accent());
+        }
     }
-    c.y += engines.len() as f32 * h;
 }
 
 fn appearance_section(ui: &mut Ui, c: &mut Col, data: &SettingsData<'_>, actions: &mut Vec<AppAction>) {
-    let h = 56.0;
+    group(ui, c, "Theme", "Colours for the tab strip, the toolbar and Terse's own pages.");
     let themes = ThemeId::ALL;
-    card(ui, c, themes.len() as f32 * h);
+    let cols = if c.w >= 560.0 { 3 } else { 2 };
+    let gap = 12.0;
+    let tile_w = ((c.w - gap * (cols as f32 - 1.0)) / cols as f32).floor();
+    let preview_h = (tile_w * 0.56).round();
+    let tile_h = preview_h + 44.0;
     for (i, t) in themes.into_iter().enumerate() {
-        let row = Rect::xywh(c.x, c.y + i as f32 * h, c.w, h);
-        if i > 0 {
-            divider(ui, c, row.t);
-        }
+        let (cx, cy) = ((i % cols) as f32, (i / cols) as f32);
+        let r = Rect::xywh(c.x + cx * (tile_w + gap), c.y + cy * (tile_h + gap), tile_w, tile_h);
         let on = t == data.settings.theme;
-        if choice_row(ui, id_of(("theme", i)), row, on) && !on {
+        if theme_tile(ui, id_of(("theme", i)), r, preview_h, t, on) && !on {
             actions.push(AppAction::SetTheme(t));
         }
-        swatch(ui, Rect::xywh(c.x + PAD_X, row.t + (h - 30.0) / 2.0, 46.0, 30.0), theme::preview(t));
-        let desc = match t {
-            ThemeId::System => "Match Windows light or dark mode",
-            ThemeId::Light => "Bright, like Chrome and Edge",
-            ThemeId::Dark => "Neutral dark, like Chrome and Edge",
-            ThemeId::CatppuccinMocha => "Soft pastel on deep purple-grey",
-            ThemeId::Nord => "Cool, muted arctic blues",
-            ThemeId::TokyoNight => "Deep blue with neon accents",
-            ThemeId::Gruvbox => "Warm retro browns and amber",
-            ThemeId::RosePine => "Quiet, low-contrast rose and iris",
-            ThemeId::Dracula => "High-contrast purple and pink",
-        };
-        row_text(ui, c.x + PAD_X + 60.0, c.right() - PAD_X - 40.0, row.t, h, t.name(), desc, theme::text_dim());
     }
-    c.y += themes.len() as f32 * h;
+    c.y += themes.len().div_ceil(cols) as f32 * (tile_h + gap) - gap;
 
-    group_label(ui, c, "Websites");
-    let on = data.settings.force_dark_pages;
-    let card_y = c.y;
-    card(ui, c, ROW_H);
-    row_text(
+    group(ui, c, "Websites", "");
+    let s = data.settings;
+    let card = list_card(ui, c, &[ROW_H], false);
+    switch_row(
         ui,
-        c.x + PAD_X,
-        c.right() - PAD_X - 56.0,
-        card_y,
-        ROW_H,
-        "Darken websites",
-        "Render sites that have no dark theme of their own in dark colours",
-        theme::text_dim(),
+        c,
+        card.rows[0],
+        &Switch {
+            title: "Darken websites",
+            desc: "Show sites that have no dark theme of their own in dark colours",
+            id: "force-dark-toggle",
+            on: s.force_dark_pages,
+            action: AppAction::SetForceDarkPages(!s.force_dark_pages),
+            badge: None,
+        },
+        actions,
     );
-    if toggle(
-        ui,
-        id_of("force-dark-toggle"),
-        pt(c.right() - PAD_X - 36.0, card_y + (ROW_H - 20.0) / 2.0),
-        on,
-    ) {
-        actions.push(AppAction::SetForceDarkPages(!on));
-    }
-    c.y += ROW_H;
 }
 
-/// Miniature browser window painted in a theme's colours.
-fn swatch(ui: &mut Ui, r: Rect, p: &theme::Palette) {
-    ui.g.fill_rect(r, 6.0, p.frame);
-    let body = Rect::ltrb(r.l + 3.0, r.t + 9.0, r.r - 3.0, r.b - 3.0);
-    ui.g.fill_rect(body, 3.0, p.page);
-    ui.g.fill_rect(Rect::ltrb(body.l, body.t, body.r, body.t + 6.0), 0.0, p.toolbar);
-    ui.g.fill_circle(pt(body.r - 7.0, body.b - 6.0), 3.0, p.accent);
-    ui.g.stroke_rect(r, 6.0, p.border, 1.0);
+/// A selectable theme card: a miniature browser window in the theme's colours over its name.
+fn theme_tile(ui: &mut Ui, id: u64, r: Rect, preview_h: f32, t: ThemeId, on: bool) -> bool {
+    let resp = ui.interact(id, r);
+    let (h, p) = ui.hover_press(id, &resp);
+    let sel = ui.anim(id ^ 0x3, on as u8 as f32, 0.12);
+
+    ui.g.fill_rect(r, RADIUS, theme::card());
+    let preview = Rect::ltrb(r.l + 1.0, r.t + 1.0, r.r - 1.0, r.t + preview_h);
+    if t == ThemeId::System {
+        // Half light, half dark.
+        let mid = preview.center().x.round();
+        ui.g.push_clip(Rect::ltrb(preview.l, preview.t, mid, preview.b));
+        mini_window(&mut ui.g, preview, theme::preview(ThemeId::Light));
+        ui.g.pop_clip();
+        ui.g.push_clip(Rect::ltrb(mid, preview.t, preview.r, preview.b));
+        mini_window(&mut ui.g, preview, theme::preview(ThemeId::Dark));
+        ui.g.pop_clip();
+    } else {
+        mini_window(&mut ui.g, preview, theme::preview(t));
+    }
+    let ly = preview.b.round() + 0.5;
+    ui.g.line(pt(r.l + 1.0, ly), pt(r.r - 1.0, ly), edge(), 1.0);
+
+    let label = Rect::ltrb(r.l + 14.0, preview.b, r.r - 40.0, r.b);
+    if h > 0.0 {
+        ui.g.fill_rect(Rect::ltrb(r.l + 4.0, preview.b + 4.0, r.r - 4.0, r.b - 4.0), 6.0, wash(h, p));
+    }
+    ui.g.text_ex(label, t.name(), 13.5, theme::text(), Align::Left, on, true);
+    radio(ui, pt(r.r - 24.0, label.center().y), sel);
+
+    let border = edge().lerp(theme::border(), h).lerp(theme::accent_strong(), sel);
+    ui.g.stroke_rect(r, RADIUS, border, 1.0 + sel);
+    resp.clicked
+}
+
+/// A browser window in a palette's colours, cut off by the bottom of `a`.
+fn mini_window(g: &mut Gfx, a: Rect, p: &theme::Palette) {
+    g.fill_rect_top_rounded(a, RADIUS - 1.0, p.frame);
+    let pad = (a.w() * 0.09).round();
+    let win = Rect::ltrb(a.l + pad, a.t + pad, a.r - pad, a.b);
+    g.fill_rect_top_rounded(win, 6.0, p.page);
+
+    let bar_h = (win.h() * 0.22).clamp(12.0, 22.0);
+    let bar = Rect::ltrb(win.l, win.t, win.r, win.t + bar_h);
+    g.fill_rect_top_rounded(bar, 6.0, p.toolbar);
+    let inset = bar_h * 0.3;
+    let field = Rect::ltrb(bar.l + bar_h * 0.9, bar.t + inset, bar.r - bar_h * 0.9, bar.b - inset);
+    g.fill_rect(field, field.h() / 2.0, p.field);
+
+    let m = (pad * 0.6).max(6.0);
+    let body = Rect::ltrb(win.l + m, bar.b + m, win.r - m, win.b);
+    let card = Rect::ltrb(body.l, body.t, body.r, body.t + (body.h() * 0.62).max(16.0));
+    g.fill_rect(card, 4.0, p.card);
+    let lh = (card.h() * 0.13).clamp(3.0, 6.0);
+    let tx = card.l + m;
+    g.fill_rect(Rect::xywh(tx, card.t + card.h() * 0.3 - lh / 2.0, card.w() * 0.45, lh), lh / 2.0, p.text.mul_alpha(0.75));
+    g.fill_rect(Rect::xywh(tx, card.t + card.h() * 0.6 - lh / 2.0, card.w() * 0.3, lh), lh / 2.0, p.text.mul_alpha(0.35));
+    let pill = Rect::xywh(card.r - m - card.w() * 0.2, card.center().y - lh * 1.2, card.w() * 0.2, lh * 2.4);
+    g.fill_rect(pill, pill.h() / 2.0, p.accent);
 }
 
 fn privacy_section(
@@ -490,72 +589,89 @@ fn privacy_section(
     actions: &mut Vec<AppAction>,
 ) {
     let s = data.settings;
-    let text_r = c.right() - PAD_X - 110.0;
-    let toggle_at = |c: &Col, y: f32| pt(c.right() - PAD_X - 36.0, y + (ROW_H - 20.0) / 2.0);
 
     // Protection: the switch and the lists behind it.
-    let card_y = c.y;
-    card(ui, c, ROW_H * 2.0);
-    row_text(ui, c.x + PAD_X, text_r, card_y, ROW_H, "Block ads and trackers", "Applies to every site you visit", theme::text_dim());
-    if toggle(ui, id_of("adblock-toggle"), toggle_at(c, card_y), s.adblock_enabled) {
-        actions.push(AppAction::ToggleAdblock);
-    }
-    let row2 = card_y + ROW_H;
-    divider(ui, c, row2);
+    group(ui, c, "Ad and tracker blocking", "");
+    let card = list_card(ui, c, &[ROW_H, ROW_H], false);
+    switch_row(
+        ui,
+        c,
+        card.rows[0],
+        &Switch {
+            title: "Block ads and trackers",
+            desc: "Applies to every site you visit",
+            id: "adblock-toggle",
+            on: s.adblock_enabled,
+            action: AppAction::ToggleAdblock,
+            badge: None,
+        },
+        actions,
+    );
     let rules = thousands(data.rule_count);
     let (status, color) = match data.filter_status {
         FilterStatus::Idle => (format!("{rules} rules from EasyList, EasyPrivacy and uBlock"), theme::text_dim()),
-        FilterStatus::Updating => ("Downloading…".to_string(), theme::text_dim()),
+        FilterStatus::Updating => ("Downloading the latest lists…".to_string(), theme::text_dim()),
         FilterStatus::Updated => (format!("Up to date · {rules} rules"), theme::success()),
         FilterStatus::Failed(e) => (format!("Update failed: {e}"), theme::danger()),
     };
-    row_text(ui, c.x + PAD_X, text_r, row2, ROW_H, "Filter lists", &status, color);
     let busy = matches!(data.filter_status, FilterStatus::Updating);
-    let btn = Rect::xywh(c.right() - PAD_X - 92.0, row2 + (ROW_H - 32.0) / 2.0, 92.0, 32.0);
-    if button(ui, id_of("update-lists"), btn, if busy { "Updating…" } else { "Update" }, !busy) {
-        actions.push(AppAction::UpdateFilterLists);
-    }
-    c.y += ROW_H * 2.0;
+    let y = card.rows[1];
+    let left = button_group(
+        ui,
+        "update-lists",
+        c.right() - PAD_X,
+        y + ROW_H / 2.0,
+        &[(if busy { "Updating…" } else { "Update now" }, Btn::Secondary, !busy, AppAction::UpdateFilterLists)],
+        actions,
+    );
+    row_text(ui, c.x + PAD_X, left - 16.0, y, ROW_H, "Filter lists", &status, color);
 
-    group_label(ui, c, "Autofill and passwords");
-    switch_card(
+    group(ui, c, "Autofill and passwords", "");
+    let card = list_card(ui, c, &[ROW_H, ROW_H], false);
+    switch_row(
         ui,
         c,
-        &[
-            Switch {
-                title: "Offer to save passwords",
-                desc: "Keep off if you use a password manager",
-                id: "passwords-toggle",
-                on: s.save_passwords,
-                action: AppAction::SetSavePasswords(!s.save_passwords),
-            },
-            Switch {
-                title: "Fill in forms automatically",
-                desc: "Addresses and other details you've typed before",
-                id: "autofill-toggle",
-                on: s.autofill_forms,
-                action: AppAction::SetAutofillForms(!s.autofill_forms),
-            },
-        ],
+        card.rows[0],
+        &Switch {
+            title: "Offer to save passwords",
+            desc: "Keep off if you use a password manager",
+            id: "passwords-toggle",
+            on: s.save_passwords,
+            action: AppAction::SetSavePasswords(!s.save_passwords),
+            badge: None,
+        },
+        actions,
+    );
+    switch_row(
+        ui,
+        c,
+        card.rows[1],
+        &Switch {
+            title: "Fill in forms automatically",
+            desc: "Addresses and other details you've typed before",
+            id: "autofill-toggle",
+            on: s.autofill_forms,
+            action: AppAction::SetAutofillForms(!s.autofill_forms),
+            badge: None,
+        },
         actions,
     );
 
-    group_label(ui, c, "Preloading");
+    group(ui, c, "Preloading", "");
+    let card = list_card(ui, c, &[ROW_H], false);
     let pending = s.preload_pages != data.engine_at_boot.preload_pages;
-    switch_card(
+    switch_row(
         ui,
         c,
-        &[Switch {
+        card.rows[0],
+        &Switch {
             title: "Preload pages",
-            desc: if pending {
-                "Restart Terse to apply"
-            } else {
-                "Load pages a site expects you to open next. Uses more memory and data"
-            },
+            desc: "Load pages a site expects you to open next. Uses more memory and data",
             id: "preload-toggle",
             on: s.preload_pages,
             action: AppAction::SetPreloadPages(!s.preload_pages),
-        }],
+            badge: pending.then(restart_badge),
+        },
         actions,
     );
 
@@ -565,61 +681,45 @@ fn privacy_section(
 fn system_section(ui: &mut Ui, c: &mut Col, data: &SettingsData<'_>, actions: &mut Vec<AppAction>) {
     let s = data.settings;
     let boot = data.engine_at_boot;
-    let desc = |pending: bool, text: &'static str| if pending { "Restart Terse to apply" } else { text };
-    switch_card(
+    let cast_pending = s.casting != boot.casting;
+    let gpu_pending = s.gpu_rasterization != boot.gpu_rasterization;
+
+    group(ui, c, "Engine features", "");
+    let card = list_card(ui, c, &[ROW_H, ROW_H], true);
+    switch_row(
         ui,
         c,
-        &[
-            Switch {
-                title: "Cast to devices",
-                desc: desc(
-                    s.casting != boot.casting,
-                    "Lets sites find Chromecast and smart TVs on your network",
-                ),
-                id: "casting-toggle",
-                on: s.casting,
-                action: AppAction::SetCasting(!s.casting),
-            },
-            Switch {
-                title: "GPU rasterization",
-                desc: desc(
-                    s.gpu_rasterization != boot.gpu_rasterization,
-                    "Draw pages on the graphics card. Uses more GPU memory",
-                ),
-                id: "gpu-raster-toggle",
-                on: s.gpu_rasterization,
-                action: AppAction::SetGpuRasterization(!s.gpu_rasterization),
-            },
-        ],
+        card.rows[0],
+        &Switch {
+            title: "Cast to devices",
+            desc: "Lets sites find Chromecast and smart TVs on your network",
+            id: "casting-toggle",
+            on: s.casting,
+            action: AppAction::SetCasting(!s.casting),
+            badge: cast_pending.then(restart_badge),
+        },
         actions,
     );
-}
-
-/// One on/off row in a [`switch_card`].
-struct Switch {
-    title: &'static str,
-    desc: &'static str,
-    id: &'static str,
-    on: bool,
-    action: AppAction,
-}
-
-/// A card of on/off rows; pushes a row's action when its switch is clicked.
-fn switch_card(ui: &mut Ui, c: &mut Col, rows: &[Switch], actions: &mut Vec<AppAction>) {
-    let text_r = c.right() - PAD_X - 110.0;
-    let card_y = c.y;
-    card(ui, c, ROW_H * rows.len() as f32);
-    for (i, row) in rows.iter().enumerate() {
-        let y = card_y + i as f32 * ROW_H;
-        if i > 0 {
-            divider(ui, c, y);
-        }
-        row_text(ui, c.x + PAD_X, text_r, y, ROW_H, row.title, row.desc, theme::text_dim());
-        if toggle(ui, id_of(row.id), pt(c.right() - PAD_X - 36.0, y + (ROW_H - 20.0) / 2.0), row.on) {
-            actions.push(row.action.clone());
-        }
-    }
-    c.y += ROW_H * rows.len() as f32;
+    switch_row(
+        ui,
+        c,
+        card.rows[1],
+        &Switch {
+            title: "GPU rasterization",
+            desc: "Draw pages on the graphics card. Uses more GPU memory",
+            id: "gpu-raster-toggle",
+            on: s.gpu_rasterization,
+            action: AppAction::SetGpuRasterization(!s.gpu_rasterization),
+            badge: gpu_pending.then(restart_badge),
+        },
+        actions,
+    );
+    let note = if cast_pending || gpu_pending {
+        "Restart Terse to apply your changes."
+    } else {
+        "Changes take effect the next time Terse starts."
+    };
+    footer(ui, c, card.footer, "system-footer", note, &[], actions);
 }
 
 /// What the shield stopped this session: search, kind filters and a compact table.
@@ -634,27 +734,27 @@ fn activity_log(
     let log = data.log;
 
     // Heading, with the session total on the right.
-    c.y += 28.0;
-    let head = Rect::xywh(c.x + 4.0, c.y, c.w - 4.0, 20.0);
-    ui.g.text_ex(head, "Activity", 13.0, theme::text_dim(), Align::Left, true, false);
+    let head = group(ui, c, "Blocked requests", "What the shield stopped while you browsed this session.");
     let total = match data.blocked_total {
         0 => "Nothing stopped yet".to_string(),
-        n => format!("{} stopped this session", thousands(n)),
+        n => format!("{} stopped", thousands(n)),
     };
-    ui.g.text_ex(head, &total, 12.5, theme::text_faint(), Align::Right, false, true);
-    c.y += 20.0 + 10.0;
+    ui.g.text_ex(head, &total, 13.0, theme::text_dim(), Align::Right, false, true);
 
     kit::search_field(
         ui,
         id_of("log-search"),
-        Rect::xywh(c.x, c.y, c.w, 38.0),
+        Rect::xywh(c.x, c.y, c.w, 36.0),
         &mut state.log_query,
         "Filter by domain or page",
     );
-    c.y += 38.0 + 12.0;
+    c.y += 36.0 + 12.0;
 
     // Kind filters with counts (kinds that never happened are left out), Clear on the right.
-    let clear_w = 76.0;
+    let (clear, clear_hit) = btn(ui, id_of("log-clear"), c.right(), c.y + 16.0, "Clear log", Btn::Secondary, !log.is_empty());
+    if clear_hit {
+        actions.push(AppAction::ClearBlockLog);
+    }
     let mut chips = vec![(format!("All  {}", log.len()), state.log_filter.is_none())];
     let mut targets = vec![None];
     for kind in BlockKind::ALL {
@@ -664,13 +764,9 @@ fn activity_log(
             targets.push(Some(kind));
         }
     }
-    let (chips_b, hit) = kit::chip_row(ui, "log-filter", c.x, c.y, c.w - clear_w - 12.0, &chips);
+    let (chips_b, hit) = kit::chip_row(ui, "log-filter", c.x, c.y, clear.l - 12.0 - c.x, &chips);
     if let Some(i) = hit {
         state.log_filter = targets[i];
-    }
-    let clear = Rect::xywh(c.right() - clear_w, c.y, clear_w, 32.0);
-    if button(ui, id_of("log-clear"), clear, "Clear", !log.is_empty()) {
-        actions.push(AppAction::ClearBlockLog);
     }
     c.y = chips_b + 12.0;
 
@@ -688,13 +784,15 @@ fn activity_log(
 
     let show_page = c.w >= PAGE_MIN_W;
     let body_h = if shown.is_empty() { 112.0 } else { shown.len() as f32 * LOG_ROW_H };
-    let table = Rect::xywh(c.x, c.y, c.w, LOG_HEAD_H + body_h);
-    panel(ui, table);
+    let table = Rect::xywh(c.x, c.y, c.w, LOG_HEAD_H + body_h + FOOTER_H);
+    panel(ui, table, edge());
     let cols = LogCols::new(table, show_page);
 
+    // Tinted header row.
     let (t, b) = (table.t, table.t + LOG_HEAD_H);
+    ui.g.fill_rect_top_rounded(Rect::ltrb(table.l + 1.0, t + 1.0, table.r - 1.0, b), RADIUS - 1.0, footer_bg());
     let mut head = |l: f32, r: f32, s: &str| {
-        ui.g.text_ex(Rect::ltrb(l, t, r, b), s, 12.0, theme::text_faint(), Align::Left, false, true);
+        ui.g.text_ex(Rect::ltrb(l, t, r, b), s, 12.0, theme::text_dim(), Align::Left, true, true);
     };
     head(cols.time, cols.kind, "Time");
     head(cols.kind, cols.request, "Status");
@@ -702,9 +800,9 @@ fn activity_log(
     if show_page {
         head(cols.page, cols.right, "Page");
     }
-    let body = Rect::ltrb(table.l, b, table.r, table.b);
+    let body = Rect::ltrb(table.l, b, table.r, table.b - FOOTER_H);
     let ly = b.round() + 0.5;
-    ui.g.line(pt(table.l, ly), pt(table.r, ly), theme::divider(), 1.0);
+    ui.g.line(pt(table.l + 1.0, ly), pt(table.r - 1.0, ly), edge(), 1.0);
 
     if shown.is_empty() {
         let (title, note) = if !data.settings.adblock_enabled && log.is_empty() {
@@ -717,8 +815,8 @@ fn activity_log(
             ("Nothing of this kind", "Choose another filter.")
         };
         let mid = body.center().y;
-        ui.g.text_ex(Rect::ltrb(body.l, mid - 20.0, body.r, mid), title, 14.0, theme::text(), Align::Center, false, true);
-        ui.g.text_ex(Rect::ltrb(body.l, mid, body.r, mid + 20.0), note, 12.5, theme::text_dim(), Align::Center, false, true);
+        ui.g.text_ex(Rect::ltrb(body.l, mid - 20.0, body.r, mid), title, 14.0, theme::text(), Align::Center, true, true);
+        ui.g.text_ex(Rect::ltrb(body.l, mid, body.r, mid + 20.0), note, 13.0, theme::text_dim(), Align::Center, false, true);
     }
     for (i, e) in shown.iter().enumerate() {
         let row = Rect::xywh(body.l, body.t + i as f32 * LOG_ROW_H, body.w(), LOG_ROW_H);
@@ -730,11 +828,12 @@ fn activity_log(
         }
         log_row(ui, row, &cols, e, data.offset);
     }
-    c.y = table.b + 10.0;
 
+    let foot = body.b;
+    paint_footer(ui, Rect::ltrb(table.l, foot, table.r, table.b));
     let note = format!("Kept in memory for this session only, up to the latest {} entries.", thousands(MAX_ENTRIES as u64));
-    ui.g.text_ex(Rect::xywh(c.x + 4.0, c.y, c.w - 4.0, 18.0), &note, 12.0, theme::text_faint(), Align::Left, false, true);
-    c.y += 18.0;
+    ui.g.text_ex(Rect::ltrb(c.x + PAD_X, foot, c.right() - PAD_X, table.b), &note, 13.0, theme::text_dim(), Align::Left, false, true);
+    c.y = table.b;
 }
 
 /// Left edges of the activity table's columns, and the right end of the request column.
@@ -790,84 +889,81 @@ fn diagnostics_section(
     data: &SettingsData<'_>,
     actions: &mut Vec<AppAction>,
 ) {
-    let text_r = c.right() - PAD_X - 110.0;
-
-    // Logging switches.
-    let card_y = c.y;
-    card(ui, c, ROW_H * 2.0);
-    let switches = [
-        (
-            "Write a diagnostics log",
-            "Records blocking decisions in telemetry.log",
-            "telemetry-toggle",
-            data.telemetry,
-            AppAction::SetTelemetry(!data.telemetry),
-        ),
-        (
-            "Record slow frames",
-            "Records interface stalls over 4 ms in perf.log",
-            "perf-toggle",
-            data.perf_log,
-            AppAction::SetPerfLog(!data.perf_log),
-        ),
-    ];
-    for (i, (title, desc, id, on, action)) in switches.into_iter().enumerate() {
-        let y = card_y + i as f32 * ROW_H;
-        if i > 0 {
-            divider(ui, c, y);
-        }
-        row_text(ui, c.x + PAD_X, text_r, y, ROW_H, title, desc, theme::text_dim());
-        if toggle(ui, id_of(id), pt(c.right() - PAD_X - 36.0, y + (ROW_H - 20.0) / 2.0), on) {
-            actions.push(action);
-        }
-    }
-    c.y += ROW_H * 2.0;
+    group(ui, c, "Logging", "");
+    let card = list_card(ui, c, &[ROW_H, ROW_H], true);
+    switch_row(
+        ui,
+        c,
+        card.rows[0],
+        &Switch {
+            title: "Write a diagnostics log",
+            desc: "Records blocking decisions in telemetry.log",
+            id: "telemetry-toggle",
+            on: data.telemetry,
+            action: AppAction::SetTelemetry(!data.telemetry),
+            badge: None,
+        },
+        actions,
+    );
+    switch_row(
+        ui,
+        c,
+        card.rows[1],
+        &Switch {
+            title: "Record slow frames",
+            desc: "Records interface stalls over 4 ms in perf.log",
+            id: "perf-toggle",
+            on: data.perf_log,
+            action: AppAction::SetPerfLog(!data.perf_log),
+            badge: None,
+        },
+        actions,
+    );
+    let dir = state
+        .logs_dir
+        .get_or_insert_with(|| storage::logs_dir().display().to_string());
+    let note = format!("Saved to {dir}");
+    footer(
+        ui,
+        c,
+        card.footer,
+        "logs-footer",
+        &note,
+        &[("Open folder", Btn::Secondary, true, AppAction::OpenLogsFolder)],
+        actions,
+    );
 
     // Blocked requests are listed under Privacy and security.
-    group_label(ui, c, "Activity");
-    let card_y = c.y;
-    card(ui, c, ROW_H);
+    group(ui, c, "Blocked requests", "");
+    let card = list_card(ui, c, &[ROW_H], false);
+    let y = card.rows[0];
     let desc = match data.log.len() {
         0 => "Nothing stopped yet this session".to_string(),
         1 => "1 request in this session's log".to_string(),
         n => format!("{} requests in this session's log", thousands(n as u64)),
     };
-    row_text(ui, c.x + PAD_X, text_r, card_y, ROW_H, "Blocked requests", &desc, theme::text_dim());
-    let btn = Rect::xywh(c.right() - PAD_X - 92.0, card_y + (ROW_H - 32.0) / 2.0, 92.0, 32.0);
-    if button(ui, id_of("view-log"), btn, "View log", true) {
+    let (b, hit) = btn(ui, id_of("view-log"), c.right() - PAD_X, y + ROW_H / 2.0, "View log", Btn::Secondary, true);
+    if hit {
         state.section = Section::Privacy;
         state.scroll = 0.0;
     }
-    c.y += ROW_H;
-
-    // Where files go.
-    group_label(ui, c, "Log files");
-    let card_y = c.y;
-    card(ui, c, ROW_H);
-    let dir = state
-        .logs_dir
-        .get_or_insert_with(|| storage::logs_dir().display().to_string());
-    row_text(ui, c.x + PAD_X, c.right() - PAD_X, card_y, ROW_H, "Saved to", dir, theme::text_dim());
-    c.y += ROW_H;
+    row_text(ui, c.x + PAD_X, b.l - 16.0, y, ROW_H, "Session log", &desc, theme::text_dim());
 }
+
 fn startup_section(ui: &mut Ui, c: &mut Col, data: &SettingsData<'_>, actions: &mut Vec<AppAction>) {
     let options = [
         (false, "Open the New Tab page", "Start with a single, fresh tab"),
         (true, "Continue where you left off", "Reopen the tabs you had open last time"),
     ];
-    card(ui, c, options.len() as f32 * ROW_H);
+    let card = list_card(ui, c, &[ROW_H, ROW_H], false);
     for (i, (restore, title, desc)) in options.into_iter().enumerate() {
-        let row = Rect::xywh(c.x, c.y + i as f32 * ROW_H, c.w, ROW_H);
-        if i > 0 {
-            divider(ui, c, row.t);
-        }
+        let y = card.rows[i];
         let on = data.settings.restore_session == restore;
-        if choice_row(ui, id_of(("startup", i)), row, on) && !on {
+        if choice_row(ui, id_of(("startup", i)), Rect::xywh(c.x, y, c.w, ROW_H), on) && !on {
             actions.push(AppAction::SetRestoreSession(restore));
         }
-        row_text(ui, c.x + PAD_X, c.right() - PAD_X - 40.0, row.t, ROW_H, title, desc, theme::text_dim());
+        row_text(ui, c.x + PAD_X, c.right() - PAD_X - 40.0, y, ROW_H, title, desc, theme::text_dim());
     }
-    c.y += options.len() as f32 * ROW_H;
 }
 
 fn newtab_section(
@@ -881,50 +977,50 @@ fn newtab_section(
     let n = data.top_site_count;
 
     // Recently visited sites.
-    let card_y = c.y;
-    card(ui, c, ROW_H * 2.0);
-    let text_r = c.right() - PAD_X - 110.0;
-    row_text(
+    group(ui, c, "Recently visited sites", "");
+    let card = list_card(ui, c, &[ROW_H, ROW_H], false);
+    switch_row(
         ui,
-        c.x + PAD_X,
-        text_r,
-        card_y,
-        ROW_H,
-        "Show recently visited sites",
-        "Your most visited sites appear below the search box",
-        theme::text_dim(),
+        c,
+        card.rows[0],
+        &Switch {
+            title: "Show recently visited sites",
+            desc: "Your most visited sites appear below the search box",
+            id: "recent-toggle",
+            on: s.show_recent_sites,
+            action: AppAction::SetShowRecentSites(!s.show_recent_sites),
+            badge: None,
+        },
+        actions,
     );
-    if toggle(
-        ui,
-        id_of("recent-toggle"),
-        pt(c.right() - PAD_X - 36.0, card_y + (ROW_H - 20.0) / 2.0),
-        s.show_recent_sites,
-    ) {
-        actions.push(AppAction::SetShowRecentSites(!s.show_recent_sites));
-    }
-    let row2 = card_y + ROW_H;
-    divider(ui, c, row2);
+    let y = card.rows[1];
     let desc = match n {
         0 => "No sites remembered yet".to_string(),
         1 => "1 site remembered from your browsing".to_string(),
         n => format!("{n} sites remembered from your browsing"),
     };
-    row_text(ui, c.x + PAD_X, text_r, row2, ROW_H, "Browsing history for this page", &desc, theme::text_dim());
-    let btn = Rect::xywh(c.right() - PAD_X - 92.0, row2 + (ROW_H - 32.0) / 2.0, 92.0, 32.0);
-    if button(ui, id_of("clear-sites"), btn, "Clear", n > 0) {
-        actions.push(AppAction::ClearTopSites);
-    }
-    c.y += ROW_H * 2.0;
+    let left = button_group(
+        ui,
+        "clear-sites",
+        c.right() - PAD_X,
+        y + ROW_H / 2.0,
+        &[("Clear", Btn::Danger, n > 0, AppAction::ClearTopSites)],
+        actions,
+    );
+    row_text(ui, c.x + PAD_X, left - 16.0, y, ROW_H, "Remembered sites", &desc, theme::text_dim());
 
     // Pinned shortcuts.
-    group_label(ui, c, "Shortcuts");
     let count = s.shortcuts.len();
-    card(ui, c, (count + 1) as f32 * ROW_H);
+    let blurb = format!("Sites pinned to the New Tab page, up to {MAX_SHORTCUTS}.");
+    group(ui, c, "Shortcuts", &blurb);
+    let heights = if count == 0 { vec![ROW_H_SM + 16.0] } else { vec![ROW_H; count] };
+    let card = list_card(ui, c, &heights, true);
+    if count == 0 {
+        let r = Rect::xywh(c.x, card.rows[0], c.w, heights[0]);
+        ui.g.text_ex(r, "No pinned sites yet", 13.5, theme::text_dim(), Align::Center, false, true);
+    }
     for (i, site) in s.shortcuts.iter().enumerate() {
-        let y = c.y + i as f32 * ROW_H;
-        if i > 0 {
-            divider(ui, c, y);
-        }
+        let y = card.rows[i];
         let host = host_of(&site.url).unwrap_or_else(|| site.title.clone());
         let logo_c = pt(c.x + PAD_X + 14.0, y + ROW_H / 2.0);
         let icon_url = site.icon_url();
@@ -935,59 +1031,29 @@ fn newtab_section(
             }
             None => icons::letter_badge(&mut ui.g, logo_c, 28.0, &host),
         }
-        row_text(ui, c.x + PAD_X + 42.0, text_r - 20.0, y, ROW_H, &host, &site.url, theme::text_dim());
-        let btn = Rect::xywh(c.right() - PAD_X - 92.0, y + (ROW_H - 32.0) / 2.0, 92.0, 32.0);
-        if button(ui, id_of(("remove-shortcut", i)), btn, "Remove", true) {
+        let (b, hit) = btn(ui, id_of(("remove-shortcut", i)), c.right() - PAD_X, y + ROW_H / 2.0, "Remove", Btn::Secondary, true);
+        if hit {
             actions.push(AppAction::RemoveShortcut(site.url.clone()));
         }
-    }
-    let y = c.y + count as f32 * ROW_H;
-    if count > 0 {
-        divider(ui, c, y);
+        row_text(ui, c.x + PAD_X + 44.0, b.l - 16.0, y, ROW_H, &host, &site.url, theme::text_dim());
     }
     let full = count >= MAX_SHORTCUTS;
-    let desc = if full {
-        "You can pin up to 10 sites"
+    let note = if full {
+        "You've pinned as many sites as fit. Remove one to add another."
     } else if data.adding_shortcut {
-        "Type the site's address in the address bar and press Enter"
+        "Type the site's address in the address bar and press Enter."
     } else {
-        "Pin a site to the New Tab page"
+        "Pin a site so it's always one click away."
     };
-    row_text(ui, c.x + PAD_X, text_r, y, ROW_H, "Add a shortcut", desc, theme::text_dim());
-    let btn = Rect::xywh(c.right() - PAD_X - 92.0, y + (ROW_H - 32.0) / 2.0, 92.0, 32.0);
-    if button(ui, id_of("add-shortcut"), btn, "Add", !full) {
-        actions.push(AppAction::AddShortcutPrompt);
-    }
-    c.y += (count + 1) as f32 * ROW_H;
-}
-
-const CONFIRM_DELETE_FOR: std::time::Duration = std::time::Duration::from_secs(4);
-const FEEDBACK_FOR: std::time::Duration = std::time::Duration::from_secs(3);
-
-/// A card row: title and description on the left, up to three buttons on the right.
-fn action_row(
-    ui: &mut Ui,
-    c: &mut Col,
-    key: &str,
-    title: &str,
-    desc: &str,
-    buttons: &[(&str, bool, AppAction)],
-    actions: &mut Vec<AppAction>,
-) {
-    let (bw, gap) = (112.0, 8.0);
-    let n = buttons.len() as f32;
-    let buttons_w = n * bw + (n - 1.0).max(0.0) * gap;
-    let y = c.y;
-    card(ui, c, ROW_H);
-    row_text(ui, c.x + PAD_X, c.right() - PAD_X - buttons_w - 12.0, y, ROW_H, title, desc, theme::text_dim());
-    let left = c.right() - PAD_X - buttons_w;
-    for (i, (label, enabled, action)) in buttons.iter().enumerate() {
-        let r = Rect::xywh(left + i as f32 * (bw + gap), y + (ROW_H - 36.0) / 2.0, bw, 36.0);
-        if button(ui, id_of((key, i)), r, label, *enabled) {
-            actions.push(action.clone());
-        }
-    }
-    c.y += ROW_H;
+    footer(
+        ui,
+        c,
+        card.footer,
+        "shortcuts-footer",
+        note,
+        &[("Add shortcut", Btn::Primary, !full, AppAction::AddShortcutPrompt)],
+        actions,
+    );
 }
 
 fn customize_section(
@@ -998,17 +1064,14 @@ fn customize_section(
     actions: &mut Vec<AppAction>,
 ) {
     let active = data.settings.start_page.as_deref();
-    if state.confirm_delete.as_ref().is_some_and(|(_, at)| at.elapsed() >= CONFIRM_DELETE_FOR) {
-        state.confirm_delete = None;
-    }
-    group_label_first(ui, c, "New tab page");
+    let has = active.is_some();
+
+    // Which page new tabs open with.
+    group(ui, c, "Start page", "The page new tabs open with.");
     let rows = 1 + data.themes.len();
-    card(ui, c, rows as f32 * ROW_H);
-    for i in 0..rows {
-        let row = Rect::xywh(c.x, c.y + i as f32 * ROW_H, c.w, ROW_H);
-        if i > 0 {
-            divider(ui, c, row.t);
-        }
+    let card = list_card(ui, c, &vec![ROW_H; rows], true);
+    for (i, &y) in card.rows.iter().enumerate() {
+        let row = Rect::xywh(c.x, y, c.w, ROW_H);
         let (id, title, desc) = match i {
             0 => (None, "Default", "The built-in New Tab page"),
             n => (Some(&data.themes[n - 1]), data.themes[n - 1].as_str(), "Custom page from your themes folder"),
@@ -1016,69 +1079,78 @@ fn customize_section(
         // The delete button is hit-tested before the row so a click on it doesn't select the row.
         let mut right = c.right() - PAD_X - 40.0;
         if let Some(theme_id) = id {
-            let confirming = state.confirm_delete.as_ref().is_some_and(|(t, _)| t == theme_id);
-            let r = Rect::xywh(right - 84.0, row.t + (ROW_H - 32.0) / 2.0, 84.0, 32.0);
-            if button(ui, id_of(("delete-theme", i)), r, if confirming { "Confirm?" } else { "Delete" }, true) {
-                if confirming {
-                    state.confirm_delete = None;
-                    actions.push(AppAction::DeleteTheme(theme_id.clone()));
-                } else {
-                    state.confirm_delete = Some((theme_id.clone(), Instant::now()));
-                }
+            let (r, confirmed) = confirm_btn(ui, state, format!("delete:{theme_id}"), right, row.center().y, "Delete", true);
+            if confirmed {
+                actions.push(AppAction::DeleteTheme(theme_id.clone()));
             }
-            if confirming {
-                ui.request_frame_after(CONFIRM_DELETE_FOR);
-            }
-            right = r.l - 12.0;
+            right = r.l - 16.0;
         }
         let on = active == id.map(String::as_str);
         if choice_row(ui, id_of(("start-theme", i)), row, on) && !on {
             actions.push(AppAction::SetStartPage(id.cloned()));
         }
-        row_text(ui, c.x + PAD_X, right, row.t, ROW_H, title, desc, theme::text_dim());
+        row_text(ui, c.x + PAD_X, right, y, ROW_H, title, desc, theme::text_dim());
     }
-    c.y += rows as f32 * ROW_H;
-
-    group_label(ui, c, "Theme");
-    let has = active.is_some();
-    let buttons: [(&str, bool, AppAction); 5] = [
-        ("New theme", true, AppAction::NewTheme),
-        ("Open folder", true, AppAction::OpenThemeFolder),
-        ("Reload", has, AppAction::ReloadStartPage),
-        ("Undo change", has && data.can_undo, AppAction::UndoTheme),
-        ("Reset to starter", has, AppAction::ResetTheme),
-    ];
-    let gap = 8.0;
-    let bw = ((c.w - 2.0 * PAD_X - gap * (buttons.len() as f32 - 1.0)) / buttons.len() as f32).max(60.0);
-    card(ui, c, 64.0);
-    for (i, (label, enabled, action)) in buttons.into_iter().enumerate() {
-        let r = Rect::xywh(c.x + PAD_X + i as f32 * (bw + gap), c.y + 14.0, bw, 36.0);
-        if button(ui, id_of(("theme-btn", i)), r, label, enabled) {
-            actions.push(action);
-        }
-    }
-    c.y += 64.0;
-
-    group_label(ui, c, "Code");
-    action_row(
+    footer(
         ui,
         c,
-        "code-editor",
-        "Edit the theme's code",
-        "index.html, style.css, script.js and your effects, with live reload",
-        &[("Open editor", has, AppAction::OpenEditor)],
+        card.footer,
+        "themes-footer",
+        "Custom pages live in your themes folder.",
+        &[
+            ("Open folder", Btn::Secondary, true, AppAction::OpenThemeFolder),
+            ("New theme", Btn::Primary, true, AppAction::NewTheme),
+        ],
         actions,
     );
 
-    group_label(ui, c, "Wallpaper");
+    // Tools for the selected custom page.
+    let blurb = if has { "Edit and dress up the custom page selected above." } else { "Select a custom page above to edit it." };
+    group(ui, c, "Selected page", blurb);
+    let card = list_card(ui, c, &[ROW_H; 4], false);
+    action_row(
+        ui,
+        c,
+        card.rows[0],
+        "code-editor",
+        "Code",
+        "index.html, style.css, script.js and your effects, with live reload",
+        &[("Open editor", Btn::Secondary, has, AppAction::OpenEditor)],
+        actions,
+    );
+    action_row(
+        ui,
+        c,
+        card.rows[1],
+        "reload-page",
+        "Reload",
+        "Pick up changes made outside the editor",
+        &[("Reload", Btn::Secondary, has, AppAction::ReloadStartPage)],
+        actions,
+    );
+    action_row(
+        ui,
+        c,
+        card.rows[2],
+        "undo-change",
+        "Undo last change",
+        "Go back to the page as it was before your last change",
+        &[("Undo", Btn::Secondary, has && data.can_undo, AppAction::UndoTheme)],
+        actions,
+    );
     let desc = match data.media {
-        MediaStatus::Working(name) => format!("Optimising {name}..."),
+        MediaStatus::Working(name) => format!("Optimising {name}…"),
         MediaStatus::Failed(why) => why.clone(),
         MediaStatus::Done(msg) => msg.clone(),
         MediaStatus::Idle => match data.wallpaper {
-            Some(w) => format!("{} (\"{}\"){}", if w.kind == "video" { "Video" } else { "Image" }, w.file, w.note.as_deref().map(|n| format!(" - {n}")).unwrap_or_default()),
-            None if has => "None. Pick an image, GIF or video; it is resized and converted for you".to_string(),
-            None => "Choose a custom page above first".to_string(),
+            Some(w) => format!(
+                "{} \u{201c}{}\u{201d}{}",
+                if w.kind == "video" { "Video" } else { "Image" },
+                w.file,
+                w.note.as_deref().map(|n| format!(" · {n}")).unwrap_or_default()
+            ),
+            None if has => "An image, GIF or video, resized and converted for you".to_string(),
+            None => "Select a custom page first".to_string(),
         },
     };
     let working = matches!(data.media, MediaStatus::Working(_));
@@ -1086,13 +1158,14 @@ fn customize_section(
     action_row(
         ui,
         c,
+        card.rows[3],
         "wallpaper",
         "Wallpaper",
         &desc,
         &[
-            ("Choose...", has && !working, AppAction::ChooseWallpaper),
-            ("Match top bar", has_wall, AppAction::MatchTopBar),
-            ("Remove", has_wall, AppAction::RemoveWallpaper),
+            ("Remove", Btn::Secondary, has_wall, AppAction::RemoveWallpaper),
+            ("Match top bar", Btn::Secondary, has_wall, AppAction::MatchTopBar),
+            ("Choose…", Btn::Secondary, has && !working, AppAction::ChooseWallpaper),
         ],
         actions,
     );
@@ -1100,7 +1173,18 @@ fn customize_section(
         ui.request_animation();
     }
 
-    group_label(ui, c, "Use an AI agent");
+    group(ui, c, "Effects and tools", "");
+    let card = list_card(ui, c, &[ROW_H; 2], false);
+    action_row(
+        ui,
+        c,
+        card.rows[0],
+        "effects",
+        "Effects folder",
+        "Drop a .js file in to add your own effect (see README.md)",
+        &[("Open folder", Btn::Secondary, true, AppAction::OpenEffectsFolder)],
+        actions,
+    );
     let copied = state.copied_at.is_some_and(|t| t.elapsed() < FEEDBACK_FOR);
     if copied {
         ui.request_frame_after(FEEDBACK_FOR);
@@ -1108,56 +1192,56 @@ fn customize_section(
     action_row(
         ui,
         c,
+        card.rows[1],
         "agent-prompt",
-        "Copy prompt for AI agents",
-        "Paste it into your coding agent, then tell it what you want to change",
-        &[(if copied { "Copied!" } else { "Copy prompt" }, true, AppAction::CopyAgentPrompt)],
+        "Prompt for coding agents",
+        "Paste it into your coding agent, then describe what to change",
+        &[(if copied { "Copied!" } else { "Copy prompt" }, Btn::Secondary, true, AppAction::CopyAgentPrompt)],
         actions,
     );
 
-    group_label(ui, c, "Your effects");
-    action_row(
-        ui,
-        c,
-        "effects",
-        "Effects folder",
-        "Drop a .js file in to add your own effect (see README.md)",
-        &[("Open folder", true, AppAction::OpenEffectsFolder)],
-        actions,
-    );
-
-    group_label(ui, c, "Top bar");
-    action_row(
-        ui,
-        c,
-        "reset-custom",
-        "Colours come from the theme's theme.json",
-        "Reset everything with Ctrl+Shift+Alt+R at any time",
-        &[("Reset all", true, AppAction::ResetCustomization)],
-        actions,
-    );
-}
-
-/// Heading for the first card of a section (no extra gap above it).
-fn group_label_first(ui: &mut Ui, c: &mut Col, title: &str) {
-    ui.g.text_ex(Rect::xywh(c.x + 4.0, c.y, c.w, 20.0), title, 13.0, theme::text_dim(), Align::Left, true, false);
-    c.y += 20.0 + 10.0;
+    // Destructive actions, each confirmed with a second click.
+    group(ui, c, "Danger zone", "");
+    let card = list_card(ui, c, &[ROW_H; 2], false);
+    ui.g.stroke_rect(card.rect, RADIUS, theme::danger().mul_alpha(0.45), 1.0);
+    let rows = [
+        (
+            "reset-theme",
+            "Reset page to starter",
+            "Replace the selected page's files with the starter template",
+            "Reset page",
+            has,
+            AppAction::ResetTheme,
+        ),
+        (
+            "reset-all",
+            "Reset all customization",
+            "Drop every Start Page and top-bar change. Also Ctrl+Shift+Alt+R",
+            "Reset all",
+            true,
+            AppAction::ResetCustomization,
+        ),
+    ];
+    for ((key, title, desc, label, enabled, action), &y) in rows.into_iter().zip(&card.rows) {
+        let (r, confirmed) = confirm_btn(ui, state, key.to_string(), c.right() - PAD_X, y + ROW_H / 2.0, label, enabled);
+        if confirmed {
+            actions.push(action);
+        }
+        row_text(ui, c.x + PAD_X, r.l - 16.0, y, ROW_H, title, desc, theme::text_dim());
+    }
 }
 
 fn shortcuts_section(ui: &mut Ui, c: &mut Col) {
-    let h = 48.0;
-    card(ui, c, SHORTCUTS.len() as f32 * h);
-    for (i, (what, alts)) in SHORTCUTS.iter().enumerate() {
-        let y = c.y + i as f32 * h;
-        if i > 0 {
-            divider(ui, c, y);
+    for (heading, items) in SHORTCUTS {
+        group(ui, c, heading, "");
+        let card = list_card(ui, c, &vec![ROW_H_SM; items.len()], false);
+        for ((what, alts), &y) in items.iter().zip(&card.rows) {
+            let mid = y + ROW_H_SM / 2.0;
+            let left = keycaps(ui, c.right() - PAD_X, mid, alts);
+            let label = Rect::ltrb(c.x + PAD_X, y, left - 12.0, y + ROW_H_SM);
+            ui.g.text_ex(label, what, 14.0, theme::text(), Align::Left, false, true);
         }
-        let mid = y + h / 2.0;
-        let left = keycaps(ui, c.right() - PAD_X, mid, alts);
-        let label = Rect::ltrb(c.x + PAD_X, y, left - 12.0, y + h);
-        ui.g.text_ex(label, what, 14.0, theme::text(), Align::Left, false, true);
     }
-    c.y += SHORTCUTS.len() as f32 * h;
 }
 
 fn about_section(ui: &mut Ui, c: &mut Col) {
@@ -1167,50 +1251,136 @@ fn about_section(ui: &mut Ui, c: &mut Col) {
         ("Ad blocking", "adblock-rust"),
         ("Interface", "Native Win32 · Direct2D"),
     ];
-    let row = 48.0;
-    card(ui, c, head + info.len() as f32 * row);
+    let card = list_card(ui, c, &[head, ROW_H_SM, ROW_H_SM, ROW_H_SM], false);
 
-    let logo = Rect::xywh(c.x + PAD_X, c.y + (head - 48.0) / 2.0, 48.0, 48.0);
+    let top = card.rows[0];
+    let logo = Rect::xywh(c.x + PAD_X, top + (head - 48.0) / 2.0, 48.0, 48.0);
     icons::app_icon(&mut ui.g, logo);
     let tx = logo.r + 16.0;
     let tr = c.right() - PAD_X;
-    let mid = c.y + head / 2.0;
+    let mid = top + head / 2.0;
     ui.g.text_ex(Rect::ltrb(tx, mid - 24.0, tr, mid), "Terse", 18.0, theme::text(), Align::Left, true, true);
     let version = format!("Version {}", env!("CARGO_PKG_VERSION"));
     ui.g.text_ex(Rect::ltrb(tx, mid, tr, mid + 20.0), &version, 13.0, theme::text_dim(), Align::Left, false, true);
 
-    for (i, (k, v)) in info.iter().enumerate() {
-        let y = c.y + head + i as f32 * row;
-        divider(ui, c, y);
+    for ((k, v), &y) in info.iter().zip(&card.rows[1..]) {
         let half = c.x + c.w * 0.45;
-        ui.g.text_ex(Rect::ltrb(c.x + PAD_X, y, half, y + row), k, 14.0, theme::text(), Align::Left, false, true);
-        ui.g.text_ex(Rect::ltrb(half, y, tr, y + row), v, 13.0, theme::text_dim(), Align::Right, false, true);
+        ui.g.text_ex(Rect::ltrb(c.x + PAD_X, y, half, y + ROW_H_SM), k, 14.0, theme::text(), Align::Left, false, true);
+        ui.g.text_ex(Rect::ltrb(half, y, tr, y + ROW_H_SM), v, 13.0, theme::text_dim(), Align::Right, false, true);
     }
-    c.y += head + info.len() as f32 * row;
 }
 
-// ------------------------------------------------------------------ widgets
+// ------------------------------------------------------------------ layout
 
-/// Small heading above a card inside a section.
-fn group_label(ui: &mut Ui, c: &mut Col, title: &str) {
-    c.y += 28.0;
-    ui.g.text_ex(Rect::xywh(c.x + 4.0, c.y, c.w, 20.0), title, 13.0, theme::text_dim(), Align::Left, true, false);
-    c.y += 20.0 + 10.0;
+/// Page title and description, closed by a hairline across the column.
+fn page_header(ui: &mut Ui, c: &mut Col, title: &str, blurb: &str) {
+    ui.g.text_ex(Rect::xywh(c.x, c.y, c.w, 36.0), title, 26.0, theme::text(), Align::Left, true, true);
+    c.y += 36.0 + 4.0;
+    if !blurb.is_empty() {
+        ui.g.text_ex(Rect::xywh(c.x, c.y, c.w, 20.0), blurb, 14.0, theme::text_dim(), Align::Left, false, true);
+        c.y += 20.0;
+    }
+    c.y += 24.0;
+    let ly = c.y.round() + 0.5;
+    ui.g.line(pt(c.x, ly), pt(c.right(), ly), theme::divider(), 1.0);
+    c.y += 32.0;
 }
 
-fn panel(ui: &mut Ui, r: Rect) {
+/// Heading (and optional description) of a group of settings; leaves `c.y` where its card
+/// starts. Returns the heading's line, for a note right-aligned beside it.
+fn group(ui: &mut Ui, c: &mut Col, title: &str, desc: &str) -> Rect {
+    if !c.first {
+        c.y += GROUP_GAP;
+    }
+    c.first = false;
+    let head = Rect::xywh(c.x, c.y, c.w, 22.0);
+    ui.g.text_ex(head, title, 15.0, theme::text(), Align::Left, true, true);
+    c.y += 22.0;
+    if !desc.is_empty() {
+        ui.g.text_ex(Rect::xywh(c.x, c.y + 2.0, c.w, 18.0), desc, 13.0, theme::text_dim(), Align::Left, false, true);
+        c.y += 20.0;
+    }
+    c.y += 12.0;
+    head
+}
+
+/// Card border: a little stronger than the page's hairlines so groups read as units.
+fn edge() -> Color {
+    theme::text().mul_alpha(0.10)
+}
+
+/// Card footers and table headers: a step off the card, toward the page.
+fn footer_bg() -> Color {
+    theme::card().lerp(theme::page(), 0.55).lerp(theme::text(), 0.015)
+}
+
+fn panel(ui: &mut Ui, r: Rect, border: Color) {
     ui.g.fill_rect(r, RADIUS, theme::card());
-    ui.g.stroke_rect(r, RADIUS, theme::card_border(), 1.0);
+    ui.g.stroke_rect(r, RADIUS, border, 1.0);
 }
 
-fn card(ui: &mut Ui, c: &Col, h: f32) {
-    panel(ui, Rect::xywh(c.x, c.y, c.w, h));
+/// A laid-out card: its rectangle, each row's top and the footer's top.
+struct Card {
+    rect: Rect,
+    rows: Vec<f32>,
+    footer: f32,
+}
+
+/// Draws a card of rows with the given heights (and a footer strip when `footer`), with
+/// dividers between the rows, and moves `c.y` below it.
+fn list_card(ui: &mut Ui, c: &mut Col, heights: &[f32], footer: bool) -> Card {
+    c.first = false;
+    let body: f32 = heights.iter().sum();
+    let rect = Rect::xywh(c.x, c.y, c.w, body + if footer { FOOTER_H } else { 0.0 });
+    panel(ui, rect, edge());
+    let mut rows = Vec::with_capacity(heights.len());
+    let mut y = rect.t;
+    for (i, h) in heights.iter().enumerate() {
+        if i > 0 {
+            divider(ui, c, y);
+        }
+        rows.push(y);
+        y += h;
+    }
+    if footer {
+        paint_footer(ui, Rect::ltrb(rect.l, y, rect.r, rect.b));
+    }
+    c.y = rect.b;
+    Card { rect, rows, footer: y }
+}
+
+/// Tinted strip along the bottom of a card, below a hairline.
+fn paint_footer(ui: &mut Ui, r: Rect) {
+    let inner = Rect::ltrb(r.l + 1.0, r.t, r.r - 1.0, r.b - 1.0);
+    let bg = footer_bg();
+    ui.g.fill_rect(inner, RADIUS - 1.0, bg);
+    ui.g.fill_rect(Rect::ltrb(inner.l, inner.t, inner.r, inner.b - RADIUS), 0.0, bg);
+    let y = r.t.round() + 0.5;
+    ui.g.line(pt(r.l + 1.0, y), pt(r.r - 1.0, y), edge(), 1.0);
+}
+
+/// A footer's note on the left and its buttons on the right.
+#[allow(clippy::too_many_arguments)]
+fn footer(
+    ui: &mut Ui,
+    c: &Col,
+    y: f32,
+    key: &str,
+    note: &str,
+    buttons: &[(&str, Btn, bool, AppAction)],
+    actions: &mut Vec<AppAction>,
+) {
+    let left = button_group(ui, key, c.right() - PAD_X, y + FOOTER_H / 2.0, buttons, actions);
+    let r = Rect::ltrb(c.x + PAD_X, y, left - 16.0, y + FOOTER_H);
+    ui.g.text_ex(r, note, 13.0, theme::text_dim(), Align::Left, false, true);
 }
 
 fn divider(ui: &mut Ui, c: &Col, y: f32) {
     let y = y.round() + 0.5;
-    ui.g.line(pt(c.x + PAD_X, y), pt(c.right() - PAD_X, y), theme::divider(), 1.0);
+    ui.g.line(pt(c.x + 1.0, y), pt(c.right() - 1.0, y), edge(), 1.0);
 }
+
+// ------------------------------------------------------------------ rows
 
 /// Title (+ optional description) vertically centred in a row of height `h` at `y`.
 #[allow(clippy::too_many_arguments)]
@@ -1220,24 +1390,205 @@ fn row_text(ui: &mut Ui, l: f32, r: f32, y: f32, h: f32, title: &str, desc: &str
         return;
     }
     let mid = y + h / 2.0;
-    ui.g.text_ex(Rect::ltrb(l, mid - 20.0, r, mid), title, 14.0, theme::text(), Align::Left, false, true);
-    ui.g.text_ex(Rect::ltrb(l, mid, r, mid + 18.0), desc, 12.5, desc_color, Align::Left, false, true);
+    ui.g.text_ex(Rect::ltrb(l, mid - 21.0, r, mid - 1.0), title, 14.0, theme::text(), Align::Left, false, true);
+    ui.g.text_ex(Rect::ltrb(l, mid + 1.0, r, mid + 19.0), desc, 13.0, desc_color, Align::Left, false, true);
 }
 
-/// A selectable card row with a radio indicator on the right; returns true when clicked.
+/// A badge just after a row's title (as laid out by [`row_text`]).
+#[allow(clippy::too_many_arguments)]
+fn title_badge(ui: &mut Ui, l: f32, y: f32, h: f32, title: &str, has_desc: bool, label: &str, col: Color) {
+    let mid = y + h / 2.0;
+    let cy = if has_desc { mid - 11.0 } else { mid };
+    let x = l + ui.g.measure(title, 14.0, false) + 8.0;
+    badge(ui, x, cy, label, col);
+}
+
+/// Small tinted pill with a label, left edge at `x`, centred on `cy`.
+fn badge(ui: &mut Ui, x: f32, cy: f32, label: &str, col: Color) {
+    let w = ui.g.measure(label, 11.5, true) + 14.0;
+    let r = Rect::xywh(x, cy - 10.0, w, 20.0);
+    ui.g.fill_rect(r, 10.0, col.mul_alpha(0.16));
+    ui.g.text_ex(r, label, 11.5, col, Align::Center, true, false);
+}
+
+fn restart_badge() -> (&'static str, Color) {
+    ("Restart required", theme::warn())
+}
+
+/// One on/off row.
+struct Switch {
+    title: &'static str,
+    desc: &'static str,
+    id: &'static str,
+    on: bool,
+    action: AppAction,
+    badge: Option<(&'static str, Color)>,
+}
+
+/// A row with a switch on the right; the whole row toggles it.
+fn switch_row(ui: &mut Ui, c: &Col, y: f32, s: &Switch, actions: &mut Vec<AppAction>) {
+    let row = Rect::xywh(c.x, y, c.w, ROW_H);
+    let id = id_of((s.id, "row"));
+    let resp = ui.interact(id, row);
+    let (h, p) = ui.hover_press(id, &resp);
+    if h > 0.0 {
+        ui.g.fill_rect(row.shrink(4.0), 6.0, wash(h * 0.6, p));
+    }
+    // The row claims the press first, so the switch itself never reports a second click.
+    let tl = c.right() - PAD_X - 36.0;
+    let hit = toggle(ui, id_of(s.id), pt(tl, y + (ROW_H - 20.0) / 2.0), s.on);
+    if resp.clicked || hit {
+        actions.push(s.action.clone());
+    }
+    row_text(ui, c.x + PAD_X, tl - 24.0, y, ROW_H, s.title, s.desc, theme::text_dim());
+    if let Some((label, col)) = s.badge {
+        title_badge(ui, c.x + PAD_X, y, ROW_H, s.title, !s.desc.is_empty(), label, col);
+    }
+}
+
+/// A row with a title and description on the left and buttons on the right.
+#[allow(clippy::too_many_arguments)]
+fn action_row(
+    ui: &mut Ui,
+    c: &Col,
+    y: f32,
+    key: &str,
+    title: &str,
+    desc: &str,
+    buttons: &[(&str, Btn, bool, AppAction)],
+    actions: &mut Vec<AppAction>,
+) {
+    let left = button_group(ui, key, c.right() - PAD_X, y + ROW_H / 2.0, buttons, actions);
+    row_text(ui, c.x + PAD_X, left - 16.0, y, ROW_H, title, desc, theme::text_dim());
+}
+
+/// A selectable row with a radio indicator on the right; returns true when clicked.
 fn choice_row(ui: &mut Ui, id: u64, row: Rect, on: bool) -> bool {
     let resp = ui.interact(id, row);
     let (h, p) = ui.hover_press(id, &resp);
     if h > 0.0 {
-        ui.g.fill_rect(row.shrink(4.0), 8.0, wash(h, p));
+        ui.g.fill_rect(row.shrink(4.0), 6.0, wash(h * 0.6, p));
     }
     let t = ui.anim(id ^ 0x3, on as u8 as f32, 0.12);
-    let dot = pt(row.r - PAD_X - 9.0, row.center().y);
-    ui.g.stroke_circle(dot, 9.0, theme::text_dim().lerp(theme::accent(), t), 2.0);
-    if t > 0.0 {
-        ui.g.fill_circle(dot, 4.5 * t, theme::accent());
-    }
+    radio(ui, pt(row.r - PAD_X - 9.0, row.center().y), t);
     resp.clicked
+}
+
+/// Radio indicator; `t` is how selected it is (0..=1, animated).
+fn radio(ui: &mut Ui, c: Pt, t: f32) {
+    if t < 1.0 {
+        ui.g.stroke_circle(c, 9.0, theme::text_faint().mul_alpha(1.0 - t), 1.5);
+    }
+    if t > 0.0 {
+        ui.g.fill_circle(c, 9.0, theme::accent_strong().mul_alpha(t));
+        ui.g.fill_circle(c, 3.5 * t, Color::WHITE);
+    }
+}
+
+// ------------------------------------------------------------------ buttons
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Btn {
+    /// Bordered and neutral: most actions.
+    Secondary,
+    /// Filled with the accent: the one action a card is about.
+    Primary,
+    /// Red outline: removes or resets something.
+    Danger,
+}
+
+/// A button sized to its label, right edge at `right`, centred on `cy`. Returns its rectangle
+/// and whether it was clicked.
+fn btn(ui: &mut Ui, id: u64, right: f32, cy: f32, label: &str, kind: Btn, enabled: bool) -> (Rect, bool) {
+    let bold = kind == Btn::Primary;
+    let w = (ui.g.measure(label, 13.0, bold) + 28.0).max(72.0).round();
+    let r = Rect::xywh(right - w, cy - BTN_H / 2.0, w, BTN_H);
+    let resp = if enabled { ui.interact(id, r) } else { Resp::default() };
+    let (h, p) = ui.hover_press(id, &resp);
+    let radius = 6.0;
+    match kind {
+        Btn::Primary => {
+            let base = theme::accent_strong();
+            let fill = if enabled {
+                base.lerp(Color::WHITE, 0.12 * h).lerp(Color::rgb(0, 0, 0), 0.15 * p)
+            } else {
+                base.mul_alpha(0.35)
+            };
+            ui.g.fill_rect(r, radius, fill);
+            let col = if enabled { Color::WHITE } else { Color::WHITE.mul_alpha(0.6) };
+            ui.g.text_ex(r, label, 13.0, col, Align::Center, true, true);
+        }
+        Btn::Secondary => {
+            ui.g.fill_rect(r, radius, theme::card());
+            if h > 0.0 {
+                ui.g.fill_rect(r, radius, wash(h, p));
+            }
+            ui.g.stroke_rect(r, radius, theme::border(), 1.0);
+            let col = if enabled { theme::text() } else { theme::text_faint() };
+            ui.g.text_ex(r, label, 13.0, col, Align::Center, false, true);
+        }
+        Btn::Danger => {
+            let d = theme::danger();
+            ui.g.fill_rect(r, radius, theme::card());
+            if h > 0.0 {
+                ui.g.fill_rect(r, radius, d.mul_alpha(0.12 * h + 0.10 * p));
+            }
+            ui.g.stroke_rect(r, radius, d.mul_alpha(if enabled { 0.55 } else { 0.25 }), 1.0);
+            let col = if enabled { d } else { d.mul_alpha(0.45) };
+            ui.g.text_ex(r, label, 13.0, col, Align::Center, false, true);
+        }
+    }
+    (r, resp.clicked)
+}
+
+/// Buttons laid out right to left from `right` in reading order, centred on `cy`. Returns the
+/// left edge of the leftmost one (`right` when there are none).
+fn button_group(
+    ui: &mut Ui,
+    key: &str,
+    right: f32,
+    cy: f32,
+    buttons: &[(&str, Btn, bool, AppAction)],
+    actions: &mut Vec<AppAction>,
+) -> f32 {
+    let mut x = right;
+    for (i, (label, kind, enabled, action)) in buttons.iter().enumerate().rev() {
+        let (r, hit) = btn(ui, id_of((key, i)), x, cy, label, *kind, *enabled);
+        if hit {
+            actions.push(action.clone());
+        }
+        x = r.l - 8.0;
+    }
+    if buttons.is_empty() { right } else { x + 8.0 }
+}
+
+/// A danger button that asks for a second click within a few seconds. Returns its rectangle
+/// and whether the action was confirmed this frame.
+fn confirm_btn(
+    ui: &mut Ui,
+    state: &mut SettingsState,
+    key: String,
+    right: f32,
+    cy: f32,
+    label: &str,
+    enabled: bool,
+) -> (Rect, bool) {
+    let confirming = state.confirm.as_ref().is_some_and(|(k, _)| *k == key);
+    let shown = if confirming { "Click to confirm" } else { label };
+    let (r, hit) = btn(ui, id_of(("confirm", key.as_str())), right, cy, shown, Btn::Danger, enabled);
+    if confirming {
+        ui.request_frame_after(CONFIRM_FOR);
+    }
+    if !hit {
+        return (r, false);
+    }
+    if confirming {
+        state.confirm = None;
+        (r, true)
+    } else {
+        state.confirm = Some((key, Instant::now()));
+        (r, false)
+    }
 }
 
 /// Draws key combinations right-aligned at `right`, centred on `mid`; returns the left edge.
