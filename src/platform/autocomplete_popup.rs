@@ -99,6 +99,9 @@ impl PopupState {
         let Some(ref mut g) = self.gfx else {
             return;
         };
+        if !g.begin() {
+            return;
+        }
         let (w, h) = (self.width_dip, self.height_dip);
         let full = Rect::xywh(0.0, 0.0, w, h);
 
@@ -384,9 +387,12 @@ impl AutocompletePopup {
             }
         }
     }
+
     pub fn set_dpi(&mut self, dpi: u32) {
         STATE.with(|cell| {
-            if let Some(st) = cell.borrow_mut().as_mut() {
+            if let Ok(mut guard) = cell.try_borrow_mut()
+                && let Some(st) = guard.as_mut()
+            {
                 st.scale = dpi as f32 / 96.0;
                 if let Some(ref mut g) = st.gfx {
                     g.set_dpi(dpi);
@@ -402,7 +408,9 @@ impl AutocompletePopup {
         self.visible = false;
         self.last_rect = RECT::default();
         STATE.with(|cell| {
-            if let Some(st) = cell.borrow_mut().as_mut() {
+            if let Ok(mut guard) = cell.try_borrow_mut()
+                && let Some(st) = guard.as_mut()
+            {
                 st.hovered = None;
                 st.hovered_remove = false;
                 st.tracking_mouse = false;
@@ -414,7 +422,6 @@ impl AutocompletePopup {
             }
         }
     }
-
     /// Synchronize dropdown rows, selection, favicons, and position beneath `bar_rect`.
     #[allow(clippy::too_many_arguments)]
     pub fn sync(
@@ -468,9 +475,10 @@ impl AutocompletePopup {
             || next_rect.top != self.last_rect.top
             || next_rect.right != self.last_rect.right
             || next_rect.bottom != self.last_rect.bottom;
-
         STATE.with(|cell| {
-            if let Some(st) = cell.borrow_mut().as_mut() {
+            if let Ok(mut guard) = cell.try_borrow_mut()
+                && let Some(st) = guard.as_mut()
+            {
                 st.scale = scale;
                 st.width_dip = width_dip;
                 st.height_dip = height_dip;
@@ -483,7 +491,6 @@ impl AutocompletePopup {
                 }
             }
         });
-
         unsafe {
             if !self.visible || rect_changed {
                 let _ = SetWindowPos(
@@ -498,10 +505,11 @@ impl AutocompletePopup {
                 self.last_rect = next_rect;
                 self.visible = true;
                 STATE.with(|cell| {
-                    if let Some(st) = cell.borrow_mut().as_mut() {
-                        if let Some(ref mut g) = st.gfx {
-                            g.resize();
-                        }
+                    if let Ok(mut guard) = cell.try_borrow_mut()
+                        && let Some(st) = guard.as_mut()
+                        && let Some(ref mut g) = st.gfx
+                    {
+                        g.resize();
                     }
                 });
             }
@@ -557,12 +565,13 @@ unsafe extern "system" fn popup_proc(
         match msg {
             // Critical: never steal keyboard focus from the address bar EDIT control.
             WM_MOUSEACTIVATE => LRESULT(MA_NOACTIVATE as isize),
-            WM_ERASEBKGND => LRESULT(1),
             WM_PAINT => {
                 let mut ps = PAINTSTRUCT::default();
                 BeginPaint(hwnd, &mut ps);
                 STATE.with(|cell| {
-                    if let Some(st) = cell.borrow_mut().as_mut() {
+                    if let Ok(mut guard) = cell.try_borrow_mut()
+                        && let Some(st) = guard.as_mut()
+                    {
                         st.paint();
                     }
                 });
@@ -573,7 +582,9 @@ unsafe extern "system" fn popup_proc(
                 let x = (lp.0 & 0xFFFF) as u16 as i16 as f32;
                 let y = ((lp.0 >> 16) & 0xFFFF) as u16 as i16 as f32;
                 let changed = STATE.with(|cell| {
-                    let mut guard = cell.borrow_mut();
+                    let Ok(mut guard) = cell.try_borrow_mut() else {
+                        return false;
+                    };
                     let Some(st) = guard.as_mut() else {
                         return false;
                     };
@@ -603,7 +614,9 @@ unsafe extern "system" fn popup_proc(
             }
             WM_MOUSELEAVE => {
                 STATE.with(|cell| {
-                    if let Some(st) = cell.borrow_mut().as_mut() {
+                    if let Ok(mut guard) = cell.try_borrow_mut()
+                        && let Some(st) = guard.as_mut()
+                    {
                         st.tracking_mouse = false;
                         st.hovered = None;
                         st.hovered_remove = false;
@@ -617,7 +630,9 @@ unsafe extern "system" fn popup_proc(
                 let y = ((lp.0 >> 16) & 0xFFFF) as u16 as i16 as f32;
                 let alt_down = GetKeyState(VK_MENU.0 as i32) < 0;
                 STATE.with(|cell| {
-                    if let Some(st) = cell.borrow().as_ref() {
+                    if let Ok(guard) = cell.try_borrow()
+                        && let Some(st) = guard.as_ref()
+                    {
                         let (row, on_remove) = st.hit_test(x / st.scale, y / st.scale);
                         if let Some(idx) = row {
                             let mode = if on_remove {
@@ -642,7 +657,9 @@ unsafe extern "system" fn popup_proc(
                 let x = (lp.0 & 0xFFFF) as u16 as i16 as f32;
                 let y = ((lp.0 >> 16) & 0xFFFF) as u16 as i16 as f32;
                 STATE.with(|cell| {
-                    if let Some(st) = cell.borrow().as_ref() {
+                    if let Ok(guard) = cell.try_borrow()
+                        && let Some(st) = guard.as_ref()
+                    {
                         let (row, _) = st.hit_test(x / st.scale, y / st.scale);
                         if let Some(idx) = row {
                             let _ = PostMessageW(
@@ -660,7 +677,9 @@ unsafe extern "system" fn popup_proc(
                 let delta = ((wp.0 >> 16) & 0xFFFF) as u16 as i16;
                 let dir = if delta < 0 { 1usize } else { 2usize };
                 STATE.with(|cell| {
-                    if let Some(st) = cell.borrow().as_ref() {
+                    if let Ok(guard) = cell.try_borrow()
+                        && let Some(st) = guard.as_ref()
+                    {
                         let _ = PostMessageW(
                             Some(st.owner),
                             WM_APP_EDIT_NAV,
@@ -672,6 +691,93 @@ unsafe extern "system" fn popup_proc(
                 LRESULT(0)
             }
             _ => DefWindowProcW(hwnd, msg, wp, lp),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::model::autocomplete::AutocompleteIndex;
+    use crate::model::settings::AutocompleteSettings;
+    use crate::model::bookmarks::Bookmarks;
+    use crate::model::history::History;
+    use crate::model::session::Session;
+    use crate::model::settings::SearchEngine;
+    use crate::platform::edit_box::{allow_inline_autofill, caret_at_end, create_edit};
+    use crate::platform::wake::Waker;
+    use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+
+    #[test]
+    fn popup_show_and_paint_does_not_crash() {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        unsafe {
+            let hinst: HINSTANCE = GetModuleHandleW(None).unwrap().into();
+            unsafe extern "system" fn test_proc(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LRESULT {
+                unsafe { DefWindowProcW(h, m, w, l) }
+            }
+            let wc = WNDCLASSW {
+                lpfnWndProc: Some(test_proc),
+                hInstance: hinst,
+                lpszClassName: w!("TerseAcTestOwner"),
+                ..Default::default()
+            };
+            RegisterClassW(&wc);
+            let owner = CreateWindowExW(
+                WINDOW_EX_STYLE(0),
+                w!("TerseAcTestOwner"),
+                PCWSTR::null(),
+                WS_OVERLAPPEDWINDOW,
+                0,
+                0,
+                800,
+                600,
+                None,
+                None,
+                Some(hinst),
+                None,
+            )
+            .unwrap();
+            let (edit, font) = create_edit(owner, hinst, 96);
+            let _ = SendMessageW(edit, WM_CHAR, Some(WPARAM('g' as usize)), Some(LPARAM(0)));
+            let _ = allow_inline_autofill();
+            let _ = caret_at_end(edit);
+
+            let mut popup = AutocompletePopup::new(owner, hinst, 96);
+            let mut fav = FaviconCache::new(rt.handle().clone(), Waker(owner.0 as isize));
+
+            let mut hist = History::default();
+            hist.record("https://github.com/rust-lang/rust", 1_700_000_000);
+            hist.set_title("https://github.com/rust-lang/rust", "GitHub — rust-lang/rust");
+            let mut idx = AutocompleteIndex::new();
+            idx.rebuild(&hist, &Bookmarks::default(), &Session::default(), &[], 1_700_000_010);
+            let res = idx.query(
+                "git",
+                SearchEngine::Google,
+                &AutocompleteSettings::default(),
+                &[],
+                0,
+                &["github".into()],
+                true,
+            );
+
+            popup.sync(
+                owner,
+                Rect::xywh(120.0, 44.0, 520.0, 34.0),
+                1.0,
+                res.scope_badge.as_deref(),
+                &res.items,
+                Some(0),
+                &mut fav,
+            );
+            popup.hide();
+            drop(popup);
+            let _ = DestroyWindow(edit);
+            let _ = windows::Win32::Graphics::Gdi::DeleteObject(font.into());
+            let _ = DestroyWindow(owner);
         }
     }
 }

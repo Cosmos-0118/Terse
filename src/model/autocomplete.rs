@@ -1305,7 +1305,7 @@ impl AutocompleteIndex {
         } else {
             &entry.host
         };
-        let suffix = &target_display[raw_q.len()..];
+        let suffix = target_display.get(raw_q.len()..)?;
         let full_text = format!("{raw_q}{suffix}");
         let url = if has_slash {
             entry.url.clone()
@@ -1657,7 +1657,8 @@ fn best_substring_match(haystack: &str, needle: &str) -> Option<(usize, f64)> {
                 break;
             }
         }
-        start = pos + 1;
+        let step = haystack[pos..].chars().next().map_or(1, char::len_utf8);
+        start = pos + step;
     }
     best
 }

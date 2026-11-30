@@ -1109,6 +1109,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                 })
                 .unwrap_or(true);
                 if need_paint {
+                    invalidate(hwnd);
                 }
                 LRESULT(0)
             }
