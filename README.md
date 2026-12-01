@@ -2,7 +2,7 @@
 
 A lightweight web browser for Windows. The interface is native Rust (Win32 + Direct2D) and pages render in Microsoft Edge WebView2, so sites work the same as in Edge.
 
-![Terse New Tab page](docs/screenshot.png)
+![Terse New Tab page](docs/screenshot.gif)
 
 ## Install
 
