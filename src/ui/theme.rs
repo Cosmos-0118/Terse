@@ -331,10 +331,16 @@ macro_rules! accessors {
         )*
     };
 }
+accessors!(danger, success, warn);
 
-accessors!(accent_strong, danger, success, warn);
-
-// ------------------------------------------------------------------ Start Page overrides
+/// Strong accent used by switches and focus fills; follows Start Page accent overrides when set.
+#[inline]
+pub fn accent_strong() -> Color {
+    if is_incognito() {
+        return palette().accent_strong;
+    }
+    unpacked(OVERRIDES[6].load(Ordering::Relaxed)).unwrap_or_else(|| palette().accent_strong)
+}
 
 /// Colours a Start Page theme (`theme.json` > `chrome`) may replace, one lock-free slot each:
 /// `0` is unset, otherwise `0xFF000000 | 0xRRGGBB`.

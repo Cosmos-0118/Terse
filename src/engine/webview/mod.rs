@@ -258,15 +258,19 @@ impl WebViewHost {
     }
 
     pub fn pause_download(&self, id: u64) {
-        downloads::pause_op(&self.shared, id);
+        downloads::pause_op(&self.shared, &self.tx, id);
     }
 
     pub fn resume_download(&self, id: u64) {
-        downloads::resume_op(&self.shared, id);
+        downloads::resume_op(&self.shared, &self.tx, id);
     }
 
     pub fn cancel_download(&self, id: u64) {
-        downloads::cancel_op(&self.shared, id);
+        downloads::cancel_op(&self.shared, &self.tx, id);
+    }
+
+    pub fn has_live_downloads(&self) -> bool {
+        self.shared.borrow().downloads.has_live()
     }
 
     pub fn set_download_dir(&self, dir: Option<String>) {
@@ -283,9 +287,9 @@ impl WebViewHost {
     }
 
     pub fn poll_events(&mut self) -> Vec<WebEvent> {
+        downloads::sync_ops(&self.shared, &self.tx);
         self.rx.try_iter().collect()
     }
-
     pub fn has(&self, tab: u64) -> bool {
         self.shared.borrow().slots.contains_key(&tab)
     }
@@ -544,8 +548,15 @@ impl WebViewHost {
     }
 
     /// Close the web view but keep what is needed to put the page back (discarded tab).
+    /// If the tab owns active downloads, park its controller invisibly until they finish so
+    /// WebView2 keeps delivering progress/state events and honours Pause/Resume/Cancel.
     fn close_view(&mut self, tab: u64) {
-        let slot = self.shared.borrow_mut().slots.remove(&tab);
+        let (slot, keep_alive) = {
+            let mut sh = self.shared.borrow_mut();
+            let slot = sh.slots.remove(&tab);
+            let keep_alive = sh.downloads.has_live_for_tab(tab);
+            (slot, keep_alive)
+        };
         if let Some(slot) = &slot {
             slot.nav.webview.borrow_mut().take();
         }
@@ -555,11 +566,19 @@ impl WebViewHost {
         {
             unsafe {
                 let _ = live.controller.SetIsVisible(false);
-                let _ = live.controller.Close();
+            }
+            if keep_alive {
+                let replaced = self.shared.borrow_mut().downloads.park_detached(tab, live);
+                if let Some(old) = replaced {
+                    downloads::close_live_views(vec![old]);
+                }
+            } else {
+                unsafe {
+                    let _ = live.controller.Close();
+                }
             }
         }
     }
-
     /// Colour of blank / still-loading tabs (the chrome's page colour). Call before the first
     /// host is created so even the initial controllers start on it.
     pub fn set_blank_canvas(rgb: [u8; 3]) {
@@ -724,13 +743,14 @@ impl WebViewHost {
                 .collect();
             order.sort_by_key(|id| sh.slots[id].hidden_since);
             for tab in order {
+                let has_download = sh.downloads.has_live_for_tab(tab);
                 let slot = sh.slots.get_mut(&tab).expect("slot listed above");
                 let Some(since) = slot.hidden_since else { continue };
                 let hidden_for = now.duration_since(since);
                 let Some(live) = &slot.live else { continue };
                 let over_cap = live_count > MAX_LIVE_TABS;
                 if (over_cap || hidden_for >= DISCARD_AFTER) && !slot.nav.popup_child.get() {
-                    if playing_audio(live) {
+                    if playing_audio(live) || has_download {
                         slot.hidden_since = Some(now);
                     } else {
                         live_count -= 1;
@@ -743,8 +763,10 @@ impl WebViewHost {
                 }
                 if !slot.demoted {
                     if hidden_for >= DEMOTE_AFTER {
-                        set_memory_level(live, false);
-                        slot.demoted = true;
+                        if !has_download {
+                            set_memory_level(live, false);
+                            slot.demoted = true;
+                        }
                     } else {
                         next = soonest(next, DEMOTE_AFTER - hidden_for);
                     }
@@ -752,7 +774,7 @@ impl WebViewHost {
                 if !slot.suspended {
                     if hidden_for < SUSPEND_AFTER {
                         next = soonest(next, SUSPEND_AFTER - hidden_for);
-                    } else if playing_audio(live) {
+                    } else if playing_audio(live) || has_download {
                         slot.hidden_since = Some(now);
                     } else if let Ok(wv3) = live.webview.cast::<ICoreWebView2_3>() {
                         slot.suspended = true;
@@ -847,6 +869,8 @@ impl WebViewHost {
         for id in ids {
             self.close_view(id);
         }
+        let detached = self.shared.borrow_mut().downloads.take_all_detached();
+        downloads::close_live_views(detached);
         self.shared.borrow_mut().queued.clear();
         self.shared.borrow_mut().env = EnvState::Idle;
     }

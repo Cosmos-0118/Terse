@@ -1667,6 +1667,9 @@ impl TerseApp {
                 }
             }
             AppAction::RemoveDownload(id) => {
+                if self.downloads.get(id).is_some_and(|e| e.state.is_live()) {
+                    self.webview.cancel_download(id);
+                }
                 if self.downloads.remove(id) {
                     self.downloads_rev += 1;
                     self.downloads_dirty = true;
@@ -1939,6 +1942,11 @@ impl TerseApp {
         {
             let _p = crate::perf::scope("poll_events", 0);
             self.poll_events();
+        }
+        if self.webview.has_live_downloads()
+            || self.downloads.entries.iter().any(|e| e.state.is_live())
+        {
+            ui.request_frame_after(Duration::from_millis(250));
         }
 
         // Advance per-tab loading bar easing (frame-rate-independent).

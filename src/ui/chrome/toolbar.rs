@@ -545,11 +545,24 @@ fn downloads_button(
 ) {
     let id = id_of("tb-downloads");
     let resp = ui.interact(id, rect);
-    ui.tooltip(id, rect, "Downloads (Ctrl+J)");
+    let tip = if summary.transferring {
+        let mut parts = vec!["Downloads".to_string()];
+        if let Some(p) = summary.progress {
+            parts.push(format!("{}%", (p * 100.0).round() as u32));
+        } else {
+            parts.push(format!("{} active", summary.active));
+        }
+        if summary.total_speed_bps > 0 {
+            parts.push(crate::model::downloads::format_speed(summary.total_speed_bps));
+        }
+        format!("{} (Ctrl+J)", parts.join(" · "))
+    } else if summary.paused > 0 {
+        format!("Downloads · {} paused (Ctrl+J)", summary.paused)
+    } else {
+        "Downloads (Ctrl+J)".to_string()
+    };
+    ui.tooltip(id, rect, tip);
     let (h, p) = ui.hover_press(id, &resp);
-    if on_page {
-        ui.g.fill_rect(rect, BTN / 2.0, theme::selected());
-    }
     if h > 0.0 {
         ui.g.fill_rect(rect, BTN / 2.0, wash(h, p));
     }

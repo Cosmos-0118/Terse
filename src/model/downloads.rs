@@ -156,6 +156,16 @@ impl DownloadEntry {
         FileCategory::classify(&self.filename, &self.mime)
     }
 
+    /// Short uppercase file extension for badges (e.g. `"MP4"`, `"ZIP"`, `"PDF"`).
+    pub fn extension(&self) -> Option<String> {
+        let ext = Path::new(&self.filename)
+            .extension()
+            .and_then(|e| e.to_str())
+            .map(str::trim)
+            .filter(|e| !e.is_empty() && e.len() <= 5 && e.chars().all(|c| c.is_ascii_alphanumeric()))?;
+        Some(ext.to_ascii_uppercase())
+    }
+
     pub fn progress(&self) -> Option<f32> {
         let total = self.total_bytes?;
         if total == 0 {
@@ -163,7 +173,6 @@ impl DownloadEntry {
         }
         Some((self.received_bytes as f64 / total as f64).clamp(0.0, 1.0) as f32)
     }
-
     /// Update transfer speed with an exponential moving average so the UI readout stays steady.
     pub fn record_sample(&mut self, received: u64, total: Option<u64>, now: Instant) {
         self.received_bytes = received;
@@ -226,11 +235,30 @@ impl Downloads {
     pub fn load() -> Self {
         let mut d: Self = load_json("downloads.json");
         for e in &mut d.entries {
-            // Live COM download handles do not survive across browser restarts.
+            // Live COM download handles do not survive across browser restarts. If the
+            // target file already finished writing cleanly to disk (no `.crdownload`),
+            // reconcile it as Completed instead of falsely marking it Failed.
             if e.state.is_live() {
-                e.state = DownloadState::Failed;
-                if e.reason.is_none() {
-                    e.reason = Some("Interrupted when Terse closed".to_string());
+                let cr = PathBuf::from(format!("{}.crdownload", e.path));
+                let completed_len = (!e.path.is_empty() && !cr.exists())
+                    .then(|| std::fs::metadata(&e.path).ok())
+                    .flatten()
+                    .filter(|m| m.is_file() && m.len() > 0)
+                    .map(|m| m.len())
+                    .filter(|&len| e.total_bytes.is_none_or(|t| t == 0 || t == len));
+                if let Some(len) = completed_len {
+                    e.state = DownloadState::Completed;
+                    e.received_bytes = len;
+                    e.total_bytes = Some(len);
+                    e.reason = None;
+                    if e.completed_at.is_none() {
+                        e.completed_at = Some(e.started_at);
+                    }
+                } else {
+                    e.state = DownloadState::Failed;
+                    if e.reason.is_none() {
+                        e.reason = Some("Interrupted when Terse closed".to_string());
+                    }
                 }
             }
             e.can_resume = false;
@@ -239,7 +267,6 @@ impl Downloads {
         }
         d
     }
-
     pub fn save(&self) {
         save_json("downloads.json", self);
     }
@@ -286,6 +313,9 @@ impl Downloads {
         let Some(e) = self.entries.iter_mut().rev().find(|e| e.id == id) else {
             return false;
         };
+        if !e.state.is_live() {
+            return false;
+        }
         e.record_sample(received, total, now);
         true
     }
@@ -314,8 +344,17 @@ impl Downloads {
         if total.is_some() {
             e.total_bytes = total;
         }
-        if state == DownloadState::Completed && e.total_bytes.is_none() && e.received_bytes > 0 {
-            e.total_bytes = Some(e.received_bytes);
+        if state == DownloadState::Completed {
+            if e.received_bytes == 0
+                && let Some(t) = e.total_bytes
+            {
+                e.received_bytes = t;
+            }
+            if e.received_bytes > 0
+                && e.total_bytes.is_none_or(|t| t < e.received_bytes)
+            {
+                e.total_bytes = Some(e.received_bytes);
+            }
         }
         e.state = state;
         e.can_resume = can_resume;
@@ -335,7 +374,6 @@ impl Downloads {
         }
         true
     }
-
     pub fn get(&self, id: u64) -> Option<&DownloadEntry> {
         self.entries.iter().rev().find(|e| e.id == id)
     }
@@ -530,5 +568,31 @@ mod tests {
             filename_from_path_or_url("", "https://x.test/files/my%20doc.pdf"),
             "my doc.pdf"
         );
+    }
+
+    #[test]
+    fn ignores_progress_after_finish_and_backfills_completed_size() {
+        let mut d = Downloads::default();
+        d.start(
+            1,
+            "https://motionbgs.com/bound-by-sorrow.3840x2160.mp4".into(),
+            r"C:\DL\bound-by-sorrow.3840x2160.mp4".into(),
+            "video/mp4".into(),
+            Some(19_400_000),
+            100,
+        );
+        assert_eq!(d.get(1).unwrap().extension().as_deref(), Some("MP4"));
+
+        // Completing with 0 reported received bytes still backfills from total_bytes.
+        assert!(d.update_state(1, DownloadState::Completed, 0, Some(19_400_000), false, None, None, 105));
+        let e = d.get(1).unwrap();
+        assert_eq!(e.state, DownloadState::Completed);
+        assert_eq!(e.received_bytes, 19_400_000);
+        assert_eq!(e.total_bytes, Some(19_400_000));
+
+        // Late throttled progress updates must not mutate a completed entry.
+        assert!(!d.update_progress(1, 500, Some(19_400_000), Instant::now()));
+        assert_eq!(d.get(1).unwrap().received_bytes, 19_400_000);
+        assert_eq!(d.get(1).unwrap().speed_bps, 0);
     }
 }
