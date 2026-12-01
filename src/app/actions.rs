@@ -266,6 +266,12 @@ pub enum WinCmd {
     ToggleMaximize,
     Close,
     Fullscreen(bool),
+    /// Bring the browser window to the front (restoring it if minimized).
+    Activate,
+    /// Show a notification card.
+    Toast(Box<crate::platform::toast::ToastData>),
+    /// Take a notification card down.
+    ToastClose(u64),
     Title(String),
     PopupMenu {
         pos: Pt,

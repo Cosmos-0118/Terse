@@ -44,10 +44,11 @@ use super::edit_box::{
     allow_inline_autofill, caret_at_end, create_edit, ctl_color_edit, make_font, mods, set_edit_bg,
 };
 use super::menu;
+use super::toast::ToastHost;
 use super::tooltip::TooltipPopup;
 use super::wake::{
     WM_APP_ANIM, WM_APP_EDIT_BLUR, WM_APP_EDIT_ENTER, WM_APP_EDIT_ESC, WM_APP_EDIT_NAV, WM_APP_KEY,
-    WM_APP_MENU, WM_APP_OMNI_CLICK, WM_APP_WAKE,
+    WM_APP_MENU, WM_APP_OMNI_CLICK, WM_APP_TOAST, WM_APP_WAKE,
 };
 const TIMER_WAKE: usize = 2;
 /// Resize-border thickness and corner size in DIPs.
@@ -178,6 +179,7 @@ struct Shell {
     edit_font: HFONT,
     tooltip: TooltipPopup,
     autocomplete: AutocompletePopup,
+    toast: ToastHost,
     suppress_edit_change: bool,
     tracking: bool,
     minimized: bool,
@@ -465,6 +467,7 @@ pub fn run(rt: Handle, launch: LaunchConfig) -> i32 {
         let (edit, edit_font) = create_edit(hwnd, hinst, dpi);
         let tooltip = TooltipPopup::new(hwnd, hinst, dpi);
         let autocomplete = AutocompletePopup::new(hwnd, hinst, dpi);
+        let toast = ToastHost::new(hwnd, hinst, dpi);
         let app = TerseApp::new(hwnd.0 as isize, rt, launch);
         let shell = Shell {
             hwnd,
@@ -474,6 +477,7 @@ pub fn run(rt: Handle, launch: LaunchConfig) -> i32 {
             edit_font,
             tooltip,
             autocomplete,
+            toast,
             suppress_edit_change: false,
             tracking: false,
             minimized: false,
@@ -731,6 +735,18 @@ impl Shell {
                         let _ = PostMessageW(Some(self.hwnd), WM_APP_MENU, WPARAM(0), LPARAM(0));
                     }
                     WinCmd::Fullscreen(on) => self.set_fullscreen(on),
+                    WinCmd::Activate => {
+                        if IsIconic(self.hwnd).as_bool() {
+                            let _ = ShowWindow(self.hwnd, SW_RESTORE);
+                        }
+                        let _ = SetForegroundWindow(self.hwnd);
+                    }
+                    WinCmd::Toast(data) => {
+                        for id in self.toast.show(*data) {
+                            self.app.notification_gone(id);
+                        }
+                    }
+                    WinCmd::ToastClose(id) => self.toast.close(id),
                 }
             }
         }
@@ -870,6 +886,7 @@ impl Shell {
             self.ui.g.set_dpi(dpi);
             self.tooltip.set_dpi(dpi);
             self.autocomplete.set_dpi(dpi);
+            self.toast.set_dpi(dpi);
             let new_font = make_font(dpi);
             SendMessageW(self.edit, WM_SETFONT, Some(WPARAM(new_font.0 as usize)), Some(LPARAM(1)));
             let _ = DeleteObject(self.edit_font.into());
@@ -1218,6 +1235,14 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                 .unwrap_or_else(|| DefWindowProcW(hwnd, msg, wp, lp)),
             WM_DRAWITEM => {
                 menu::on_draw_item(lp).unwrap_or_else(|| DefWindowProcW(hwnd, msg, wp, lp))
+            }
+            WM_APP_TOAST => {
+                with_shell(|s| {
+                    s.app.on_toast(wp.0 as u64, lp.0 == 0);
+                    s.apply_cmds();
+                    invalidate(hwnd);
+                });
+                LRESULT(0)
             }
             WM_APP_MENU => {
                 let req = with_shell(|s| (s.scale(), s.pending_menu.take()));

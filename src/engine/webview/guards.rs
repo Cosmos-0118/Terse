@@ -275,6 +275,7 @@ pub(super) fn register_extra_guards(
     tx: &EventTx,
 ) {
     super::permissions::clear_legacy_denials(webview);
+    super::permissions::hook_notifications(webview, tab, tx);
     let mut token = 0i64;
     let incognito = net.incognito;
     let proxied = net.tor || net.proxy.is_some();

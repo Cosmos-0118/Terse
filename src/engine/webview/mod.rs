@@ -146,6 +146,18 @@ pub enum WebEvent {
         kind: PermKind,
         quiet: bool,
     },
+    /// An allowed site posted a notification; show it, then call
+    /// `WebViewHost::report_notification`.
+    Notification {
+        tab: u64,
+        id: u64,
+        origin: String,
+        title: String,
+        body: String,
+        tag: String,
+    },
+    /// The page withdrew notification `id`.
+    NotificationClosed(u64),
 }
 
 mod cdp;
@@ -469,6 +481,11 @@ impl WebViewHost {
         if let Some(allow) = allow {
             permissions::answer_matching(url, kind, allow);
         }
+    }
+
+    /// The user clicked a notification's toast (`clicked`) or it went away.
+    pub fn report_notification(&self, id: u64, clicked: bool) {
+        permissions::report_notification(id, clicked);
     }
 
     /// Requests of `tab` can no longer be answered (it navigated away or closed).

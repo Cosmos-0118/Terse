@@ -4,6 +4,7 @@ use crate::model::omnibox::{self, Security, host_of};
 use crate::model::permissions::{self, PermKind};
 use crate::model::tab::Page;
 use crate::platform::gfx::Pt;
+use crate::platform::toast::ToastData;
 
 use super::{AppAction, ContextMenuEntry, TerseApp, WinCmd};
 
@@ -87,6 +88,51 @@ impl TerseApp {
             self.webview.set_permission(&url, kind, None);
         }
         self.show_toast(format!("Permissions reset for {}", site_name(&url)));
+    }
+
+    /// A site's notification arrives as a card in Terse's own toast.
+    pub(super) fn show_notification(
+        &mut self,
+        tab: u64,
+        id: u64,
+        origin: &str,
+        title: String,
+        body: String,
+        tag: String,
+    ) {
+        let icon = self
+            .tabs
+            .iter()
+            .find(|t| t.id == tab)
+            .and_then(|t| t.favicon_url.clone())
+            .and_then(|url| self.favicons.get(&url).map(|icon| (url, icon)));
+        self.notifications.insert(id, tab);
+        self.win_cmds.push(WinCmd::Toast(Box::new(ToastData {
+            id,
+            title,
+            body,
+            site: site_name(origin),
+            tag,
+            icon,
+        })));
+    }
+
+    /// The toast dropped a card without the user acting on it (replaced, or too many).
+    pub fn notification_gone(&mut self, id: u64) {
+        self.notifications.remove(&id);
+        self.webview.report_notification(id, false);
+    }
+
+    /// The user clicked a card (`clicked`: go to the tab that sent it) or dismissed it.
+    pub fn on_toast(&mut self, id: u64, clicked: bool) {
+        let tab = self.notifications.remove(&id);
+        self.webview.report_notification(id, clicked);
+        if clicked {
+            if let Some(tab) = tab.filter(|t| self.index_of(*t).is_some()) {
+                self.select(tab);
+            }
+            self.win_cmds.push(WinCmd::Activate);
+        }
     }
 
     pub(super) fn show_site_menu(&mut self, pos: Pt) {

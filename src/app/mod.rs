@@ -90,6 +90,8 @@ pub struct TerseApp {
     notice: Option<Notice>,
     /// A site's permission question showing in the toolbar.
     permission: Option<permissions::PermPrompt>,
+    /// Notification cards on screen: notification id -> the tab that posted it.
+    notifications: std::collections::HashMap<u64, u64>,
     toast: Option<(String, Instant)>,
     shield: Rc<AdblockShield>,
     pub webview: WebViewHost,
@@ -285,6 +287,7 @@ impl TerseApp {
             incognito_net,
             notice: None,
             permission: None,
+            notifications: std::collections::HashMap::new(),
             toast: None,
             favicons,
             file_icons: FileIcons::new(waker),
@@ -486,6 +489,14 @@ impl TerseApp {
                     if !quiet && self.index_of(tab).is_some() {
                         self.permission = Some(permissions::PermPrompt::new(tab, id, url, kind));
                     }
+                }
+                WebEvent::Notification { tab, id, origin, title, body, tag } => {
+                    self.show_notification(tab, id, &origin, title, body, tag);
+                }
+                WebEvent::NotificationClosed(id) => {
+                    self.notifications.remove(&id);
+                    self.webview.report_notification(id, false);
+                    self.win_cmds.push(WinCmd::ToastClose(id));
                 }
                 WebEvent::UrlChanged(id, url) => {
                     let left_site = self

@@ -20,6 +20,8 @@ pub const WM_APP_MENU: u32 = WM_APP + 7;
 pub const WM_APP_EDIT_NAV: u32 = WM_APP + 8;
 /// Autocomplete popup row click (`wparam` = row index, `lparam`: 0=open, 1=new tab, 2=remove).
 pub const WM_APP_OMNI_CLICK: u32 = WM_APP + 9;
+/// A notification toast was clicked or went away (`wparam` = notification id, `lparam`: 0=clicked, 1=closed).
+pub const WM_APP_TOAST: u32 = WM_APP + 10;
 /// Set while a `WM_APP_WAKE` is queued but not yet handled, so a burst of events
 /// (e.g. dozens of blocked ads) posts one message instead of one each.
 static WAKE_PENDING: AtomicBool = AtomicBool::new(false);

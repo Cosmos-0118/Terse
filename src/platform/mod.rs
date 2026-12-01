@@ -9,6 +9,7 @@ pub mod gfx;
 pub mod menu;
 pub mod session_owner;
 pub mod shell_icon;
+pub mod toast;
 pub mod tooltip;
 pub mod wake;
 pub mod window;
