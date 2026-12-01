@@ -1,5 +1,6 @@
 //! Requests the UI and window shell make of the browser controller.
 
+use crate::model::permissions::PermKind;
 use crate::model::settings::{DohProvider, SearchEngine, ThemeId};
 use crate::platform::gfx::Pt;
 
@@ -146,6 +147,19 @@ pub enum AppAction {
     AllowBlocked,
     /// Turn shields off (or back on) for the current site.
     ToggleSiteTrust,
+    /// The padlock was clicked: what this site may do, and the shield for it.
+    SiteMenu {
+        pos: Pt,
+    },
+    /// Answer the permission question in the toolbar.
+    AnswerPermission(bool),
+    /// Allow, block, or (`None`) ask again for one permission on the active site.
+    SetSitePermission {
+        kind: PermKind,
+        allow: Option<bool>,
+    },
+    /// Forget every permission saved for the active site.
+    ResetSitePermissions,
     UpdateFilterLists,
     SetSearchEngine(SearchEngine),
     SetTheme(ThemeId),

@@ -31,7 +31,8 @@ use windows_core::{BOOL, HSTRING, Interface, PCWSTR, PWSTR};
 use super::controller::{POPUP_ID_BASE, Slot, Spare, TabNav};
 use super::environment::ControllerCtx;
 use super::handlers::remove_script;
-use super::WebEvent;
+use super::{EventTx, WebEvent};
+use crate::model::permissions::PermKind;
 use crate::engine::adblock::{AdblockShield, Verdict};
 
 /// See `assets/filters/guard.js`.
@@ -270,7 +271,10 @@ pub(super) fn register_extra_guards(
     shield: &Rc<AdblockShield>,
     source: &Rc<RefCell<String>>,
     net: &super::IncognitoNetConfig,
+    tab: u64,
+    tx: &EventTx,
 ) {
+    super::permissions::clear_legacy_denials(webview);
     let mut token = 0i64;
     let incognito = net.incognito;
     let proxied = net.tor || net.proxy.is_some();
@@ -290,6 +294,7 @@ pub(super) fn register_extra_guards(
         {
             let shield = Rc::clone(shield);
             let source = Rc::clone(source);
+            let tx = tx.clone();
             let handler = PermissionRequestedEventHandler::create(Box::new(move |_, args| {
                 let Some(args) = args else { return Ok(()) };
                 let mut kind = COREWEBVIEW2_PERMISSION_KIND::default();
@@ -313,13 +318,16 @@ pub(super) fn register_extra_guards(
                     let _ = args.SetState(COREWEBVIEW2_PERMISSION_STATE_DENY);
                     return Ok(());
                 }
-                // "Click Allow to continue" traps ask for notifications with no gesture.
-                if kind == COREWEBVIEW2_PERMISSION_KIND_NOTIFICATIONS
-                    && !user.as_bool()
-                    && shield.is_enabled()
-                    && !shield.site_disabled(&source.borrow())
-                {
-                    let _ = args.SetState(COREWEBVIEW2_PERMISSION_STATE_DENY);
+                // Everything else the browser can ask about goes to the user (or to what they
+                // saved). A notification request nobody clicked for ("Click Allow to continue"
+                // traps) waits quietly instead of being refused: refusing is remembered by the
+                // engine, which left sites like WhatsApp unable to ask again.
+                if let Some(kind) = super::permissions::kind_from_web(kind) {
+                    let quiet = kind == PermKind::Notifications
+                        && !user.as_bool()
+                        && shield.is_enabled()
+                        && !shield.site_disabled(&source.borrow());
+                    super::permissions::on_request(tab, &tx, kind, quiet, &args);
                 }
                 Ok(())
             }));

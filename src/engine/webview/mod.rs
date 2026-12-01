@@ -32,6 +32,7 @@ use windows_core::{BOOL, Interface};
 use crate::engine::adblock::AdblockShield;
 use crate::model::blocklog::BlockKind;
 use crate::model::downloads::DownloadState;
+use crate::model::permissions::PermKind;
 use crate::model::shortcuts::Shortcut;
 use crate::platform::wake::Waker;
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -136,6 +137,15 @@ pub enum WebEvent {
     BrowsingDataCleared(Result<(), String>),
     /// The page's main video has played up to `secs` (0 = nothing to resume) on `url`.
     MediaTime { tab: u64, url: String, secs: f64 },
+    /// A page asked for a permission nobody has decided on yet (answer with
+    /// `WebViewHost::answer_permission`). `quiet` requests came without a click.
+    Permission {
+        tab: u64,
+        id: u64,
+        url: String,
+        kind: PermKind,
+        quiet: bool,
+    },
 }
 
 mod cdp;
@@ -146,6 +156,7 @@ mod guards;
 mod handlers;
 mod neterror;
 pub use neterror::set_search_template;
+mod permissions;
 mod startpage;
 pub use startpage::StartView;
 
@@ -442,6 +453,32 @@ impl WebViewHost {
         self.with_live(tab, |l| {
             cdp::open_history_entry_in_new_tab(&l.webview, delta, tx);
         });
+    }
+
+    /// The user answered a permission prompt.
+    pub fn answer_permission(&self, id: u64, allow: bool) {
+        permissions::answer(id, allow);
+    }
+
+    /// The user changed what `url`'s site may do (`None` = ask again): the engine's own copy
+    /// follows, and anything the page is waiting on is answered.
+    pub fn set_permission(&self, url: &str, kind: PermKind, allow: Option<bool>) {
+        if let Some(wv) = self.any_webview() {
+            permissions::sync_profile(&wv, url, kind, allow);
+        }
+        if let Some(allow) = allow {
+            permissions::answer_matching(url, kind, allow);
+        }
+    }
+
+    /// Requests of `tab` can no longer be answered (it navigated away or closed).
+    pub fn forget_permissions(&self, tab: u64) {
+        permissions::forget_tab(tab);
+    }
+
+    /// Permissions the site at `url` is waiting on an answer for.
+    pub fn waiting_permissions(&self, url: &str) -> Vec<PermKind> {
+        permissions::waiting_for(url)
     }
 
     pub fn reload(&self, tab: u64) {

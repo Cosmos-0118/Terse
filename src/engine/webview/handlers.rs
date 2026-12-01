@@ -1260,7 +1260,7 @@ impl ControllerCtx {
                     tab,
                 },
             );
-            guards::register_extra_guards(webview, &self.shield, &source, &self.net);
+            guards::register_extra_guards(webview, &self.shield, &source, &self.net, tab, &self.tx);
             // Custom HTTP/HTTPS proxy credentials (answered once per proxy URI to prevent 407 loops).
             if let Some(proxy) = &self.net.proxy
                 && let Some((user, pass)) = proxy.auth.clone()

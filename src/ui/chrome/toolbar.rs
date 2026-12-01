@@ -47,6 +47,8 @@ pub struct ToolbarData<'a> {
     pub site_trusted: bool,
     /// A popup (`true`) or redirect (`false`) was just blocked and can still be allowed.
     pub notice: Option<bool>,
+    /// A site is asking for a permission, e.g. "Allow notifications?".
+    pub permission: Option<&'a str>,
     /// Brief status pill in the toolbar (e.g. "Copied URL").
     pub toast: Option<&'a str>,
     pub search_engine: SearchEngine,
@@ -153,7 +155,8 @@ pub fn render(
     let shield_left = dl_left - BTN_GAP - shield_w;
     let toast = data.toast.filter(|_| full.w() >= 520.0);
     let toast_w = toast.map_or(0.0, |msg| ui.g.measure(msg, 12.0, false) + 34.0);
-    let pill = if toast.is_none() {
+    let ask = data.permission.filter(|_| toast.is_none() && full.w() >= 760.0);
+    let pill = if toast.is_none() && ask.is_none() {
         data.notice.filter(|_| full.w() >= 760.0)
     } else {
         None
@@ -162,7 +165,7 @@ pub fn render(
     let toast_left = shield_left - GAP - toast_w;
     let field_r = if toast.is_some() {
         toast_left - GAP
-    } else if pill.is_some() {
+    } else if pill.is_some() || ask.is_some() {
         pill_left - GAP
     } else {
         shield_left - GAP
@@ -172,6 +175,8 @@ pub fn render(
 
     if let Some(msg) = toast {
         toast_pill(ui, Rect::xywh(toast_left, cy - PILL_H / 2.0, toast_w, PILL_H), msg);
+    } else if let Some(question) = ask {
+        permission_pill(ui, Rect::xywh(pill_left, cy - PILL_H / 2.0, PILL_W, PILL_H), question, actions);
     } else if let Some(popup) = pill {
         notice_pill(ui, Rect::xywh(pill_left, cy - PILL_H / 2.0, PILL_W, PILL_H), popup, actions);
     }
@@ -289,9 +294,17 @@ fn address_field(
     let zoom_id = id_of("tb-zoom");
     let zoom_resp = zoom_layout.as_ref().map(|(_, r)| ui.interact(zoom_id, *r));
 
+    // The padlock (or "Not secure" mark) opens what this site may do.
+    let show_site = page == Page::Web && !editing && omnibox::security_of(&tab.url) != Security::Internal;
+    let site_rect = Rect::center_size(pt(rect.l + 18.0, rect.center().y), 26.0, 26.0);
+    let site_id = id_of("tb-site");
+    let site_resp = show_site.then(|| ui.interact(site_id, site_rect));
+
     let id = id_of("tb-omnibox");
     let resp = ui.interact(id, rect);
-    let inner_hovered = zoom_resp.is_some_and(|r| r.hovered) || star_resp.is_some_and(|r| r.hovered);
+    let inner_hovered = zoom_resp.is_some_and(|r| r.hovered)
+        || star_resp.is_some_and(|r| r.hovered)
+        || site_resp.is_some_and(|r| r.hovered);
     let h = ui.anim(id, ((resp.hovered && !inner_hovered) || editing) as u8 as f32, 0.14);
 
     ui.g.fill_rect(rect, FIELD_H / 2.0, theme::field().lerp(theme::field_hover(), h));
@@ -300,6 +313,18 @@ fn address_field(
     }
     if resp.clicked && !editing && !inner_hovered {
         actions.push(AppAction::BeginEdit);
+    }
+    if let Some(sr) = site_resp {
+        let sh = ui.anim(site_id, sr.hovered as u8 as f32, 0.12);
+        if sh > 0.0 {
+            ui.g.fill_rect(site_rect, site_rect.h() / 2.0, wash(sh, 0.0));
+        }
+        ui.tooltip(site_id, site_rect, "Site information and permissions");
+        if sr.clicked || sr.right_clicked {
+            actions.push(AppAction::SiteMenu {
+                pos: pt(site_rect.l - 4.0, rect.b + 6.0),
+            });
+        }
     }
 
     // Site security indicator.
@@ -447,6 +472,20 @@ fn notice_pill(ui: &mut Ui, rect: Rect, popup: bool, actions: &mut Vec<AppAction
     let trust = Rect::xywh(allow.r + 6.0, rect.t, 78.0, rect.h());
     if button(ui, id_of("tb-trust"), trust, "Trust site", true) {
         actions.push(AppAction::ToggleSiteTrust);
+    }
+}
+
+/// "Allow notifications? · Allow · Block": a site asks for something it needs a yes for.
+fn permission_pill(ui: &mut Ui, rect: Rect, question: &str, actions: &mut Vec<AppAction>) {
+    let label = Rect::ltrb(rect.l, rect.t, rect.l + 150.0, rect.b);
+    ui.g.text_ex(label, question, 12.0, theme::text(), Align::Left, false, true);
+    let allow = Rect::xywh(rect.l + 154.0, rect.t, 64.0, rect.h());
+    if button(ui, id_of("tb-perm-allow"), allow, "Allow", true) {
+        actions.push(AppAction::AnswerPermission(true));
+    }
+    let block = Rect::xywh(allow.r + 6.0, rect.t, 64.0, rect.h());
+    if button(ui, id_of("tb-perm-block"), block, "Block", true) {
+        actions.push(AppAction::AnswerPermission(false));
     }
 }
 

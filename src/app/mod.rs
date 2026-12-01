@@ -2,6 +2,7 @@
 
 pub mod actions;
 mod autocomplete;
+mod permissions;
 mod startpage;
 mod tabs;
 use std::rc::Rc;
@@ -87,6 +88,8 @@ pub struct TerseApp {
     pending_tor_url: Option<String>,
     incognito_net: IncognitoNetConfig,
     notice: Option<Notice>,
+    /// A site's permission question showing in the toolbar.
+    permission: Option<permissions::PermPrompt>,
     toast: Option<(String, Instant)>,
     shield: Rc<AdblockShield>,
     pub webview: WebViewHost,
@@ -281,6 +284,7 @@ impl TerseApp {
             pending_tor_url: None,
             incognito_net,
             notice: None,
+            permission: None,
             toast: None,
             favicons,
             file_icons: FileIcons::new(waker),
@@ -477,7 +481,21 @@ impl TerseApp {
                         t.load.reset();
                     }
                 }
+                WebEvent::Permission { tab, id, url, kind, quiet } => {
+                    // A request nobody clicked for waits: the padlock menu offers it.
+                    if !quiet && self.index_of(tab).is_some() {
+                        self.permission = Some(permissions::PermPrompt::new(tab, id, url, kind));
+                    }
+                }
                 WebEvent::UrlChanged(id, url) => {
+                    let left_site = self
+                        .tabs
+                        .iter()
+                        .find(|t| t.id == id)
+                        .is_some_and(|t| omnibox::origin_of(&t.url) != omnibox::origin_of(&url));
+                    if left_site {
+                        self.drop_permission_requests(id);
+                    }
                     if let Some(tab) = self.tab_mut(id) {
                         let new_site =
                             host_of(&tab.url) != host_of(&url) || tab.title == tab.fallback_title();
@@ -1589,6 +1607,10 @@ impl TerseApp {
                 }
             }
             AppAction::ToggleSiteTrust => self.toggle_site_trust(),
+            AppAction::SiteMenu { pos } => self.show_site_menu(pos),
+            AppAction::AnswerPermission(allow) => self.answer_permission(allow),
+            AppAction::SetSitePermission { kind, allow } => self.set_site_permission(kind, allow),
+            AppAction::ResetSitePermissions => self.reset_site_permissions(),
             AppAction::SetSearchEngine(e) => {
                 self.settings.search_engine = e;
                 self.settings.save();
@@ -2084,6 +2106,11 @@ impl TerseApp {
                     tab: &self.tabs[idx],
                     adblock_on: self.shield.is_enabled(),
                     site_trusted: self.shield.site_disabled(&self.tabs[idx].url),
+                    permission: self
+                        .permission
+                        .as_ref()
+                        .filter(|p| p.tab == active_id)
+                        .map(|p| p.question.as_str()),
                     notice: self
                         .notice
                         .as_ref()
