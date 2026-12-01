@@ -198,6 +198,9 @@ pub(super) struct TabNav {
     /// Address and scroll offset to restore once the tab's page has loaded again (the tab was
     /// discarded while hidden).
     pub(super) restore_scroll: RefCell<Option<(String, f64)>>,
+    /// Address and playback position (seconds) of the main video to resume once the page has
+    /// loaded again (session restore, or the tab was discarded while hidden).
+    pub(super) restore_media: RefCell<Option<(String, f64)>>,
     /// A real web page has loaded here (an empty popup that never gets one is closed).
     pub(super) committed_web: Cell<bool>,
     /// When the navigation chain in flight started.
@@ -275,6 +278,8 @@ pub(super) struct Shared {
     /// Where hidden tabs were scrolled to (address, offset), kept past a discard so the page
     /// can be put back where it was left.
     pub(super) scroll: HashMap<u64, (String, f64)>,
+    /// Playback positions to resume when a tab's view is next created (see [`media_script`]).
+    pub(super) media: HashMap<u64, (String, f64)>,
     /// Zoom factor and mute state of discarded tabs, re-applied when their view is recreated.
     pub(super) parked: HashMap<u64, (f64, bool)>,
     /// The shared Start Page web view (custom New Tab themes).
@@ -315,6 +320,23 @@ pub(super) fn restore_script(url: &str, y: f64) -> String {
          addEventListener(e,function(){{stop=true}},{{once:true,passive:true,capture:true}})}});\
          (function go(){{if(stop)return;scrollTo(0,y);\
          if(Math.abs(window.scrollY-y)>2&&t++<20)setTimeout(go,150)}})()}})({url},{y})"
+    )
+}
+
+/// Seeks the page's main video (the first one long enough to hold `secs`) to `secs` once it has
+/// loaded, keeps it there for a few seconds while the site's own player settles, and gives up as
+/// soon as the user presses a key, clicks, or the page moves to another address.
+pub(super) fn media_script(url: &str, secs: f64) -> String {
+    let url = serde_json::to_string(url).unwrap_or_default();
+    format!(
+        "(function(u,s){{var n=function(x){{return String(x).split('#')[0].replace(/\\/$/,'')}};\
+         if(n(location.href)!==n(u))return;var stop=false,tries=0,until=0;\
+         ['keydown','mousedown','touchstart'].forEach(function(e){{\
+         addEventListener(e,function(ev){{if(ev.isTrusted)stop=true}},{{once:true,passive:true,capture:true}})}});\
+         (function go(){{if(stop||n(location.href)!==n(u))return;var v=null,vs=document.getElementsByTagName('video');\
+         for(var i=0;i<vs.length;i++){{if(vs[i].readyState>=1&&isFinite(vs[i].duration)&&vs[i].duration>s+5){{v=vs[i];break}}}}\
+         if(v){{if(!until)until=Date.now()+4000;if(v.currentTime<s-3)v.currentTime=s;if(Date.now()<until)setTimeout(go,400);return}}\
+         if(tries++<120)setTimeout(go,500)}})()}})({url},{secs})"
     )
 }
 
@@ -444,5 +466,11 @@ mod tests {
     fn restore_script_embeds_escaped_url_and_offset() {
         let js = restore_script("https://a.test/?q=\"x\"", 812.0);
         assert!(js.contains(r#"("https://a.test/?q=\"x\"",812)"#), "{js}");
+    }
+
+    #[test]
+    fn media_script_embeds_escaped_url_and_position() {
+        let js = media_script("https://a.test/watch?v=\"x\"", 480.0);
+        assert!(js.contains(r#"("https://a.test/watch?v=\"x\"",480)"#), "{js}");
     }
 }

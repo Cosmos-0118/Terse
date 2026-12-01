@@ -46,6 +46,13 @@ pub struct SavedTab {
     pub favicon_url: Option<String>,
     #[serde(default)]
     pub pinned: bool,
+    /// Playback position (seconds) of the page's main video, resumed when the tab loads again.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub media_time: f64,
+}
+
+fn is_zero(v: &f64) -> bool {
+    *v == 0.0
 }
 
 /// Open tabs + frequently visited sites, persisted between runs.
@@ -227,6 +234,18 @@ mod tests {
     use super::*;
 
     #[test]
+    fn video_position_is_optional_on_disk() {
+        // Session files from before video positions existed still load, at position 0.
+        let old: SavedTab = serde_json::from_str(r#"{"url":"https://a.test/"}"#).unwrap();
+        assert_eq!(old.media_time, 0.0);
+        // A tab without a position doesn't write one; a tab with one round-trips it.
+        let none = serde_json::to_string(&SavedTab::default()).unwrap();
+        assert!(!none.contains("media_time"), "{none}");
+        let tab = SavedTab { media_time: 480.0, ..SavedTab::default() };
+        let back: SavedTab = serde_json::from_str(&serde_json::to_string(&tab).unwrap()).unwrap();
+        assert_eq!(back.media_time, 480.0);
+    }
+    #[test]
     fn tracks_and_hides_top_sites() {
         let mut s = Session::default();
         s.record_visit("https://www.github.com/rust-lang");
@@ -282,6 +301,7 @@ mod tests {
                     title: format!("Example article number {i} · Example Site"),
                     favicon_url: Some(format!("https://www.example{i}.com/favicon.ico")),
                     pinned: i < 2,
+                    media_time: 0.0,
                 });
             }
             for i in 0..sites {

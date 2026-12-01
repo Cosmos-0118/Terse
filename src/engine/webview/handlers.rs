@@ -400,6 +400,21 @@ fn parse_overlay(message: &str) -> Option<bool> {
     (ov.t == "ov").then_some(ov.v)
 }
 
+/// A media tracker `{"t":"media","h":href,"s":secs}` message: how far the main video played.
+fn parse_media(message: &str) -> Option<(String, f64)> {
+    #[derive(serde::Deserialize)]
+    struct Media {
+        t: String,
+        h: String,
+        s: f64,
+    }
+    if message.len() > 4096 {
+        return None;
+    }
+    let m: Media = serde_json::from_str(message).ok()?;
+    (m.t == "media" && m.s.is_finite() && m.s >= 0.0).then_some((m.h, m.s))
+}
+
 /// The clicked link of a page-guard `{"t":"click","h":href,"o":glass}` message (empty when
 /// the click wasn't on an `http(s)` link) and whether it hit an invisible full-viewport layer.
 /// `None` for any other message.
@@ -510,6 +525,7 @@ impl ControllerCtx {
             if self.shield.is_enabled() {
                 guards::set_guard_script(webview, &nav, true);
             }
+            guards::add_script(webview, guards::MEDIA_JS, |_| {});
             {
                 let env = env.clone();
                 let shield = Rc::clone(&self.shield);
@@ -668,6 +684,10 @@ impl ControllerCtx {
                         if let Some(open) = parse_overlay(&msg) {
                             telemetry::log!(tab, "OVERLAY-FOCUS", format_args!("{open}"));
                             nav.overlay_frame.set(open);
+                            return Ok(());
+                        }
+                        if let Some((url, secs)) = parse_media(&msg) {
+                            let _ = tx.send(WebEvent::MediaTime { tab, url, secs });
                             return Ok(());
                         }
                         let json =
@@ -981,6 +1001,10 @@ impl ControllerCtx {
                         let restore = nav.restore_scroll.borrow_mut().take();
                         if let (Some(wv), Some((url, y))) = (sender.as_ref(), restore) {
                             super::controller::run_script(wv, &super::controller::restore_script(&url, y), |_| {});
+                        }
+                        let resume = nav.restore_media.borrow_mut().take();
+                        if let (Some(wv), Some((url, secs))) = (sender.as_ref(), resume) {
+                            super::controller::run_script(wv, &super::controller::media_script(&url, secs), |_| {});
                         }
                         let (back, fwd) = nav_flags(sender.as_ref());
                         let _ = tx.send(WebEvent::NavState {

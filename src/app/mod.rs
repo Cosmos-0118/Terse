@@ -392,6 +392,7 @@ impl TerseApp {
                 }
                 tab.favicon_url = s.favicon_url.clone();
                 tab.pinned = s.pinned;
+                tab.media_time = s.media_time;
                 app.tabs.push(tab);
             }
             // Keep pinned tabs contiguous on the left even if session.json was edited manually.
@@ -480,6 +481,9 @@ impl TerseApp {
                     if let Some(tab) = self.tab_mut(id) {
                         let new_site =
                             host_of(&tab.url) != host_of(&url) || tab.title == tab.fallback_title();
+                        if !same_page(&tab.url, &url) {
+                            tab.media_time = 0.0;
+                        }
                         tab.url = url.clone();
                         if !self.incognito {
                             if url.starts_with("http") && new_site {
@@ -617,6 +621,18 @@ impl TerseApp {
                     if let Some(t) = self.tab_mut(tab) {
                         t.playing_audio = playing;
                         t.muted = muted;
+                    }
+                }
+                WebEvent::MediaTime { tab, url, secs } => {
+                    let incognito = self.incognito;
+                    if let Some(t) = self.tab_mut(tab)
+                        && same_page(&t.url, &url)
+                        && t.media_time != secs
+                    {
+                        t.media_time = secs;
+                        if !incognito {
+                            self.session_dirty = true;
+                        }
                     }
                 }
                 WebEvent::ZoomChanged(id, factor) => {
@@ -1807,6 +1823,7 @@ impl TerseApp {
                 title: t.title.clone(),
                 favicon_url: t.favicon_url.clone(),
                 pinned: t.pinned,
+                media_time: t.media_time,
             })
             .collect();
         self.session.active = self.active_index();
@@ -2374,6 +2391,14 @@ fn build_tiles(settings: &AppSettings, session: &Session) -> Vec<Tile> {
         }
     }
     tiles
+}
+
+/// Two addresses show the same page (fragments and a trailing slash aside).
+fn same_page(a: &str, b: &str) -> bool {
+    fn key(u: &str) -> &str {
+        u.split('#').next().unwrap_or(u).trim_end_matches('/')
+    }
+    key(a) == key(b)
 }
 
 fn to_physical_rect(r: Rect, scale: f32) -> PhysicalRect {

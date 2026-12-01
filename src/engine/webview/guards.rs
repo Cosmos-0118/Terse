@@ -36,6 +36,8 @@ use crate::engine::adblock::{AdblockShield, Verdict};
 
 /// See `assets/filters/guard.js`.
 const GUARD_JS: &str = include_str!("../../../assets/filters/guard.js");
+/// See `assets/filters/media.js`: reports the main video's playback position to the host.
+pub(super) const MEDIA_JS: &str = include_str!("../../../assets/filters/media.js");
 use crate::engine::telemetry;
 
 /// A click this recent is what a script-opened window is compared against.

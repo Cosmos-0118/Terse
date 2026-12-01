@@ -224,6 +224,8 @@ pub struct Tab {
     pub playing_audio: bool,
     pub muted: bool,
     pub zoom: f64,
+    /// Where the page's main video was (seconds) when last reported; 0 = nothing to resume.
+    pub media_time: f64,
 }
 
 impl Tab {
@@ -247,6 +249,7 @@ impl Tab {
             playing_audio: false,
             muted: false,
             zoom: 1.0,
+            media_time: 0.0,
         };
         tab.title = tab.fallback_title();
         tab

@@ -134,6 +134,8 @@ pub enum WebEvent {
     },
     /// `clear_browsing_data` finished: `Err` carries a message for the user.
     BrowsingDataCleared(Result<(), String>),
+    /// The page's main video has played up to `secs` (0 = nothing to resume) on `url`.
+    MediaTime { tab: u64, url: String, secs: f64 },
 }
 
 mod cdp;
@@ -221,6 +223,7 @@ impl WebViewHost {
                 queued: Vec::new(),
                 next_popup: 0,
                 scroll: HashMap::new(),
+                media: HashMap::new(),
                 parked: HashMap::new(),
                 start: Default::default(),
                 downloads: downloads::DownloadStore::new(next_download_id, download_dir),
@@ -306,6 +309,18 @@ impl WebViewHost {
             .is_some_and(|s| s.live.is_some())
     }
 
+    /// Resume the main video at `secs` when `tab`'s view is next created on `url` (a restored or
+    /// discarded tab coming back). Ignored if the tab already has a view.
+    pub fn resume_media(&mut self, tab: u64, url: &str, secs: f64) {
+        if !secs.is_finite() || secs <= 0.0 {
+            return;
+        }
+        let mut sh = self.shared.borrow_mut();
+        if !sh.slots.contains_key(&tab) {
+            sh.media.insert(tab, (url.to_string(), secs));
+        }
+    }
+
     /// Create (lazily) the webview for `tab` and load `url` in it.
     pub fn navigate(&mut self, tab: u64, url: &str) {
         {
@@ -326,6 +341,11 @@ impl WebViewHost {
                 && page_key(&saved) == page_key(url)
             {
                 *nav.restore_scroll.borrow_mut() = Some((saved, y));
+            }
+            if let Some((saved, secs)) = sh.media.remove(&tab)
+                && page_key(&saved) == page_key(url)
+            {
+                *nav.restore_media.borrow_mut() = Some((saved, secs));
             }
             sh.slots.insert(
                 tab,
@@ -548,6 +568,7 @@ impl WebViewHost {
         let mut sh = self.shared.borrow_mut();
         sh.scroll.remove(&tab);
         sh.parked.remove(&tab);
+        sh.media.remove(&tab);
     }
 
     /// Close the web view but keep what is needed to put the page back (discarded tab).

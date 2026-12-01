@@ -35,11 +35,18 @@ impl TerseApp {
     /// Insert a tab at `index`, select it, and start loading it.
     pub(super) fn open_tab(&mut self, url: &str, index: usize) -> u64 {
         let id = self.alloc_id();
-        let tab = Tab::new(id, url);
+        self.insert_tab(Tab::new(id, url), index)
+    }
+
+    /// Insert a prepared tab at `index` (after any pinned tabs), select it, and start loading it.
+    /// Whatever the tab carries (title, video position) is in place before its page loads.
+    fn insert_tab(&mut self, tab: Tab, index: usize) -> u64 {
+        let id = tab.id;
+        let new_tab_page = tab.page() == Page::NewTab;
         let at = index.max(self.pinned_count()).min(self.tabs.len());
         self.tabs.insert(at, tab);
         self.select(id);
-        if Page::of(url) == Page::NewTab {
+        if new_tab_page {
             self.begin_edit();
         }
         self.session_dirty = true;
@@ -72,6 +79,9 @@ impl TerseApp {
         if tab.page() == Page::Web {
             if !self.webview.has(id) {
                 let url = tab.url.clone();
+                if tab.media_time > 0.0 {
+                    self.webview.resume_media(id, &url, tab.media_time);
+                }
                 if let Some(t) = self.tab_mut(id) {
                     t.loading = true;
                     t.load.start();
@@ -102,6 +112,8 @@ impl TerseApp {
                 title: tab.title,
                 favicon_url: tab.favicon_url,
                 pinned: false,
+                // Its fresh tab id on reopen keeps this position from reaching any other tab.
+                media_time: tab.media_time,
             });
             if self.closed.len() > MAX_CLOSED_TABS {
                 self.closed.remove(0);
@@ -153,11 +165,18 @@ impl TerseApp {
         }
         if let Some(saved) = self.closed.pop() {
             let at = self.active_index() + 1;
-            let id = self.open_tab(&saved.url, at);
-            if let Some(tab) = self.tab_mut(id) {
+            // Build the tab with its old title, icon and video position before it is selected:
+            // `select` hands the position to the engine under this tab's new id, and only for
+            // this address, before the page starts loading.
+            let mut tab = Tab::new(self.alloc_id(), &saved.url);
+            if !saved.title.is_empty() {
                 tab.title = saved.title;
-                tab.favicon_url = saved.favicon_url;
             }
+            tab.favicon_url = saved.favicon_url;
+            if saved.media_time.is_finite() && saved.media_time > 0.0 {
+                tab.media_time = saved.media_time;
+            }
+            self.insert_tab(tab, at);
         }
     }
 
