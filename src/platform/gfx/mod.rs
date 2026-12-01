@@ -695,6 +695,11 @@ impl Gfx {
 
     /// Draw a straight-alpha RGBA image, caching the GPU/CPU bitmap under `key`.
     pub fn image(&mut self, key: &str, w: u32, h: u32, rgba: &[u8], dest: Rect) {
+        self.image_alpha(key, w, h, rgba, dest, 1.0);
+    }
+
+    /// [`Gfx::image`] drawn at `opacity` (0..=1).
+    pub fn image_alpha(&mut self, key: &str, w: u32, h: u32, rgba: &[u8], dest: Rect, opacity: f32) {
         if !self.bitmaps.contains_key(key) {
             let mut bgra = Vec::with_capacity(rgba.len());
             for px in rgba.chunks_exact(4) {
@@ -729,7 +734,7 @@ impl Gfx {
                 self.rt().DrawBitmap(
                     bmp,
                     Some(&d2d_rect(dest)),
-                    1.0,
+                    opacity.clamp(0.0, 1.0),
                     D2D1_BITMAP_INTERPOLATION_MODE_LINEAR,
                     None,
                 );

@@ -62,9 +62,12 @@ const PROGRESS_INTERVAL: Duration = Duration::from_millis(100);
 const SYNC_INTERVAL: Duration = Duration::from_millis(250);
 /// Maximum time to wait for WebView2 to honour `Cancel()` before reconciling locally.
 const CANCEL_TIMEOUT: Duration = Duration::from_millis(1500);
-/// Minimum time a target file must sit stably at its full expected size on disk (with no
-/// `.crdownload` sibling) before reconciling a stuck `InProgress` download as completed.
-const DISK_COMPLETE_STABLE: Duration = Duration::from_millis(1500);
+/// How long a live operation may sit at its full expected size on disk while WebView2 still
+/// reports `InProgress` before it is reconciled as completed. Chromium keeps a finished transfer
+/// `InProgress` while Windows attachment services / antivirus scan it (several seconds for a
+/// large executable, and the scan may still quarantine the file), so this is only a last-resort
+/// fallback for operations that never report their final state.
+const DISK_COMPLETE_STABLE: Duration = Duration::from_secs(20);
 
 pub(super) struct LiveOp {
     pub(super) op: ICoreWebView2DownloadOperation,
@@ -499,8 +502,12 @@ fn force_finalize(
     });
 }
 
-/// Returns the file's byte length if the target file is already present on disk, readable,
-/// has no `.crdownload` sibling, and (when `expected_total` is known) matches the full size.
+/// Returns the file's byte length if the target file is already present on disk, has no
+/// `.crdownload` sibling, and (when `expected_total` is known) matches the full size.
+///
+/// Runs on the UI thread, so it only reads metadata and never opens the file for reading: opening
+/// a freshly written executable makes on-access antivirus scan it synchronously, which froze the
+/// whole browser for hundreds of milliseconds per poll while a large `.exe` was finishing.
 pub(super) fn disk_completed_size(path: &str, expected_total: Option<u64>) -> Option<u64> {
     if path.is_empty() {
         return None;
@@ -520,8 +527,6 @@ pub(super) fn disk_completed_size(path: &str, expected_total: Option<u64>) -> Op
     {
         return None;
     }
-    // Verify Chromium is no longer holding an exclusive write lock on the file.
-    std::fs::File::open(p).ok()?;
     Some(meta.len())
 }
 

@@ -17,10 +17,13 @@ use crate::model::omnibox::host_of;
 use crate::platform::gfx::{Align, Color, Rect, pt};
 use crate::ui::widgets::{button, icon_button, toggle, wash};
 use crate::ui::{Ui, icons, id_of, theme};
+use crate::engine::file_icon::FileIcons;
 
 const CONTENT_MAX: f32 = 760.0;
-const LIVE_CARD_H: f32 = 96.0;
-const ROW_H: f32 = 68.0;
+const LIVE_ROW_H: f32 = 76.0;
+const ROW_H: f32 = 60.0;
+/// Native file icon size in history rows (DIPs).
+const ICON: f32 = 32.0;
 const PAD_X: f32 = 16.0;
 const SEARCH_H: f32 = 38.0;
 const FILTER_H: f32 = 28.0;
@@ -72,7 +75,8 @@ pub struct DownloadsState {
     confirm_clear: bool,
     show_settings: bool,
     view: View,
-    /// Cached `Path::exists` results for completed entries, refreshed on revision change or ~3s.
+    /// Cached `Path::exists` results for completed entries, refreshed when the completed set
+    /// changes or every ~3s.
     exists: HashMap<u64, bool>,
     exists_rev: u64,
     exists_at: Option<Instant>,
@@ -142,7 +146,16 @@ impl DownloadsState {
     }
 
     fn refresh_exists(&mut self, data: &DownloadsData<'_>) {
-        let stale = self.exists_rev != data.revision
+        // Keyed on the set of completed entries, not `data.revision`: progress ticks bump the
+        // revision ~10x/s and must not re-stat every finished file on the UI thread.
+        let completed = data
+            .entries
+            .iter()
+            .filter(|e| e.state == DownloadState::Completed)
+            .fold(0xcbf2_9ce4_8422_2325u64, |h, e| {
+                (h ^ e.id).wrapping_mul(0x0100_0000_01b3)
+            });
+        let stale = self.exists_rev != completed
             || self
                 .exists_at
                 .is_none_or(|t| t.elapsed() >= Duration::from_secs(3));
@@ -156,7 +169,7 @@ impl DownloadsState {
                     .insert(e.id, !e.path.is_empty() && Path::new(&e.path).exists());
             }
         }
-        self.exists_rev = data.revision;
+        self.exists_rev = completed;
         self.exists_at = Some(Instant::now());
     }
 
@@ -171,6 +184,7 @@ pub fn render(
     full: Rect,
     state: &mut DownloadsState,
     data: DownloadsData<'_>,
+    icons: &mut FileIcons,
     actions: &mut Vec<AppAction>,
 ) {
     // Expire transient "Copied" checkmarks cleanly.
@@ -262,21 +276,31 @@ pub fn render(
                 format!("In progress · {}", state.view.live.len())
             };
             ui.g.text_ex(head_r, &live_title, 12.5, theme::text_dim(), Align::Left, true, true);
-            if data.summary.total_speed_bps > 0 {
+            if state.view.live.len() > 1 && data.summary.total_speed_bps > 0 {
                 let spd = format_speed(data.summary.total_speed_bps);
-                ui.g.text_ex(head_r, &spd, 12.0, theme::accent(), Align::Right, true, true);
+                ui.g.text_ex(head_r, &spd, 11.5, theme::text_faint(), Align::Right, false, true);
             }
             y += 28.0;
 
-            for &idx in &state.view.live {
-                let entry = &data.entries[idx];
-                let card = Rect::xywh(x, y, w, LIVE_CARD_H);
-                if card.b >= full.t - 100.0 && card.t <= full.b + 100.0 {
-                    live_card(ui, card, entry, actions);
+            let card_h = state.view.live.len() as f32 * LIVE_ROW_H;
+            let card = Rect::xywh(x, y, w, card_h);
+            if card.b >= full.t - 100.0 && card.t <= full.b + 100.0 {
+                kit::panel(ui, card);
+                for (row_i, &idx) in state.view.live.iter().enumerate() {
+                    let row = Rect::xywh(x, y + row_i as f32 * LIVE_ROW_H, w, LIVE_ROW_H);
+                    if row_i > 0 {
+                        let sep = row.t.round() + 0.5;
+                        ui.g.line(
+                            pt(x + PAD_X + ICON + 14.0, sep),
+                            pt(x + w - PAD_X, sep),
+                            theme::divider(),
+                            1.0,
+                        );
+                    }
+                    live_row(ui, row, &data.entries[idx], icons, actions);
                 }
-                y += LIVE_CARD_H + 10.0;
             }
-            y += 10.0;
+            y += card_h + 20.0;
         }
 
         // Date-grouped finished / interrupted downloads.
@@ -302,9 +326,9 @@ pub fn render(
                     }
                     if row_i > 0 {
                         let sep = row.t.round() + 0.5;
-                        // Inset hairline divider past the file badge (Chrome / macOS style).
+                        // Inset hairline divider aligned with the text (Chrome / macOS style).
                         ui.g.line(
-                            pt(x + PAD_X + 56.0, sep),
+                            pt(x + PAD_X + ICON + 14.0, sep),
                             pt(x + w - PAD_X, sep),
                             theme::divider(),
                             1.0,
@@ -313,7 +337,7 @@ pub fn render(
                     let entry = &data.entries[entry_idx];
                     let file_exists = state.exists.get(&entry.id).copied().unwrap_or(false);
                     let just_copied = state.copied.is_some_and(|(cid, _)| cid == entry.id);
-                    history_row(ui, row, entry, file_exists, just_copied, data.offset, actions);
+                    history_row(ui, row, entry, file_exists, just_copied, data.offset, icons, actions);
                 }
             }
             y += card_h + 20.0;
@@ -701,183 +725,149 @@ fn filter_tabs(
     cy + FILTER_H
 }
 
-fn live_card(ui: &mut Ui, card: Rect, entry: &DownloadEntry, actions: &mut Vec<AppAction>) {
+/// One transfer in progress, laid out like a history row (Edge / Safari downloads): the native
+/// icon, the name, a slim progress bar and a single line of telemetry, with round Pause/Resume
+/// and Cancel buttons centred on the right.
+fn live_row(
+    ui: &mut Ui,
+    row: Rect,
+    entry: &DownloadEntry,
+    icons: &mut FileIcons,
+    actions: &mut Vec<AppAction>,
+) {
     let paused = entry.state == DownloadState::Paused;
-    let accent = if paused { theme::warn() } else { theme::accent() };
+    let cy = row.center().y;
+    let btn = 32.0;
 
-    ui.g.fill_rect(card, kit::RADIUS, theme::card());
-    ui.g.stroke_rect(card, kit::RADIUS, accent.mul_alpha(0.28), 1.0);
+    // The file type's native icon (the file is still being written, so never its own icon).
+    let icon_r = Rect::xywh(row.l + PAD_X, cy - ICON / 2.0, ICON, ICON);
+    file_icon(ui, icons, icon_r, entry, false, if paused { 0.6 } else { 1.0 });
 
-    // Left file badge with extension micro-tag.
-    let badge = Rect::xywh(card.l + PAD_X, card.t + 16.0, 44.0, 44.0);
-    draw_file_badge(ui, badge, entry, accent.mul_alpha(0.13), accent);
-
-    // Top row: filename on left, clear Pause/Resume + Cancel pill buttons on right.
-    let compact = card.w() < 520.0;
-    let btn_h = 28.0;
-    let btn_y = card.t + 14.0;
-    let mut right = card.r - PAD_X;
-
-    // Cancel button (warms toward danger on hover).
-    let cancel_w = if compact { btn_h } else { 64.0 };
-    let cancel_r = Rect::xywh(right - cancel_w, btn_y, cancel_w, btn_h);
+    // Round icon buttons, right to left: Cancel, then Pause / Resume.
+    let cancel_r = Rect::xywh(row.r - PAD_X - btn, cy - btn / 2.0, btn, btn);
     let cancel_id = id_of(("dl-cancel", entry.id));
     let cancel_resp = ui.interact(cancel_id, cancel_r);
     ui.tooltip(cancel_id, cancel_r, "Cancel download");
     let (ch, cp) = ui.hover_press(cancel_id, &cancel_resp);
-    let cancel_bg = theme::chip()
-        .mul_alpha(0.7)
-        .lerp(theme::danger().mul_alpha(0.18), ch)
-        .lerp(theme::danger().mul_alpha(0.28), cp);
-    ui.g.fill_rect(cancel_r, 8.0, cancel_bg);
-    let cancel_fg = theme::text_dim().lerp(theme::danger(), ch);
-    if compact {
-        icons::close(&mut ui.g, cancel_r.center(), 10.5, cancel_fg);
-    } else {
-        ui.g.text_ex(cancel_r, "Cancel", 12.0, cancel_fg, Align::Center, false, true);
-    }
+    let bg = theme::chip()
+        .lerp(theme::danger().mul_alpha(0.16), ch)
+        .lerp(theme::danger().mul_alpha(0.26), cp);
+    ui.g.fill_rect(cancel_r, btn / 2.0, bg);
+    let fg = theme::icon().lerp(theme::danger(), ch);
+    icons::close(&mut ui.g, cancel_r.center(), 10.0, fg);
     if cancel_resp.clicked {
         actions.push(AppAction::CancelDownload(entry.id));
     }
-    right = cancel_r.l - 6.0;
+    let mut controls_l = cancel_r.l;
 
-    // Pause / Resume button.
     let can_toggle = entry.state == DownloadState::InProgress || (paused && entry.can_resume);
     if can_toggle {
-        let label = if paused { "Resume" } else { "Pause" };
-        let toggle_w = if compact { btn_h } else { 68.0 };
-        let toggle_r = Rect::xywh(right - toggle_w, btn_y, toggle_w, btn_h);
+        let toggle_r = Rect::xywh(cancel_r.l - 8.0 - btn, cy - btn / 2.0, btn, btn);
         let toggle_id = id_of(("dl-toggle", entry.id));
         let toggle_resp = ui.interact(toggle_id, toggle_r);
-        ui.tooltip(toggle_id, toggle_r, if paused { "Resume download" } else { "Pause download" });
+        ui.tooltip(toggle_id, toggle_r, if paused { "Resume" } else { "Pause" });
         let (th, tp) = ui.hover_press(toggle_id, &toggle_resp);
-        let toggle_bg = if paused {
-            theme::accent()
-                .mul_alpha(0.16 + 0.08 * th + 0.08 * tp)
+        let (bg, fg) = if paused {
+            (
+                theme::accent().mul_alpha(0.16 + 0.08 * th + 0.08 * tp),
+                theme::accent(),
+            )
         } else {
-            theme::chip()
-                .lerp(theme::chip_hover(), th)
-                .lerp(theme::button_press(), tp)
+            (
+                theme::chip().lerp(theme::chip_hover(), th).lerp(theme::button_press(), tp),
+                theme::icon().lerp(theme::text(), th),
+            )
         };
-        ui.g.fill_rect(toggle_r, 8.0, toggle_bg);
-        let toggle_fg = if paused { theme::accent() } else { theme::text() };
-        if compact {
-            if paused {
-                icons::play(&mut ui.g, toggle_r.center(), 12.5, toggle_fg);
-            } else {
-                icons::pause(&mut ui.g, toggle_r.center(), 12.5, toggle_fg);
-            }
+        ui.g.fill_rect(toggle_r, btn / 2.0, bg);
+        if paused {
+            icons::play(&mut ui.g, pt(toggle_r.center().x + 1.0, cy), 13.0, fg);
         } else {
-            ui.g.text_ex(toggle_r, label, 12.0, toggle_fg, Align::Center, paused, true);
+            icons::pause(&mut ui.g, toggle_r.center(), 14.0, fg);
         }
         if toggle_resp.clicked {
-            if paused {
-                actions.push(AppAction::ResumeDownload(entry.id));
+            actions.push(if paused {
+                AppAction::ResumeDownload(entry.id)
             } else {
-                actions.push(AppAction::PauseDownload(entry.id));
-            }
+                AppAction::PauseDownload(entry.id)
+            });
         }
-        right = toggle_r.l - 10.0;
+        controls_l = toggle_r.l;
     }
 
-    let text_l = badge.r + 14.0;
-    let bar_r = card.r - PAD_X;
-    let bar_w = (bar_r - text_l).max(80.0);
+    let text_l = icon_r.r + 14.0;
+    let text_r = (controls_l - 20.0).max(text_l + 80.0);
 
-    // Filename.
+    // Name.
     ui.g.text_ex(
-        Rect::ltrb(text_l, card.t + 15.0, right.max(text_l + 60.0), card.t + 36.0),
+        Rect::ltrb(text_l, cy - 26.0, text_r, cy - 8.0),
         &entry.filename,
-        14.0,
+        13.5,
         theme::text(),
         Align::Left,
         true,
         true,
     );
 
-    // Telemetry line (left: progress/speed/ETA, right: source host).
-    let host = host_of(&entry.url);
-    let host_w = host
-        .as_deref()
-        .map_or(0.0, |h| (ui.g.measure(h, 11.5, false) + 12.0).min(bar_w * 0.35));
-    let meta_r = (bar_r - host_w).max(text_l + 60.0);
-
-    let mut meta = Vec::with_capacity(4);
-    if paused {
-        meta.push("Paused".to_string());
-    }
-    if let Some(total) = entry.total_bytes {
-        let pct = entry
-            .progress()
-            .map(|p| format!(" ({}%)", (p * 100.0).round() as u32))
-            .unwrap_or_default();
-        if entry.received_bytes == 0 && !paused {
-            meta.push(format!("Starting… · {}", format_bytes(total)));
-        } else {
-            meta.push(format!(
-                "{} / {}{pct}",
-                format_bytes(entry.received_bytes),
-                format_bytes(total)
-            ));
-        }
-    } else if entry.received_bytes > 0 {
-        meta.push(format_bytes(entry.received_bytes));
-    } else if !paused {
-        meta.push("Starting…".to_string());
-    }
-    if !paused && entry.speed_bps > 0 {
-        meta.push(format_speed(entry.speed_bps));
-    }
-    if !paused
-        && let Some(eta) = entry.eta_secs
-    {
-        meta.push(format_eta(eta));
-    }
-    let meta_str = meta.join(" · ");
-    let meta_col = if paused { theme::warn() } else { theme::text_dim() };
-    ui.g.text_ex(
-        Rect::ltrb(text_l, card.t + 40.0, meta_r, card.t + 58.0),
-        &meta_str,
-        12.0,
-        meta_col,
-        Align::Left,
-        false,
-        true,
-    );
-    if let Some(h) = host
-        && host_w > 0.0
-    {
-        ui.g.text_ex(
-            Rect::ltrb(meta_r + 6.0, card.t + 40.0, bar_r, card.t + 58.0),
-            &h,
-            11.5,
-            theme::text_faint(),
-            Align::Right,
-            false,
-            true,
-        );
-    }
-
-    // Bottom progress track spanning full content width.
-    let bar = Rect::xywh(text_l, card.b - 19.0, bar_w, 4.5);
-    ui.g.fill_rect(bar, 2.25, theme::divider());
+    // Progress bar, the width of the text column.
+    let bar = Rect::ltrb(text_l, cy - 2.0, text_r, cy + 2.0);
+    ui.g.fill_rect(bar, 2.0, theme::divider());
+    let fill_col = if paused { theme::text_faint() } else { theme::accent() };
     let known_started = entry.progress().filter(|_| entry.received_bytes > 0 || paused);
     if let Some(p) = known_started {
         let eased = ui.anim(id_of(("dl-bar", entry.id)), p, 0.14);
-        let fill_w = (bar.w() * eased).clamp(4.5, bar.w());
-        ui.g.fill_rect(Rect::xywh(bar.l, bar.t, fill_w, bar.h()), 2.25, accent);
+        let fill_w = (bar.w() * eased).clamp(4.0, bar.w());
+        ui.g.fill_rect(Rect::xywh(bar.l, bar.t, fill_w, bar.h()), 2.0, fill_col);
     } else if !paused {
-        // Smooth indeterminate sliding bar while negotiating or when total size is unknown.
+        // Indeterminate sweep while negotiating or when the total size is unknown.
         let seg_w = (bar.w() * 0.28).clamp(36.0, 120.0);
         let phase = ((ui.time * 0.65) % 1.0) as f32;
         let x0 = bar.l - seg_w + (bar.w() + seg_w) * phase;
         ui.g.push_clip(bar);
-        ui.g.fill_rect(Rect::xywh(x0, bar.t, seg_w, bar.h()), 2.25, accent);
+        ui.g.fill_rect(Rect::xywh(x0, bar.t, seg_w, bar.h()), 2.0, fill_col);
         ui.g.pop_clip();
         ui.request_animation();
     }
+
+    // Telemetry: amount on the left, speed and time left (or state) on the right.
+    let amount = match (entry.total_bytes, entry.received_bytes) {
+        (Some(total), 0) if !paused => format!("Starting \u{00b7} {}", format_bytes(total)),
+        (Some(total), got) => format!("{} of {}", format_bytes(got), format_bytes(total)),
+        (None, got) if got > 0 => format_bytes(got),
+        _ if paused => String::new(),
+        _ => "Starting\u{2026}".to_string(),
+    };
+    let status = if paused {
+        "Paused".to_string()
+    } else {
+        let mut parts = Vec::with_capacity(2);
+        if entry.speed_bps > 0 {
+            parts.push(format_speed(entry.speed_bps));
+        }
+        if let Some(eta) = entry.eta_secs {
+            parts.push(format_eta(eta));
+        }
+        parts.join(" \u{00b7} ")
+    };
+    let meta = Rect::ltrb(text_l, cy + 8.0, text_r, cy + 25.0);
+    let status_w = if status.is_empty() { 0.0 } else { ui.g.measure(&status, 12.0, false) + 12.0 };
+    let status_col = if paused { theme::warn() } else { theme::text_faint() };
+    ui.g.text_ex(
+        Rect::ltrb(meta.l, meta.t, (meta.r - status_w).max(meta.l + 40.0), meta.b),
+        &amount,
+        12.0,
+        theme::text_dim(),
+        Align::Left,
+        false,
+        true,
+    );
+    if !status.is_empty() {
+        ui.g.text_ex(meta, &status, 12.0, status_col, Align::Right, false, true);
+    }
 }
 
+/// One finished or interrupted download. At rest it shows only the file's native icon, its name,
+/// one quiet metadata line and the time. On hover the time gives way to the row's actions
+/// (Linear / Gmail style), so a long list stays calm and scannable.
 #[allow(clippy::too_many_arguments)]
 fn history_row(
     ui: &mut Ui,
@@ -886,297 +876,185 @@ fn history_row(
     file_exists: bool,
     just_copied: bool,
     offset: i64,
+    icons: &mut FileIcons,
     actions: &mut Vec<AppAction>,
 ) {
     let completed = entry.state == DownloadState::Completed;
     let can_open = completed && file_exists;
     let cy = row.center().y;
-    let btn_sz = 30.0;
+    let btn = 30.0;
+    let gap = 2.0;
 
-    // Register right-hand interactive controls BEFORE the row so clicks land cleanly.
-    let remove_r = Rect::xywh(row.r - PAD_X - btn_sz, cy - btn_sz / 2.0, btn_sz, btn_sz);
-    let copy_r = Rect::xywh(remove_r.l - 4.0 - btn_sz, cy - btn_sz / 2.0, btn_sz, btn_sz);
-
+    // Actions, right to left: remove, copy link, then show in folder (or download again).
+    // Registered before the row so their clicks win over the row's.
+    let right = row.r - PAD_X + 7.0;
+    let remove_r = Rect::xywh(right - btn, cy - btn / 2.0, btn, btn);
+    let copy_r = Rect::xywh(remove_r.l - gap - btn, cy - btn / 2.0, btn, btn);
+    let prim_r = Rect::xywh(copy_r.l - gap - btn, cy - btn / 2.0, btn, btn);
     let rm_id = id_of(("dl-rm", entry.id));
     let cp_id = id_of(("dl-cp", entry.id));
+    let prim_id = id_of(("dl-prim", entry.id));
     let rm_resp = ui.interact(rm_id, remove_r);
     let cp_resp = ui.interact(cp_id, copy_r);
+    let prim_resp = ui.interact(prim_id, prim_r);
 
-    // Primary right action: "Show in folder" icon button when file exists, or labelled "Retry" pill when not.
-    let prim_w = if can_open { btn_sz } else { 64.0 };
-    let primary_r = Rect::xywh(copy_r.l - 6.0 - prim_w, cy - 14.0, prim_w, 28.0);
-    let prim_id = id_of(("dl-prim", entry.id));
-    let prim_resp = ui.interact(prim_id, primary_r);
-
-    let mut content_r = primary_r.l - 12.0;
-
-    // Optional hover "Open" pill for files present on disk.
-    let show_open_slot = can_open && row.w() >= 520.0;
-    let open_r = Rect::xywh(primary_r.l - 6.0 - 58.0, cy - 14.0, 58.0, 28.0);
-    let open_id = id_of(("dl-open", entry.id));
-    let open_resp = if show_open_slot {
-        content_r = open_r.l - 12.0;
-        Some(ui.interact(open_id, open_r))
-    } else {
-        None
-    };
-
-    // Row click opens the file when available.
     let row_id = id_of(("dl-row", entry.id));
     let row_resp = ui.interact(row_id, row);
     let (h, p) = ui.hover_press(row_id, &row_resp);
-    let show_secondary = h > 0.01
+    let hovered = row_resp.hovered
         || rm_resp.hovered
         || cp_resp.hovered
         || prim_resp.hovered
-        || open_resp.is_some_and(|r| r.hovered)
         || just_copied;
+    let reveal = ui.anim(id_of(("dl-reveal", entry.id)), hovered as u8 as f32, 0.12);
     if h > 0.0 {
-        let inset = Rect::ltrb(row.l + 6.0, row.t + 4.0, row.r - 6.0, row.b - 4.0);
-        ui.g.fill_rect(inset, 8.0, wash(h, p));
+        let inset = Rect::ltrb(row.l + 5.0, row.t + 3.0, row.r - 5.0, row.b - 3.0);
+        ui.g.fill_rect(inset, 9.0, wash(h * 0.85, p));
     }
 
-    // Left file badge with category icon + micro extension tag.
-    let badge = Rect::xywh(row.l + PAD_X, cy - 21.0, 42.0, 42.0);
-    let (badge_bg, badge_fg) = badge_colors(entry, file_exists);
-    draw_file_badge(ui, badge, entry, badge_bg, badge_fg);
+    // Native icon; faded when there is no file to open.
+    let icon_r = Rect::xywh(row.l + PAD_X, cy - ICON / 2.0, ICON, ICON);
+    file_icon(ui, icons, icon_r, entry, file_exists, if can_open { 1.0 } else { 0.4 });
 
-    // Text hierarchy.
-    let text_l = badge.r + 14.0;
-    let name_col = if can_open {
-        theme::text().lerp(theme::accent(), h * 0.45)
-    } else if entry.state == DownloadState::Failed {
-        theme::text_dim()
-    } else {
-        theme::text_faint()
-    };
+    // Name and metadata, kept clear of the action strip so nothing reflows on hover.
+    let text_l = icon_r.r + 14.0;
+    let text_r = (prim_r.l - 10.0).max(text_l + 60.0);
+    let name_col = if can_open { theme::text() } else { theme::text_dim() };
+    ui.g.text_ex(
+        Rect::ltrb(text_l, cy - 19.0, text_r, cy - 1.0),
+        &entry.filename,
+        13.5,
+        name_col,
+        Align::Left,
+        true,
+        true,
+    );
 
-    // Inline subtle status pill for non-openable entries (Removed / Canceled / Failed).
-    let pill = match entry.state {
-        DownloadState::Completed if file_exists => None,
-        DownloadState::Completed => Some(("Removed", theme::text_faint())),
-        DownloadState::Canceled => Some(("Canceled", theme::text_faint())),
-        DownloadState::Failed => Some(("Failed", theme::danger())),
-        DownloadState::InProgress | DownloadState::Paused => None,
-    };
-    let mut name_r_max = content_r;
-    if let Some((pill_txt, pill_col)) = pill {
-        let name_w = ui.g.measure(&entry.filename, 13.5, can_open);
-        let pill_w = ui.g.measure(pill_txt, 10.5, true) + 12.0;
-        let max_name = (content_r - pill_w - 8.0).max(text_l + 60.0);
-        let pill_x = (text_l + name_w + 8.0).min(max_name + 8.0);
-        if pill_x + pill_w <= content_r {
-            let pr = Rect::xywh(pill_x, row.t + 15.0, pill_w, 18.0);
-            ui.g.fill_rect(pr, 9.0, pill_col.mul_alpha(0.14));
-            ui.g.text_ex(pr, pill_txt, 10.5, pill_col, Align::Center, true, true);
-            name_r_max = (pill_x - 8.0).max(text_l + 40.0);
-        }
-    }
-
-    let name_rect = Rect::ltrb(text_l, row.t + 13.0, name_r_max, row.t + 34.0);
-    ui.g.text_ex(name_rect, &entry.filename, 13.5, name_col, Align::Left, can_open, true);
-
-    // Metadata line: [failure reason · ] size · host · time.
-    let stamp = entry.completed_at.unwrap_or(entry.started_at);
-    let time_s = clock12(stamp, offset);
-    let host = host_of(&entry.url);
+    let host = host_of(&entry.url).map(|h| h.trim_start_matches("www.").to_string());
     let size = entry.total_bytes.unwrap_or(entry.received_bytes);
-
-    let mut tail = Vec::with_capacity(3);
-    if size > 0 && entry.state != DownloadState::Canceled {
-        tail.push(format_bytes(size));
+    let (status, status_col) = match entry.state {
+        DownloadState::Failed => (
+            Some(match entry.reason.as_deref() {
+                Some(r) if !r.is_empty() => format!("Failed \u{2013} {r}"),
+                _ => "Failed".to_string(),
+            }),
+            theme::danger(),
+        ),
+        DownloadState::Canceled => (Some("Canceled".to_string()), theme::text_dim()),
+        DownloadState::Completed if !file_exists => (Some("Deleted".to_string()), theme::text_dim()),
+        _ => (None, theme::text_dim()),
+    };
+    let mut rest = Vec::with_capacity(2);
+    if size > 0 && status.is_none() {
+        rest.push(format_bytes(size));
     }
     if let Some(h) = host {
-        tail.push(h);
+        rest.push(h);
     }
-    tail.push(time_s);
-    let tail_str = tail.join(" · ");
-
-    let meta_y0 = row.t + 36.0;
-    let meta_y1 = row.t + 54.0;
-    if entry.state == DownloadState::Failed
-        && let Some(reason) = entry.reason.as_deref()
-    {
-        let rw = ui.g.measure(reason, 12.0, false);
-        ui.g.text_ex(
-            Rect::ltrb(text_l, meta_y0, (text_l + rw + 4.0).min(content_r), meta_y1),
-            reason,
-            12.0,
-            theme::danger(),
-            Align::Left,
-            false,
-            true,
-        );
-        let rest_l = text_l + rw + 6.0;
-        if rest_l + 24.0 < content_r {
-            let rest = format!("· {tail_str}");
-            ui.g.text_ex(
-                Rect::ltrb(rest_l, meta_y0, content_r, meta_y1),
-                &rest,
-                12.0,
-                theme::text_faint(),
-                Align::Left,
-                false,
-                true,
-            );
-        }
-    } else {
-        let meta_col = if can_open { theme::text_dim() } else { theme::text_faint() };
-        ui.g.text_ex(
-            Rect::ltrb(text_l, meta_y0, content_r, meta_y1),
-            &tail_str,
-            12.0,
-            meta_col,
-            Align::Left,
-            false,
-            true,
-        );
-    }
-
-    // Paint right-hand actions with tooltips.
-    if let Some(r) = open_resp {
-        if show_secondary {
-            ui.tooltip(open_id, open_r, "Open file");
-            let (bh, bp) = ui.hover_press(open_id, &r);
-            let fill = theme::chip()
-                .lerp(theme::chip_hover(), bh)
-                .lerp(theme::button_press(), bp);
-            ui.g.fill_rect(open_r, 8.0, fill);
-            ui.g.text_ex(open_r, "Open", 12.0, theme::text(), Align::Center, false, true);
-        }
-        if r.clicked {
-            actions.push(AppAction::OpenDownload(entry.id));
+    let rest = rest.join(" \u{00b7} ");
+    let meta_r = Rect::ltrb(text_l, cy + 1.0, text_r, cy + 18.0);
+    let mut meta_l = text_l;
+    if let Some(status) = status.as_deref() {
+        let sw = ui.g.measure(status, 12.0, false).min(text_r - text_l);
+        ui.g.text_ex(Rect::ltrb(meta_l, meta_r.t, meta_l + sw + 1.0, meta_r.b), status, 12.0, status_col, Align::Left, false, true);
+        meta_l += sw;
+        if !rest.is_empty() {
+            meta_l += 1.0;
         }
     }
+    if !rest.is_empty() && meta_l + 24.0 < text_r {
+        let rest = if status.is_some() { format!(" \u{00b7} {rest}") } else { rest };
+        ui.g.text_ex(Rect::ltrb(meta_l, meta_r.t, text_r, meta_r.b), &rest, 12.0, theme::text_faint(), Align::Left, false, true);
+    }
 
-    // Primary control: Show in folder (exists) or Retry pill (missing/failed/canceled).
-    {
-        let (bh, bp) = ui.hover_press(prim_id, &prim_resp);
-        if can_open {
-            ui.tooltip(prim_id, primary_r, "Show in folder");
+    // Time at rest; fades out as the actions fade in.
+    if reveal < 1.0 {
+        let stamp = entry.completed_at.unwrap_or(entry.started_at);
+        let time_r = Rect::ltrb(prim_r.l, row.t, row.r - PAD_X, row.b);
+        let col = theme::text_faint().mul_alpha(1.0 - reveal);
+        ui.g.text_ex(time_r, &clock12(stamp, offset), 12.0, col, Align::Right, false, true);
+    }
+
+    if reveal > 0.0 {
+        let ghost = |ui: &mut Ui, id: u64, r: Rect, resp: &crate::ui::Resp| -> Color {
+            let (bh, bp) = ui.hover_press(id, resp);
             if bh > 0.0 {
-                ui.g.fill_rect(primary_r, 8.0, wash(bh, bp));
+                ui.g.fill_rect(r, 8.0, wash(bh, bp).mul_alpha(reveal));
             }
-            let col = if show_secondary {
-                theme::icon().lerp(theme::text(), bh)
-            } else {
-                theme::text_faint()
-            };
-            icons::folder(&mut ui.g, primary_r.center(), 15.0, col);
-        } else {
-            ui.tooltip(prim_id, primary_r, "Download again");
-            let fill = theme::chip()
-                .mul_alpha(if show_secondary { 0.95 } else { 0.6 })
-                .lerp(theme::chip_hover(), bh)
-                .lerp(theme::button_press(), bp);
-            ui.g.fill_rect(primary_r, 8.0, fill);
-            let col = if show_secondary {
-                theme::text()
-            } else {
-                theme::text_dim()
-            };
-            icons::reload(&mut ui.g, pt(primary_r.l + 15.0, cy), 12.0, col);
-            ui.g.text_ex(
-                Rect::ltrb(primary_r.l + 24.0, primary_r.t, primary_r.r - 6.0, primary_r.b),
-                "Retry",
-                12.0,
-                col,
-                Align::Center,
-                false,
-                true,
-            );
-        }
-        if prim_resp.clicked {
-            if can_open {
-                actions.push(AppAction::ShowDownloadInFolder(entry.id));
-            } else {
-                actions.push(AppAction::RetryDownload(entry.id));
-            }
-        }
-    }
+            theme::icon().lerp(theme::text(), bh).mul_alpha(reveal)
+        };
 
-    // Secondary: Copy link.
-    if show_secondary {
+        let col = ghost(ui, prim_id, prim_r, &prim_resp);
+        if can_open {
+            ui.tooltip(prim_id, prim_r, "Show in folder");
+            icons::folder(&mut ui.g, prim_r.center(), 15.0, col);
+        } else {
+            ui.tooltip(prim_id, prim_r, "Download again");
+            icons::reload(&mut ui.g, prim_r.center(), 14.0, col);
+        }
+
+        let col = ghost(ui, cp_id, copy_r, &cp_resp);
         ui.tooltip(cp_id, copy_r, if just_copied { "Link copied" } else { "Copy download link" });
-        let (bh, bp) = ui.hover_press(cp_id, &cp_resp);
-        if bh > 0.0 {
-            ui.g.fill_rect(copy_r, 8.0, wash(bh, bp));
-        }
         if just_copied {
-            icons::check(&mut ui.g, copy_r.center(), 14.0, theme::success());
+            icons::check(&mut ui.g, copy_r.center(), 14.0, theme::success().mul_alpha(reveal));
         } else {
-            icons::copy(&mut ui.g, copy_r.center(), 14.0, theme::icon().lerp(theme::text(), bh));
+            icons::copy(&mut ui.g, copy_r.center(), 14.0, col);
         }
+
+        let col = ghost(ui, rm_id, remove_r, &rm_resp);
+        ui.tooltip(rm_id, remove_r, "Remove from list");
+        icons::close(&mut ui.g, remove_r.center(), 10.5, col);
     }
-    if cp_resp.clicked {
+
+    // Hidden actions never take clicks.
+    let live = reveal > 0.5;
+    if live && prim_resp.clicked {
+        actions.push(if can_open {
+            AppAction::ShowDownloadInFolder(entry.id)
+        } else {
+            AppAction::RetryDownload(entry.id)
+        });
+    } else if live && cp_resp.clicked {
         actions.push(AppAction::CopyDownloadUrl(entry.id));
-    }
-
-    // Secondary: Remove from list.
-    if show_secondary {
-        ui.tooltip(rm_id, remove_r, "Remove from history");
-        let (bh, bp) = ui.hover_press(rm_id, &rm_resp);
-        if bh > 0.0 {
-            ui.g.fill_rect(remove_r, 8.0, wash(bh, bp));
-        }
-        icons::close(
-            &mut ui.g,
-            remove_r.center(),
-            10.5,
-            theme::text_dim().lerp(theme::text(), bh),
-        );
-    }
-    if rm_resp.clicked {
+    } else if live && rm_resp.clicked {
         actions.push(AppAction::RemoveDownload(entry.id));
-    }
-
-    if row_resp.clicked && can_open {
+    } else if row_resp.clicked && can_open {
         actions.push(AppAction::OpenDownload(entry.id));
     }
 }
 
-/// Draws a rounded file badge with category icon and crisp short extension label (e.g. `MP4`).
-fn draw_file_badge(ui: &mut Ui, rect: Rect, entry: &DownloadEntry, bg: Color, fg: Color) {
-    ui.g.fill_rect(rect, 10.0, bg);
-    if let Some(ext) = entry.extension() {
-        icons::file_category(
-            &mut ui.g,
-            pt(rect.center().x, rect.t + rect.h() * 0.38),
-            15.5,
-            fg,
-            entry.category(),
-        );
-        ui.g.text_ex(
-            Rect::ltrb(rect.l + 2.0, rect.b - 15.0, rect.r - 2.0, rect.b - 3.0),
-            &ext,
-            8.5,
-            fg.mul_alpha(0.9),
-            Align::Center,
-            true,
-            true,
-        );
-    } else {
-        icons::file_category(&mut ui.g, rect.center(), 18.0, fg, entry.category());
+/// The file's native Windows icon (what Explorer shows), snapped to device pixels so it stays
+/// sharp. Until it has been extracted, a quiet document glyph holds its place.
+fn file_icon(ui: &mut Ui, icons: &mut FileIcons, r: Rect, entry: &DownloadEntry, on_disk: bool, opacity: f32) {
+    let ext = Path::new(&entry.filename)
+        .extension()
+        .and_then(|e| e.to_str())
+        .unwrap_or("");
+    // An app's icon lives inside the file. Until it is on disk the shell can only offer the
+    // dated generic "program" icon, so draw a calm tile instead.
+    if !on_disk && crate::platform::shell_icon::is_per_file(ext) {
+        let tile = Rect::center_size(r.center(), r.w(), r.h());
+        ui.g.fill_rect(tile, 9.0, theme::accent().mul_alpha(0.15 * opacity));
+        let col = theme::accent().mul_alpha(opacity);
+        icons::file_category(&mut ui.g, tile.center(), r.w() * 0.56, col, entry.category());
+        return;
     }
+    let scale = ui.g.scale.max(0.5);
+    let px = (r.w() * scale).round().max(16.0) as u32;
+    if let Some((key, icon)) = icons.get(&entry.path, ext, on_disk, px) {
+        let side = icon.px as f32 / scale;
+        let l = ((r.center().x - side / 2.0) * scale).round() / scale;
+        let t = ((r.center().y - side / 2.0) * scale).round() / scale;
+        ui.g.image_alpha(&key, icon.px, icon.px, &icon.rgba, Rect::xywh(l, t, side, side), opacity);
+        return;
+    }
+    let col = theme::text_faint().mul_alpha(opacity.max(0.5));
+    let page = Rect::center_size(r.center(), r.w() * 0.7, r.h() * 0.86);
+    ui.g.fill_rect(page, 4.0, theme::chip().mul_alpha(opacity));
+    ui.g.stroke_rect(page, 4.0, theme::divider(), 1.0);
+    icons::file_category(&mut ui.g, page.center(), r.w() * 0.36, col, entry.category());
 }
 
-fn badge_colors(entry: &DownloadEntry, file_exists: bool) -> (Color, Color) {
-    match entry.state {
-        DownloadState::Completed if file_exists => {
-            let fg = match entry.category() {
-                FileCategory::Media => theme::accent(),
-                FileCategory::Image => theme::success(),
-                FileCategory::Archive => theme::warn(),
-                FileCategory::App => theme::accent(),
-                FileCategory::Document => theme::accent(),
-                FileCategory::Other => theme::icon(),
-            };
-            (fg.mul_alpha(0.13), fg)
-        }
-        DownloadState::Failed => (theme::danger().mul_alpha(0.13), theme::danger()),
-        _ => (theme::divider(), theme::text_faint()),
-    }
-}
 
 /// Returns true if the user clicked "Clear filters".
 #[allow(clippy::too_many_arguments)]

@@ -236,11 +236,23 @@ pub(super) fn page_html(url: &str, f: &Failure) -> String {
         .replace("%HOST%", &esc(&host))
 }
 
-/// Script that swaps the current document for [`page_html`]. The address stays the failed one, so
-/// Refresh and the toolbar reload both retry it.
-pub(super) fn replace_script(url: &str, f: &Failure) -> String {
-    let html = serde_json::to_string(&page_html(url, f)).unwrap_or_else(|_| "\"\"".into());
-    format!("document.open();document.write({html});document.close();")
+/// Script run after a failed navigation. On Chromium's own error document (`chrome-error://`) it
+/// swaps in [`page_html`] when `f` is given (the address stays the failed one, so Refresh and the
+/// toolbar reload both retry it) and evaluates to `""`.
+///
+/// A failed navigation does not always commit an error document: a link that turns into a
+/// download ends with `CONNECTION_ABORTED` while the page the user clicked from (or, for a tab's
+/// first navigation, the initial blank document) is still live. That document is never touched;
+/// the script evaluates to its `location.href` instead so the shell can show what is really there.
+pub(super) fn settle_script(url: &str, f: Option<&Failure>) -> String {
+    let html = f
+        .and_then(|f| serde_json::to_string(&page_html(url, f)).ok())
+        .unwrap_or_else(|| "null".into());
+    format!(
+        "(function(){{if(location.protocol!=='chrome-error:')return location.href;\
+         var h={html};if(h!==null){{document.open();document.write(h);document.close()}}\
+         return ''}})()"
+    )
 }
 
 #[cfg(test)]

@@ -46,6 +46,7 @@ use crate::ui::{Ui, theme};
 
 pub use actions::{AppAction, ContextMenuEntry, LaunchConfig, WinCmd};
 pub use autocomplete::OmniEditUpdate;
+use crate::engine::file_icon::FileIcons;
 
 /// Window-edge band (DIPs) left uncovered by the web view so the borderless window can be
 /// resized from its left, right and bottom edges.
@@ -90,6 +91,7 @@ pub struct TerseApp {
     shield: Rc<AdblockShield>,
     pub webview: WebViewHost,
     favicons: FaviconCache,
+    file_icons: FileIcons,
 
     settings: AppSettings,
     session: Session,
@@ -281,6 +283,7 @@ impl TerseApp {
             notice: None,
             toast: None,
             favicons,
+            file_icons: FileIcons::new(waker),
             suggest: SuggestClient::new(rt.clone(), waker),
             rt,
             shield,
@@ -487,6 +490,25 @@ impl TerseApp {
                                 self.history_rev += 1;
                                 self.history_dirty = true;
                             }
+                            self.session_dirty = true;
+                        }
+                    }
+                }
+                WebEvent::NavReverted(id, url) => {
+                    if let Some(tab) = self.tab_mut(id) {
+                        // The tab's first navigation became a download: there is no page behind
+                        // it, so show the New Tab page (as Chrome does) instead of a blank view.
+                        tab.url = if url == "about:blank" && !tab.popup {
+                            NEW_TAB_URL.to_string()
+                        } else {
+                            url
+                        };
+                        if tab.page() != Page::Web {
+                            tab.title = tab.fallback_title();
+                        }
+                        tab.loading = false;
+                        tab.load.reset();
+                        if !self.incognito {
                             self.session_dirty = true;
                         }
                     }
@@ -1938,6 +1960,9 @@ impl TerseApp {
             for url in self.favicons.poll() {
                 ui.g.forget_image(&url);
             }
+            for key in self.file_icons.poll() {
+                ui.g.forget_image(&key);
+            }
         }
         {
             let _p = crate::perf::scope("poll_events", 0);
@@ -2188,6 +2213,7 @@ impl TerseApp {
                         != self.engine_at_boot.parallel_downloads,
                     incognito: self.incognito,
                 },
+                &mut self.file_icons,
                 &mut actions,
             ),
             Page::Bookmarks => bookmarks::render(

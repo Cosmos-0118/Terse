@@ -156,16 +156,6 @@ impl DownloadEntry {
         FileCategory::classify(&self.filename, &self.mime)
     }
 
-    /// Short uppercase file extension for badges (e.g. `"MP4"`, `"ZIP"`, `"PDF"`).
-    pub fn extension(&self) -> Option<String> {
-        let ext = Path::new(&self.filename)
-            .extension()
-            .and_then(|e| e.to_str())
-            .map(str::trim)
-            .filter(|e| !e.is_empty() && e.len() <= 5 && e.chars().all(|c| c.is_ascii_alphanumeric()))?;
-        Some(ext.to_ascii_uppercase())
-    }
-
     pub fn progress(&self) -> Option<f32> {
         let total = self.total_bytes?;
         if total == 0 {
@@ -581,7 +571,6 @@ mod tests {
             Some(19_400_000),
             100,
         );
-        assert_eq!(d.get(1).unwrap().extension().as_deref(), Some("MP4"));
 
         // Completing with 0 reported received bytes still backfills from total_bytes.
         assert!(d.update_state(1, DownloadState::Completed, 0, Some(19_400_000), false, None, None, 105));

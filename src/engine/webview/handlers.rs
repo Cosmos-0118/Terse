@@ -14,7 +14,8 @@ use webview2_com::Microsoft::Web::WebView2::Win32::{
     COREWEBVIEW2_CONTEXT_MENU_ITEM_KIND_COMMAND, COREWEBVIEW2_FAVICON_IMAGE_FORMAT_PNG,
     COREWEBVIEW2_KEY_EVENT_KIND, COREWEBVIEW2_KEY_EVENT_KIND_KEY_DOWN,
     COREWEBVIEW2_KEY_EVENT_KIND_SYSTEM_KEY_DOWN, COREWEBVIEW2_PHYSICAL_KEY_STATUS,
-    COREWEBVIEW2_WEB_ERROR_STATUS, COREWEBVIEW2_WEB_ERROR_STATUS_OPERATION_CANCELED,
+    COREWEBVIEW2_WEB_ERROR_STATUS, COREWEBVIEW2_WEB_ERROR_STATUS_CONNECTION_ABORTED,
+    COREWEBVIEW2_WEB_ERROR_STATUS_OPERATION_CANCELED,
     COREWEBVIEW2_WEB_RESOURCE_CONTEXT, COREWEBVIEW2_WEB_RESOURCE_CONTEXT_ALL,
     COREWEBVIEW2_WEB_RESOURCE_CONTEXT_DOCUMENT, COREWEBVIEW2_WEB_RESOURCE_CONTEXT_FETCH,
     COREWEBVIEW2_WEB_RESOURCE_CONTEXT_IMAGE, COREWEBVIEW2_WEB_RESOURCE_CONTEXT_MEDIA,
@@ -891,6 +892,9 @@ impl ControllerCtx {
                                 && !ok.as_bool()
                                 && a.WebErrorStatus(&mut status).is_ok()
                         });
+                        if failed {
+                            telemetry::log!(tab, "NAV-FAIL", format_args!("status={}", status.0));
+                        }
                         if https_first {
                             let pending = nav.https_upgrade.borrow_mut().take();
                             if failed && status == COREWEBVIEW2_WEB_ERROR_STATUS_OPERATION_CANCELED {
@@ -915,21 +919,63 @@ impl ControllerCtx {
                         }
                         if let Some(wv) = sender.as_ref() {
                             let mut src = PWSTR::null();
-                            if wv.Source(&mut src).is_ok() {
-                                let src = take_pwstr(src);
+                            let src = if wv.Source(&mut src).is_ok() {
+                                take_pwstr(src)
+                            } else {
+                                String::new()
+                            };
+                            if !failed {
                                 if is_web(&src) {
                                     nav.committed_web.set(true);
-                                    // Network failure: replace the browser's error page with ours.
-                                    if failed
-                                        && let Some(f) = super::neterror::failure(status)
-                                    {
-                                        super::controller::run_script(
-                                            wv,
-                                            &super::neterror::replace_script(&src, &f),
-                                            |_| {},
-                                        );
-                                    }
                                 }
+                            } else {
+                                // Network failure: replace the browser's error page with ours, but
+                                // only if one actually committed (see `settle_script`).
+                                let page = is_web(&src)
+                                    .then(|| super::neterror::failure(status))
+                                    .flatten();
+                                // A link that became a download aborts its navigation and leaves
+                                // the previous document on screen (or the initial blank one, on a
+                                // tab's first navigation) while the shell shows the download URL.
+                                let aborted = status == COREWEBVIEW2_WEB_ERROR_STATUS_CONNECTION_ABORTED;
+                                let nav = Rc::clone(&nav);
+                                let tx = tx.clone();
+                                super::controller::run_script(
+                                    wv,
+                                    &super::neterror::settle_script(&src, page.as_ref()),
+                                    move |json| {
+                                        let Ok(href) = serde_json::from_str::<String>(&json) else {
+                                            return;
+                                        };
+                                        telemetry::log!(
+                                            tab,
+                                            "NAV-FAIL",
+                                            format_args!("showing={href:?} aborted={aborted}"),
+                                        );
+                                        if href.is_empty() {
+                                            // An error document is on screen for `src`.
+                                            if is_web(&src) {
+                                                nav.committed_web.set(true);
+                                            }
+                                            return;
+                                        }
+                                        if is_web(&href) {
+                                            nav.committed_web.set(true);
+                                        }
+                                        // `Source` can't tell us the tab is stale: on a tab's first
+                                        // navigation it stays `about:blank` while the shell already
+                                        // shows the requested address, so always resync.
+                                        if !aborted {
+                                            return;
+                                        }
+                                        if nav.popup_child.get() && !nav.committed_web.get() {
+                                            // A window opened only to start a download.
+                                            let _ = tx.send(WebEvent::CloseRequested(tab));
+                                        } else {
+                                            let _ = tx.send(WebEvent::NavReverted(tab, href));
+                                        }
+                                    },
+                                );
                             }
                         }
                         let restore = nav.restore_scroll.borrow_mut().take();

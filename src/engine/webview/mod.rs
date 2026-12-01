@@ -47,6 +47,9 @@ pub enum WebEvent {
     Ready(u64),
     InitFailed(String),
     UrlChanged(u64, String),
+    /// A navigation was abandoned without committing (it turned into a download), so the tab
+    /// still shows this earlier document; `about:blank` means it never had a page.
+    NavReverted(u64, String),
     TitleChanged(u64, String),
     NavState {
         tab: u64,
