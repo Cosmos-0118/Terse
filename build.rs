@@ -5,6 +5,7 @@ use std::process::Command;
 fn main() {
     println!("cargo:rerun-if-changed=assets/icons/terse.rc");
     println!("cargo:rerun-if-changed=assets/icons/terse.ico");
+    println!("cargo:rerun-if-changed=assets/icons/terse-incognito.ico");
 
     if env::var("CARGO_CFG_TARGET_OS").as_deref() != Ok("windows") {
         return;

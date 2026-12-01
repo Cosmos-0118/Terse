@@ -651,8 +651,18 @@ fn decode_png(bytes: &[u8]) -> Option<DecodedIcon> {
     })
 }
 
+static INCOGNITO_ICON: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Makes [`app_icon`] draw the Incognito logo (this process is an Incognito/Tor window).
+pub fn set_incognito_icon(on: bool) {
+    INCOGNITO_ICON.store(on, std::sync::atomic::Ordering::Relaxed);
+}
+
 /// Draws the Terse application icon, picking a crisp pre-filtered size for the destination.
 pub fn app_icon(g: &mut Gfx, dest: Rect) {
+    if INCOGNITO_ICON.load(std::sync::atomic::Ordering::Relaxed) {
+        return incognito_app_icon(g, dest);
+    }
     static SMALL: OnceLock<Option<DecodedIcon>> = OnceLock::new();
     static LARGE: OnceLock<Option<DecodedIcon>> = OnceLock::new();
 
@@ -671,6 +681,28 @@ pub fn app_icon(g: &mut Gfx, dest: Rect) {
     };
 
     if let Some(icon) = slot.get_or_init(|| decode_png(bytes)) {
+        g.image(key, icon.w, icon.h, &icon.rgba, dest);
+    }
+}
+
+/// The Incognito logo, one pre-rendered image per pixel size. Sizes up to 48 px are a flat
+/// redraw of the logo that stays legible on dark chrome; 128 px is the full artwork. The size is
+/// chosen from the destination in *device* pixels so small icons are drawn 1:1, never rescaled.
+fn incognito_app_icon(g: &mut Gfx, dest: Rect) {
+    const SIZES: [(u32, &str, &[u8]); 6] = [
+        (16, "terse://incognito-16", include_bytes!("../../assets/icons/icon-incognito-16.png")),
+        (20, "terse://incognito-20", include_bytes!("../../assets/icons/icon-incognito-20.png")),
+        (24, "terse://incognito-24", include_bytes!("../../assets/icons/icon-incognito-24.png")),
+        (32, "terse://incognito-32", include_bytes!("../../assets/icons/icon-incognito-32.png")),
+        (48, "terse://incognito-48", include_bytes!("../../assets/icons/icon-incognito-48.png")),
+        (128, "terse://incognito-128", include_bytes!("../../assets/icons/icon-incognito-128.png")),
+    ];
+    static CACHE: [OnceLock<Option<DecodedIcon>>; SIZES.len()] = [const { OnceLock::new() }; SIZES.len()];
+
+    let px = (dest.w() * g.scale).round().max(1.0) as u32;
+    let i = SIZES.iter().position(|(n, ..)| *n >= px).unwrap_or(SIZES.len() - 1);
+    let (_, key, bytes) = SIZES[i];
+    if let Some(icon) = CACHE[i].get_or_init(|| decode_png(bytes)) {
         g.image(key, icon.w, icon.h, &icon.rgba, dest);
     }
 }

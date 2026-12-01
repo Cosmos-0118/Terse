@@ -30,7 +30,6 @@ use windows::Win32::UI::HiDpi::{
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     GetFocus, ReleaseCapture, SetCapture, SetFocus, TME_LEAVE, TRACKMOUSEEVENT, TrackMouseEvent,
 };
-use windows::Win32::UI::Shell::SetCurrentProcessExplicitAppUserModelID;
 use windows::Win32::UI::WindowsAndMessaging::*;
 use windows_core::{HSTRING, PCWSTR, w};
 
@@ -236,10 +235,11 @@ fn invalidate(hwnd: HWND) {
     }
 }
 
-/// Resource ID matching `assets/icons/terse.rc`.
+/// Resource IDs matching `assets/icons/terse.rc`.
 const IDI_APP_ICON: usize = 1;
+const IDI_INCOGNITO_ICON: usize = 2;
 
-unsafe fn load_app_icon(hinst: HINSTANCE, dpi: u32, big: bool) -> HICON {
+unsafe fn load_app_icon(hinst: HINSTANCE, dpi: u32, big: bool, id: usize) -> HICON {
     let (mx, my) = if big {
         (SM_CXICON, SM_CYICON)
     } else {
@@ -250,7 +250,7 @@ unsafe fn load_app_icon(hinst: HINSTANCE, dpi: u32, big: bool) -> HICON {
     unsafe {
         LoadImageW(
             Some(hinst),
-            PCWSTR(IDI_APP_ICON as *const u16),
+            PCWSTR(id as *const u16),
             IMAGE_ICON,
             cx,
             cy,
@@ -371,18 +371,16 @@ pub fn run(rt: Handle, launch: LaunchConfig) -> i32 {
         // WebView2 needs a single-threaded COM apartment on the UI thread.
         let _ = OleInitialize(None);
 
-        // Give Incognito and Tor windows their own Windows taskbar groups.
-        if launch.tor {
-            let _ = SetCurrentProcessExplicitAppUserModelID(w!("Terse.Browser.Tor"));
-        } else if launch.incognito {
-            let _ = SetCurrentProcessExplicitAppUserModelID(w!("Terse.Browser.Incognito"));
-        }
+        // No explicit AppUserModelID: Incognito/Tor windows must share the main app's taskbar
+        // button (and pinned shortcut). They are told apart by their own window icon.
+        crate::ui::icons::set_incognito_icon(launch.incognito);
+        let icon_id = if launch.incognito { IDI_INCOGNITO_ICON } else { IDI_APP_ICON };
 
         let hmod = GetModuleHandleW(None).unwrap_or_default();
         let hinst = HINSTANCE(hmod.0);
         let sys_dpi = GetDpiForSystem();
-        let hicon = load_app_icon(hinst, sys_dpi, true);
-        let hicon_sm = load_app_icon(hinst, sys_dpi, false);
+        let hicon = load_app_icon(hinst, sys_dpi, true, icon_id);
+        let hicon_sm = load_app_icon(hinst, sys_dpi, false, icon_id);
 
         let class = w!("TerseWindow");
         let wc = WNDCLASSEXW {
@@ -442,8 +440,8 @@ pub fn run(rt: Handle, launch: LaunchConfig) -> i32 {
 
         let dpi = GetDpiForWindow(hwnd);
         if dpi != sys_dpi {
-            let big = load_app_icon(hinst, dpi, true);
-            let small = load_app_icon(hinst, dpi, false);
+            let big = load_app_icon(hinst, dpi, true, icon_id);
+            let small = load_app_icon(hinst, dpi, false, icon_id);
             if !big.is_invalid() {
                 let _ = SendMessageW(hwnd, WM_SETICON, Some(WPARAM(ICON_BIG as usize)), Some(LPARAM(big.0 as isize)));
             }
