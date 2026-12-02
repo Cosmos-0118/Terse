@@ -1,12 +1,13 @@
-//! Downloads page (`terse://downloads`): Chrome-inspired centered layout with live transfer
-//! cards, contextual category filters, date-grouped download history, and a collapsible
-//! download settings drawer.
+//! Downloads page (`terse://downloads`), laid out like the Settings page: a page header with a
+//! hairline, a search field and filter chips, then titled groups of bordered cards (transfers in
+//! progress first, then history by day), with an optional card of download settings.
 
 use std::collections::HashMap;
 use std::path::Path;
 use std::time::{Duration, Instant};
 
 use super::kit::{self, Scroll};
+use super::settings::{self as s, Btn};
 use crate::app::actions::AppAction;
 use crate::model::datetime::{clock12, day_heading, local_day};
 use crate::model::downloads::{
@@ -15,18 +16,25 @@ use crate::model::downloads::{
 };
 use crate::model::omnibox::host_of;
 use crate::platform::gfx::{Align, Color, Rect, pt};
-use crate::ui::widgets::{button, icon_button, toggle, wash};
+use crate::ui::widgets::{toggle, wash};
 use crate::ui::{Ui, icons, id_of, theme};
 use crate::engine::file_icon::FileIcons;
 
-const CONTENT_MAX: f32 = 760.0;
-const LIVE_ROW_H: f32 = 76.0;
-const ROW_H: f32 = 60.0;
-/// Native file icon size in history rows (DIPs).
+const CONTENT_MAX: f32 = 720.0;
+const TOP_PAD: f32 = 40.0;
+const LIVE_ROW_H: f32 = 80.0;
+const ROW_H: f32 = s::ROW_H;
+/// Native file icon size in rows (DIPs).
 const ICON: f32 = 32.0;
-const PAD_X: f32 = 16.0;
-const SEARCH_H: f32 = 38.0;
-const FILTER_H: f32 = 28.0;
+const PAD_X: f32 = s::PAD_X;
+const SEARCH_H: f32 = 36.0;
+const GROUP_GAP: f32 = 32.0;
+/// Right-hand columns of a history row: size, then time.
+const SIZE_W: f32 = 76.0;
+const TIME_W: f32 = 72.0;
+const COL_GAP: f32 = 24.0;
+/// How long "Click to confirm" waits for the second click on Clear.
+const CONFIRM_FOR: Duration = Duration::from_secs(4);
 
 pub struct DownloadsData<'a> {
     /// Oldest first, as stored.
@@ -72,7 +80,8 @@ pub struct DownloadsState {
     scroll: Scroll,
     query: String,
     filter: Filter,
-    confirm_clear: bool,
+    /// When Clear was first clicked; a second click within [`CONFIRM_FOR`] clears.
+    confirm_clear: Option<Instant>,
     show_settings: bool,
     view: View,
     /// Cached `Path::exists` results for completed entries, refreshed when the completed set
@@ -195,42 +204,39 @@ pub fn render(
             ui.request_frame_after(Duration::from_millis(300));
         }
     }
+    if state.confirm_clear.is_some_and(|at| at.elapsed() >= CONFIRM_FOR) {
+        state.confirm_clear = None;
+    }
 
     let real = state.scroll.begin(ui, full);
     let (x, w) = kit::column(full, CONTENT_MAX);
-    let top = full.t + 26.0 - state.scroll.offset;
+    let top = full.t + TOP_PAD - state.scroll.offset;
     let mut y = top;
 
     let total = data.entries.len();
     let finished = data.entries.iter().filter(|e| e.state.is_finished()).count();
     let live_count = data.summary.active + data.summary.paused;
     if finished == 0 {
-        state.confirm_clear = false;
+        state.confirm_clear = None;
     }
+    let dir = match data.custom_dir {
+        Some(custom) if !custom.trim().is_empty() => custom.to_string(),
+        _ => state.default_dir_label().to_string(),
+    };
 
-    // 1. Clean Chrome-style header row: title + inline status pill on left, compact utilities on right.
-    y = header_bar(ui, x, y, w, state, &data, total, finished, actions);
-    y += 14.0;
-
-    // 2. Compact search field (always ready for type-to-search).
-    search_bar(ui, Rect::xywh(x, y, w, SEARCH_H), &mut state.query);
-    y += SEARCH_H + 12.0;
-
-    // 3. Optional collapsible settings drawer (opened via gear button in the header).
+    y = page_header(ui, x, y, w, state, &data, &dir, actions);
     if state.show_settings {
-        let drawer_h = if data.parallel_restart_needed { 116.0 } else { 104.0 };
-        settings_drawer(ui, Rect::xywh(x, y, w, drawer_h), state, &data, actions);
-        y += drawer_h + 14.0;
+        y = settings_card(ui, x, y, w, &dir, &data, actions) + GROUP_GAP;
     }
 
-    // Refresh view index before drawing contextual filter tabs.
     if live_count == 0 && state.filter == Filter::Active {
         state.filter = Filter::All;
     }
     state.refresh(&data);
     state.refresh_exists(&data);
 
-    // 4. Contextual filter tabs: only shown when filtering adds value (2+ categories or live+history).
+    // Filters only appear when they narrow something: two kinds of file, or transfers in
+    // progress alongside history.
     let populated_cats: Vec<(FileCategory, usize)> = FileCategory::ALL
         .iter()
         .enumerate()
@@ -246,93 +252,102 @@ pub fn render(
         state.refresh(&data);
     }
     let show_filters = populated_cats.len() >= 2 || (live_count > 0 && finished > 0);
-    if show_filters {
-        y = filter_tabs(ui, x, y, w, state, live_count, &populated_cats);
-        state.refresh(&data);
-        y += 14.0;
-    } else {
-        y += 4.0;
+
+    if total > 0 {
+        kit::search_field(ui, id_of("dl-search"), Rect::xywh(x, y, w, SEARCH_H), &mut state.query, "Search downloads");
+        y += SEARCH_H + 12.0;
     }
 
-    // 5. Downloads list or intentional empty state.
+    // Filter chips on the left, Clear on the right (as in Settings > Blocked requests).
+    if show_filters || finished > 0 {
+        let mut chips_r = x + w;
+        if finished > 0 {
+            let label = if live_count > 0 { "Clear finished" } else { "Clear all" };
+            let (r, confirmed) = clear_button(ui, state, x + w, y + s::BTN_H / 2.0, label);
+            if confirmed {
+                actions.push(AppAction::ClearFinishedDownloads);
+            }
+            chips_r = r.l - 12.0;
+        }
+        if show_filters {
+            let mut targets = vec![Filter::All];
+            let mut chips = vec![(format!("All  {total}"), state.filter == Filter::All)];
+            if live_count > 0 {
+                targets.push(Filter::Active);
+                chips.push((format!("Active  {live_count}"), state.filter == Filter::Active));
+            }
+            for &(cat, n) in &populated_cats {
+                targets.push(Filter::Category(cat));
+                chips.push((format!("{}  {n}", cat.label()), state.filter == Filter::Category(cat)));
+            }
+            let (bottom, hit) = kit::chip_row(ui, "dl-filter", x, y, chips_r - x, &chips);
+            if let Some(i) = hit {
+                state.filter = targets[i];
+                state.refresh(&data);
+            }
+            y = bottom;
+        } else {
+            y += s::BTN_H;
+        }
+        y += 12.0;
+    }
+    y += 16.0;
+
     if state.view.matches == 0 {
-        let dir_label = match data.custom_dir {
-            Some(custom) if !custom.trim().is_empty() => custom.to_string(),
-            _ => state.default_dir_label().to_string(),
-        };
-        let cleared = empty_state(ui, x, y, w, total, &dir_label, state.filter, &state.query);
+        let (bottom, cleared) = empty_state(ui, x, y, w, total, state.filter, &state.query);
         if cleared {
             state.query.clear();
             state.filter = Filter::All;
         }
-        y += 220.0;
+        y = bottom;
     } else {
-        // Active / paused transfers pinned at the top.
-        if !state.view.live.is_empty() {
-            let head_r = Rect::xywh(x + 2.0, y, w - 4.0, 22.0);
-            let live_title = if state.view.live.len() == 1 {
-                "In progress".to_string()
-            } else {
-                format!("In progress · {}", state.view.live.len())
-            };
-            ui.g.text_ex(head_r, &live_title, 12.5, theme::text_dim(), Align::Left, true, true);
-            if state.view.live.len() > 1 && data.summary.total_speed_bps > 0 {
-                let spd = format_speed(data.summary.total_speed_bps);
-                ui.g.text_ex(head_r, &spd, 11.5, theme::text_faint(), Align::Right, false, true);
-            }
-            y += 28.0;
+        let mut first = true;
 
-            let card_h = state.view.live.len() as f32 * LIVE_ROW_H;
-            let card = Rect::xywh(x, y, w, card_h);
+        // Transfers in progress, pinned at the top.
+        if !state.view.live.is_empty() {
+            let note = if data.summary.total_speed_bps > 0 {
+                format_speed(data.summary.total_speed_bps)
+            } else {
+                String::new()
+            };
+            y = group_head(ui, x, y, w, "In progress", &note);
+            let card = Rect::xywh(x, y, w, state.view.live.len() as f32 * LIVE_ROW_H);
             if card.b >= full.t - 100.0 && card.t <= full.b + 100.0 {
-                kit::panel(ui, card);
+                s::panel(ui, card, s::edge());
                 for (row_i, &idx) in state.view.live.iter().enumerate() {
                     let row = Rect::xywh(x, y + row_i as f32 * LIVE_ROW_H, w, LIVE_ROW_H);
                     if row_i > 0 {
-                        let sep = row.t.round() + 0.5;
-                        ui.g.line(
-                            pt(x + PAD_X + ICON + 14.0, sep),
-                            pt(x + w - PAD_X, sep),
-                            theme::divider(),
-                            1.0,
-                        );
+                        divider(ui, x, w, row.t);
                     }
                     live_row(ui, row, &data.entries[idx], icons, actions);
                 }
             }
-            y += card_h + 20.0;
+            y = card.b;
+            first = false;
         }
 
-        // Date-grouped finished / interrupted downloads.
+        // Finished and interrupted downloads, one card per day.
         let today = local_day(data.now, data.offset);
         for g in &state.view.groups {
-            let heading = day_heading(g.day, today);
-            let head_r = Rect::xywh(x + 2.0, y, w - 4.0, 22.0);
-            ui.g.text_ex(head_r, &heading, 12.5, theme::text_dim(), Align::Left, true, true);
-            if g.items.len() > 1 {
-                let count_s = format!("{} items", g.items.len());
-                ui.g.text_ex(head_r, &count_s, 11.5, theme::text_faint(), Align::Right, false, true);
+            if !first {
+                y += GROUP_GAP;
             }
-            y += 28.0;
-
-            let card_h = g.items.len() as f32 * ROW_H;
-            let card = Rect::xywh(x, y, w, card_h);
+            first = false;
+            let note = match g.items.len() {
+                1 => "1 file".to_string(),
+                n => format!("{n} files"),
+            };
+            y = group_head(ui, x, y, w, &day_heading(g.day, today), &note);
+            let card = Rect::xywh(x, y, w, g.items.len() as f32 * ROW_H);
             if card.b >= full.t - 100.0 && card.t <= full.b + 100.0 {
-                kit::panel(ui, card);
+                s::panel(ui, card, s::edge());
                 for (row_i, &entry_idx) in g.items.iter().enumerate() {
                     let row = Rect::xywh(x, y + row_i as f32 * ROW_H, w, ROW_H);
                     if row.b < full.t - ROW_H || row.t > full.b + ROW_H {
                         continue;
                     }
                     if row_i > 0 {
-                        let sep = row.t.round() + 0.5;
-                        // Inset hairline divider aligned with the text (Chrome / macOS style).
-                        ui.g.line(
-                            pt(x + PAD_X + ICON + 14.0, sep),
-                            pt(x + w - PAD_X, sep),
-                            theme::divider(),
-                            1.0,
-                        );
+                        divider(ui, x, w, row.t);
                     }
                     let entry = &data.entries[entry_idx];
                     let file_exists = state.exists.get(&entry.id).copied().unwrap_or(false);
@@ -340,7 +355,7 @@ pub fn render(
                     history_row(ui, row, entry, file_exists, just_copied, data.offset, icons, actions);
                 }
             }
-            y += card_h + 20.0;
+            y = card.b;
         }
     }
 
@@ -348,382 +363,167 @@ pub fn render(
         ui.request_frame_after(Duration::from_millis(250));
     }
 
-    let content_h = (y - top) + 48.0;
+    let content_h = (y - top) + 56.0;
     state.scroll.end(ui, full, content_h, real);
 }
 
+/// Title with status badges and the page's buttons, a line on where files are saved, then a
+/// hairline across the column (the Settings page header). Returns the y below it.
 #[allow(clippy::too_many_arguments)]
-fn header_bar(
+fn page_header(
     ui: &mut Ui,
     x: f32,
     y: f32,
     w: f32,
     state: &mut DownloadsState,
     data: &DownloadsData<'_>,
-    total: usize,
-    finished: usize,
+    dir: &str,
     actions: &mut Vec<AppAction>,
 ) -> f32 {
     let h = 36.0;
     let cy = y + h / 2.0;
 
-    // Right-hand controls laid out right-to-left so we know exact space left for the title.
-    let mut right = x + w;
-
-    // Settings drawer toggle (gear icon).
-    let gear_r = Rect::xywh(right - 32.0, cy - 16.0, 32.0, 32.0);
-    let gear_id = id_of("dl-settings-btn");
-    let gear_resp = ui.interact(gear_id, gear_r);
-    ui.tooltip(gear_id, gear_r, "Download settings");
-    let (gh, gp) = ui.hover_press(gear_id, &gear_resp);
-    if state.show_settings {
-        ui.g.fill_rect(gear_r, 8.0, theme::selected());
-    }
-    if gh > 0.0 {
-        ui.g.fill_rect(gear_r, 8.0, wash(gh, gp));
-    }
-    let gear_col = if state.show_settings {
-        theme::accent()
-    } else {
-        theme::icon().lerp(theme::text(), gh)
-    };
-    icons::gear(&mut ui.g, gear_r.center(), 15.5, gear_col);
-    if data.parallel_restart_needed {
-        ui.g.fill_circle(pt(gear_r.r - 6.0, gear_r.t + 6.0), 3.0, theme::warn());
-    }
-    if gear_resp.clicked {
+    let (set_r, hit) = s::btn(ui, id_of("dl-settings-btn"), x + w, cy, "Settings", Btn::Secondary, true);
+    if hit {
         state.show_settings = !state.show_settings;
     }
-    right = gear_r.l - 4.0;
-
-    // Open downloads folder button.
-    let folder_r = Rect::xywh(right - 32.0, cy - 16.0, 32.0, 32.0);
-    let folder_id = id_of("dl-open-folder");
-    let folder_resp = ui.interact(folder_id, folder_r);
-    ui.tooltip(folder_id, folder_r, "Open downloads folder");
-    let (fh, fp) = ui.hover_press(folder_id, &folder_resp);
-    if fh > 0.0 {
-        ui.g.fill_rect(folder_r, 8.0, wash(fh, fp));
+    if data.parallel_restart_needed && !state.show_settings {
+        ui.g.fill_circle(pt(set_r.r - 6.0, set_r.t + 6.0), 3.5, theme::warn());
     }
-    icons::folder(&mut ui.g, folder_r.center(), 15.5, theme::icon().lerp(theme::text(), fh));
-    if folder_resp.clicked {
+    let (open_r, hit) = s::btn(ui, id_of("dl-open-folder"), set_r.l - 8.0, cy, "Open folder", Btn::Secondary, true);
+    if hit {
         actions.push(AppAction::OpenDownloadFolder);
     }
-    right = folder_r.l - 8.0;
+    let right = open_r.l - 16.0;
 
-    // Clear history control (ghost text button with clean inline confirmation).
-    if finished > 0 {
-        if state.confirm_clear {
-            let cancel_w = 62.0;
-            let cancel_r = Rect::xywh(right - cancel_w, cy - 14.0, cancel_w, 28.0);
-            if button(ui, id_of("dl-clear-no"), cancel_r, "Cancel", true) {
-                state.confirm_clear = false;
-            }
-            let confirm_w = 80.0;
-            let confirm_r = Rect::xywh(cancel_r.l - 6.0 - confirm_w, cy - 14.0, confirm_w, 28.0);
-            if kit::danger_button(ui, id_of("dl-clear-yes"), confirm_r, "Clear all") {
-                actions.push(AppAction::ClearFinishedDownloads);
-                state.confirm_clear = false;
-            }
-            right = confirm_r.l - 12.0;
-        } else {
-            let label = if data.summary.active + data.summary.paused > 0 {
-                "Clear finished"
-            } else {
-                "Clear all"
-            };
-            let btn_w = ui.g.measure(label, 12.5, false) + 20.0;
-            let btn_r = Rect::xywh(right - btn_w, cy - 14.0, btn_w, 28.0);
-            let cid = id_of("dl-clear-btn");
-            let resp = ui.interact(cid, btn_r);
-            let (ch, cp) = ui.hover_press(cid, &resp);
-            if ch > 0.0 {
-                ui.g.fill_rect(btn_r, 8.0, wash(ch, cp));
-            }
-            ui.g.text_ex(
-                btn_r,
-                label,
-                12.5,
-                theme::text_dim().lerp(theme::text(), ch),
-                Align::Center,
-                false,
-                true,
-            );
-            if resp.clicked {
-                state.confirm_clear = true;
-            }
-            right = btn_r.l - 10.0;
-        }
-    }
-
-    // Left title + inline compact status badge.
     let title = "Downloads";
-    let title_w = ui.g.measure(title, 22.0, true);
-    let title_r = Rect::ltrb(x, y, (x + title_w + 4.0).min(right), y + h);
-    ui.g.text_ex(title_r, title, 22.0, theme::text(), Align::Left, true, true);
+    let title_w = ui.g.measure(title, 26.0, true);
+    ui.g.text_ex(Rect::ltrb(x, y, right.max(x + title_w), y + h), title, 26.0, theme::text(), Align::Left, true, true);
 
-    let mut bx = x + title_w + 12.0;
+    let mut badges: Vec<(String, Color)> = Vec::new();
     if data.summary.active > 0 {
-        let badge_txt = if data.summary.total_speed_bps > 0 {
-            format!("{} active · {}", data.summary.active, format_speed(data.summary.total_speed_bps))
-        } else {
-            format!("{} active", data.summary.active)
-        };
-        bx = status_pill(ui, bx, cy, right, &badge_txt, theme::accent());
-    } else if data.summary.paused > 0 {
-        let badge_txt = format!("{} paused", data.summary.paused);
-        bx = status_pill(ui, bx, cy, right, &badge_txt, theme::warn());
-    } else if total > 0 && bx + 64.0 < right {
-        let count_s = if total == 1 {
-            "1 item".to_string()
-        } else {
-            format!("{total} items")
-        };
-        ui.g.text_ex(
-            Rect::ltrb(bx, y + 3.0, right, y + h),
-            &count_s,
-            12.5,
-            theme::text_faint(),
-            Align::Left,
-            false,
-            true,
-        );
-        bx += ui.g.measure(&count_s, 12.5, false) + 10.0;
+        badges.push((format!("{} active", data.summary.active), theme::accent()));
     }
-
-    if data.incognito && bx + 78.0 < right {
-        let _ = status_pill(ui, bx, cy, right, "Incognito", theme::text_dim());
+    if data.summary.paused > 0 {
+        badges.push((format!("{} paused", data.summary.paused), theme::warn()));
     }
-
-    y + h
-}
-
-fn status_pill(ui: &mut Ui, x: f32, cy: f32, max_r: f32, text: &str, col: Color) -> f32 {
-    let pw = ui.g.measure(text, 11.5, true) + 16.0;
-    if x + pw > max_r {
-        return x;
+    if data.incognito {
+        badges.push(("Incognito".to_string(), theme::text_dim()));
     }
-    let r = Rect::xywh(x, cy - 10.5, pw, 21.0);
-    ui.g.fill_rect(r, 10.5, col.mul_alpha(0.13));
-    ui.g.text_ex(r, text, 11.5, col, Align::Center, true, true);
-    r.r + 8.0
-}
-
-fn search_bar(ui: &mut Ui, rect: Rect, text: &mut String) {
-    for ch in std::mem::take(&mut ui.typed).chars() {
-        match ch {
-            '\u{8}' => {
-                text.pop();
-            }
-            '\u{1b}' => text.clear(),
-            c if !c.is_control() && text.chars().count() < 120 => text.push(c),
-            _ => {}
+    let mut bx = x + title_w + 12.0;
+    for (label, col) in &badges {
+        let bw = ui.g.measure(label, 11.5, true) + 14.0;
+        if bx + bw > right {
+            break;
         }
+        s::badge(ui, bx, cy + 1.0, label, *col);
+        bx += bw + 6.0;
     }
 
-    let cy = rect.center().y;
-    let rad = 10.0;
-    ui.g.fill_rect(rect, rad, theme::field());
-    if text.is_empty() {
-        ui.g.stroke_rect(rect, rad, theme::card_border().lerp(theme::border(), 0.45), 1.0);
+    let mut y = y + h + 4.0;
+    let blurb = format!("Files are saved to {dir}");
+    ui.g.text_ex(Rect::xywh(x, y, w, 20.0), &blurb, 14.0, theme::text_dim(), Align::Left, false, true);
+    y += 20.0 + 24.0;
+    let ly = y.round() + 0.5;
+    ui.g.line(pt(x, ly), pt(x + w, ly), theme::divider(), 1.0);
+    y + 32.0
+}
+
+/// A group's heading with an optional note on the right. Returns the y where its card starts.
+fn group_head(ui: &mut Ui, x: f32, y: f32, w: f32, title: &str, note: &str) -> f32 {
+    let head = Rect::xywh(x, y, w, 22.0);
+    ui.g.text_ex(head, title, 15.0, theme::text(), Align::Left, true, true);
+    if !note.is_empty() {
+        ui.g.text_ex(head, note, 13.0, theme::text_dim(), Align::Right, false, true);
+    }
+    y + 22.0 + 12.0
+}
+
+/// Full-width hairline between two rows of a card.
+fn divider(ui: &mut Ui, x: f32, w: f32, y: f32) {
+    let y = y.round() + 0.5;
+    ui.g.line(pt(x + 1.0, y), pt(x + w - 1.0, y), s::edge(), 1.0);
+}
+
+/// Clear, which asks for a second click within a few seconds. Returns its rectangle and whether
+/// the clear was confirmed this frame.
+fn clear_button(ui: &mut Ui, state: &mut DownloadsState, right: f32, cy: f32, label: &str) -> (Rect, bool) {
+    let confirming = state.confirm_clear.is_some();
+    let (shown, kind) = if confirming { ("Click to confirm", Btn::Danger) } else { (label, Btn::Secondary) };
+    let (r, hit) = s::btn(ui, id_of("dl-clear"), right, cy, shown, kind, true);
+    if confirming {
+        ui.request_frame_after(CONFIRM_FOR);
+    }
+    if !hit {
+        return (r, false);
+    }
+    if confirming {
+        state.confirm_clear = None;
+        (r, true)
     } else {
-        ui.g.stroke_rect(rect, rad, theme::accent().mul_alpha(0.75), 1.4);
-    }
-    icons::search(&mut ui.g, pt(rect.l + 18.0, cy), 14.0, theme::text_dim());
-
-    let left = rect.l + 38.0;
-    let right = rect.r - 38.0;
-    let line = Rect::ltrb(left, cy - 11.0, right, cy + 11.0);
-    if text.is_empty() {
-        ui.g.text_ex(line, "Search downloads", 13.5, theme::text_faint(), Align::Left, false, true);
-    } else {
-        ui.g.text_ex(line, text, 13.5, theme::text(), Align::Left, false, true);
-    }
-    let caret_x = (left + ui.g.measure(text, 13.5, false)).min(right);
-    if ((ui.time / 0.5) as u64).is_multiple_of(2) {
-        ui.g.line(pt(caret_x + 1.0, cy - 8.5), pt(caret_x + 1.0, cy + 8.5), theme::text(), 1.2);
-    }
-    ui.request_frame_after(Duration::from_millis(500));
-
-    if !text.is_empty() {
-        let clear = Rect::xywh(rect.r - 33.0, cy - 13.0, 26.0, 26.0);
-        let clear_id = id_of("dl-search-clear");
-        ui.tooltip(clear_id, clear, "Clear search");
-        if icon_button(ui, clear_id, clear, true, |g, c, col| icons::close(g, c, 9.5, col)).clicked {
-            text.clear();
-        }
+        state.confirm_clear = Some(Instant::now());
+        (r, false)
     }
 }
 
-fn settings_drawer(
-    ui: &mut Ui,
-    rect: Rect,
-    state: &mut DownloadsState,
-    data: &DownloadsData<'_>,
-    actions: &mut Vec<AppAction>,
-) {
-    kit::panel(ui, rect);
-
-    // Row 1: Save location.
-    let row1 = Rect::xywh(rect.l, rect.t, rect.w(), 50.0);
-    let cy1 = row1.center().y;
-    let mut right = row1.r - PAD_X;
-
-    let change_r = Rect::xywh(right - 72.0, cy1 - 14.0, 72.0, 28.0);
-    if button(ui, id_of("dl-dir-change"), change_r, "Change", true) {
-        actions.push(AppAction::ChooseDownloadFolder);
-    }
-    right = change_r.l - 6.0;
-
-    if data.custom_dir.is_some_and(|s| !s.trim().is_empty()) {
-        let reset_r = Rect::xywh(right - 60.0, cy1 - 14.0, 60.0, 28.0);
-        let rid = id_of("dl-dir-reset");
-        let resp = ui.interact(rid, reset_r);
-        let (h, p) = ui.hover_press(rid, &resp);
-        if h > 0.0 {
-            ui.g.fill_rect(reset_r, 8.0, wash(h, p));
-        }
-        ui.g.text_ex(
-            reset_r,
-            "Reset",
-            12.5,
-            theme::text_dim().lerp(theme::text(), h),
-            Align::Center,
-            false,
-            true,
-        );
-        if resp.clicked {
-            actions.push(AppAction::ResetDownloadFolder);
-        }
-        right = reset_r.l - 8.0;
-    }
-
-    let left = row1.l + PAD_X;
-    icons::folder(&mut ui.g, pt(left + 9.0, cy1), 14.5, theme::text_dim());
-    let label_l = left + 26.0;
-    let label_w = ui.g.measure("Location", 12.5, true);
-    ui.g.text_ex(
-        Rect::ltrb(label_l, row1.t, label_l + label_w + 4.0, row1.b),
-        "Location",
-        12.5,
-        theme::text_dim(),
-        Align::Left,
-        true,
-        true,
-    );
-    let path_str = match data.custom_dir {
-        Some(custom) if !custom.trim().is_empty() => custom,
-        _ => state.default_dir_label(),
-    };
-    let path_l = label_l + label_w + 12.0;
-    if right > path_l + 30.0 {
-        ui.g.text_ex(
-            Rect::ltrb(path_l, row1.t, right - 8.0, row1.b),
-            path_str,
-            12.5,
-            theme::text(),
-            Align::Left,
-            false,
-            true,
-        );
-    }
-
-    // Divider between row 1 and row 2.
-    let sep = row1.b.round() + 0.5;
-    ui.g.line(
-        pt(rect.l + PAD_X, sep),
-        pt(rect.r - PAD_X, sep),
-        theme::divider(),
-        1.0,
-    );
-
-    // Row 2: Parallel downloading toggle.
-    let row2 = Rect::ltrb(rect.l, row1.b, rect.r, rect.b);
-    let cy2 = row2.center().y;
-    let toggle_x = row2.r - PAD_X - 36.0;
-    if toggle(
-        ui,
-        id_of("dl-parallel"),
-        pt(toggle_x, cy2 - 10.0),
-        data.parallel_downloads,
-    ) {
-        actions.push(AppAction::SetParallelDownloads(!data.parallel_downloads));
-    }
-
-    let text_r = toggle_x - 16.0;
-    ui.g.text_ex(
-        Rect::ltrb(left, row2.t + 10.0, text_r, row2.t + 28.0),
-        "Parallel downloading",
-        13.0,
-        theme::text(),
-        Align::Left,
-        true,
-        true,
-    );
-    let (sub, sub_col) = if data.parallel_restart_needed {
-        ("Restart Terse for this change to take effect", theme::warn())
-    } else {
-        ("Accelerate large files using concurrent download streams", theme::text_faint())
-    };
-    ui.g.text_ex(
-        Rect::ltrb(left, row2.t + 29.0, text_r, row2.b - 6.0),
-        sub,
-        11.5,
-        sub_col,
-        Align::Left,
-        false,
-        true,
-    );
-}
-
-fn filter_tabs(
+/// The "Download settings" group: save location and parallel downloading.
+fn settings_card(
     ui: &mut Ui,
     x: f32,
     y: f32,
     w: f32,
-    state: &mut DownloadsState,
-    live_count: usize,
-    populated_cats: &[(FileCategory, usize)],
+    dir: &str,
+    data: &DownloadsData<'_>,
+    actions: &mut Vec<AppAction>,
 ) -> f32 {
-    let mut items: Vec<(Filter, String)> = Vec::with_capacity(populated_cats.len() + 2);
-    items.push((Filter::All, "All".to_string()));
-    if live_count > 0 {
-        items.push((Filter::Active, format!("Active ({live_count})")));
-    }
-    for &(cat, count) in populated_cats {
-        items.push((Filter::Category(cat), format!("{} ({count})", cat.label())));
-    }
+    let y = group_head(ui, x, y, w, "Download settings", "");
+    let card = Rect::xywh(x, y, w, ROW_H * 2.0);
+    s::panel(ui, card, s::edge());
 
-    let (mut cx, mut cy) = (x, y);
-    for (i, (filt, label)) in items.iter().enumerate() {
-        let on = *filt == state.filter;
-        let pw = ui.g.measure(label, 12.5, on) + 22.0;
-        if cx > x && cx + pw > x + w {
-            cx = x;
-            cy += FILTER_H + 6.0;
-        }
-        let r = Rect::xywh(cx, cy, pw, FILTER_H);
-        let id = id_of(("dl-tab", i));
-        let resp = ui.interact(id, r);
-        let (h, p) = ui.hover_press(id, &resp);
-        if on {
-            ui.g.fill_rect(r, 8.0, theme::selected());
-        } else if h > 0.0 {
-            ui.g.fill_rect(r, 8.0, wash(h, p));
-        }
-        let col = if on {
-            theme::accent()
-        } else {
-            theme::text_dim().lerp(theme::text(), h)
-        };
-        ui.g.text_ex(r, label, 12.5, col, Align::Center, on, false);
-        if resp.clicked {
-            state.filter = *filt;
-        }
-        cx = r.r + 4.0;
+    // Location: the folder on the left, Reset / Change on the right.
+    let cy = y + ROW_H / 2.0;
+    let (change_r, hit) = s::btn(ui, id_of("dl-dir-change"), x + w - PAD_X, cy, "Change", Btn::Secondary, true);
+    if hit {
+        actions.push(AppAction::ChooseDownloadFolder);
     }
-    cy + FILTER_H
+    let mut right = change_r.l;
+    if data.custom_dir.is_some_and(|d| !d.trim().is_empty()) {
+        let (reset_r, hit) = s::btn(ui, id_of("dl-dir-reset"), right - 8.0, cy, "Reset", Btn::Secondary, true);
+        if hit {
+            actions.push(AppAction::ResetDownloadFolder);
+        }
+        right = reset_r.l;
+    }
+    s::row_text(ui, x + PAD_X, right - 16.0, y, ROW_H, "Location", dir, theme::text_dim());
+
+    // Parallel downloading: the whole row toggles it.
+    let row = Rect::xywh(x, y + ROW_H, w, ROW_H);
+    divider(ui, x, w, row.t);
+    let id = id_of(("dl-parallel", "row"));
+    let resp = ui.interact(id, row);
+    let (h, p) = ui.hover_press(id, &resp);
+    if h > 0.0 {
+        ui.g.fill_rect(row.shrink(4.0), 6.0, wash(h * 0.6, p));
+    }
+    let tl = row.r - PAD_X - 36.0;
+    let hit = toggle(ui, id_of("dl-parallel"), pt(tl, row.t + (ROW_H - 20.0) / 2.0), data.parallel_downloads);
+    if resp.clicked || hit {
+        actions.push(AppAction::SetParallelDownloads(!data.parallel_downloads));
+    }
+    let title = "Parallel downloading";
+    let desc = "Download large files over several connections at once";
+    s::row_text(ui, x + PAD_X, tl - 24.0, row.t, ROW_H, title, desc, theme::text_dim());
+    if data.parallel_restart_needed {
+        let (label, col) = s::restart_badge();
+        s::title_badge(ui, x + PAD_X, row.t, ROW_H, title, true, label, col);
+    }
+    card.b
 }
+
+
+
+
+
 
 /// One transfer in progress, laid out like a history row (Edge / Safari downloads): the native
 /// icon, the name, a slim progress bar and a single line of telemetry, with round Pause/Resume
@@ -794,17 +594,17 @@ fn live_row(
         controls_l = toggle_r.l;
     }
 
-    let text_l = icon_r.r + 14.0;
-    let text_r = (controls_l - 20.0).max(text_l + 80.0);
+    let text_l = icon_r.r + 16.0;
+    let text_r = (controls_l - 24.0).max(text_l + 80.0);
 
     // Name.
     ui.g.text_ex(
-        Rect::ltrb(text_l, cy - 26.0, text_r, cy - 8.0),
+        Rect::ltrb(text_l, cy - 28.0, text_r, cy - 8.0),
         &entry.filename,
-        13.5,
+        14.0,
         theme::text(),
         Align::Left,
-        true,
+        false,
         true,
     );
 
@@ -828,46 +628,39 @@ fn live_row(
         ui.request_animation();
     }
 
-    // Telemetry: amount on the left, speed and time left (or state) on the right.
+    // Under the bar: the amount on the left; on the right the time left and the speed, each in
+    // its own slot, or a Paused badge.
+    let meta = Rect::ltrb(text_l, cy + 8.0, text_r, cy + 28.0);
     let amount = match (entry.total_bytes, entry.received_bytes) {
-        (Some(total), 0) if !paused => format!("Starting \u{00b7} {}", format_bytes(total)),
-        (Some(total), got) => format!("{} of {}", format_bytes(got), format_bytes(total)),
+        (Some(total), got) if got > 0 || paused => format!("{} of {}", format_bytes(got), format_bytes(total)),
         (None, got) if got > 0 => format_bytes(got),
         _ if paused => String::new(),
         _ => "Starting\u{2026}".to_string(),
     };
-    let status = if paused {
-        "Paused".to_string()
+    let mut right = meta.r;
+    if paused {
+        let label = "Paused";
+        let bw = ui.g.measure(label, 11.5, true) + 14.0;
+        s::badge(ui, right - bw, meta.center().y, label, theme::warn());
+        right -= bw + 16.0;
     } else {
-        let mut parts = Vec::with_capacity(2);
-        if entry.speed_bps > 0 {
-            parts.push(format_speed(entry.speed_bps));
-        }
         if let Some(eta) = entry.eta_secs {
-            parts.push(format_eta(eta));
+            let left = format_eta(eta);
+            ui.g.text_ex(Rect::ltrb(meta.l, meta.t, right, meta.b), &left, 13.0, theme::text_faint(), Align::Right, false, true);
+            right -= ui.g.measure(&left, 13.0, false) + 16.0;
         }
-        parts.join(" \u{00b7} ")
-    };
-    let meta = Rect::ltrb(text_l, cy + 8.0, text_r, cy + 25.0);
-    let status_w = if status.is_empty() { 0.0 } else { ui.g.measure(&status, 12.0, false) + 12.0 };
-    let status_col = if paused { theme::warn() } else { theme::text_faint() };
-    ui.g.text_ex(
-        Rect::ltrb(meta.l, meta.t, (meta.r - status_w).max(meta.l + 40.0), meta.b),
-        &amount,
-        12.0,
-        theme::text_dim(),
-        Align::Left,
-        false,
-        true,
-    );
-    if !status.is_empty() {
-        ui.g.text_ex(meta, &status, 12.0, status_col, Align::Right, false, true);
+        if entry.speed_bps > 0 {
+            let speed = format_speed(entry.speed_bps);
+            ui.g.text_ex(Rect::ltrb(meta.l, meta.t, right, meta.b), &speed, 13.0, theme::text_dim(), Align::Right, false, true);
+            right -= ui.g.measure(&speed, 13.0, false) + 16.0;
+        }
+    }
+    if !amount.is_empty() {
+        let r = right.max(meta.l + 40.0);
+        ui.g.text_ex(Rect::ltrb(meta.l, meta.t, r, meta.b), &amount, 13.0, theme::text_dim(), Align::Left, false, true);
     }
 }
 
-/// One finished or interrupted download. At rest it shows only the file's native icon, its name,
-/// one quiet metadata line and the time. On hover the time gives way to the row's actions
-/// (Linear / Gmail style), so a long list stays calm and scannable.
 #[allow(clippy::too_many_arguments)]
 fn history_row(
     ui: &mut Ui,
@@ -908,71 +701,63 @@ fn history_row(
         || just_copied;
     let reveal = ui.anim(id_of(("dl-reveal", entry.id)), hovered as u8 as f32, 0.12);
     if h > 0.0 {
-        let inset = Rect::ltrb(row.l + 5.0, row.t + 3.0, row.r - 5.0, row.b - 3.0);
-        ui.g.fill_rect(inset, 9.0, wash(h * 0.85, p));
+        ui.g.fill_rect(row.shrink(4.0), 6.0, wash(h * 0.6, p));
     }
 
     // Native icon; faded when there is no file to open.
     let icon_r = Rect::xywh(row.l + PAD_X, cy - ICON / 2.0, ICON, ICON);
     file_icon(ui, icons, icon_r, entry, file_exists, if can_open { 1.0 } else { 0.4 });
 
-    // Name and metadata, kept clear of the action strip so nothing reflows on hover.
-    let text_l = icon_r.r + 14.0;
-    let text_r = (prim_r.l - 10.0).max(text_l + 60.0);
-    let name_col = if can_open { theme::text() } else { theme::text_dim() };
-    ui.g.text_ex(
-        Rect::ltrb(text_l, cy - 19.0, text_r, cy - 1.0),
-        &entry.filename,
-        13.5,
-        name_col,
-        Align::Left,
-        true,
-        true,
-    );
+    // Right-hand columns: size, then time. The actions take the time's place on hover, so the
+    // size stays put and nothing reflows. Narrow columns drop the size.
+    let time_r = row.r - PAD_X;
+    let time_l = time_r - TIME_W;
+    let show_size = row.w() >= 480.0;
+    let size_r = time_l - COL_GAP;
+    let cols_l = if show_size { size_r - SIZE_W } else { time_l.min(prim_r.l) };
 
-    let host = host_of(&entry.url).map(|h| h.trim_start_matches("www.").to_string());
-    let size = entry.total_bytes.unwrap_or(entry.received_bytes);
-    let (status, status_col) = match entry.state {
-        DownloadState::Failed => (
-            Some(match entry.reason.as_deref() {
-                Some(r) if !r.is_empty() => format!("Failed \u{2013} {r}"),
-                _ => "Failed".to_string(),
-            }),
-            theme::danger(),
-        ),
-        DownloadState::Canceled => (Some("Canceled".to_string()), theme::text_dim()),
-        DownloadState::Completed if !file_exists => (Some("Deleted".to_string()), theme::text_dim()),
-        _ => (None, theme::text_dim()),
+    // Name and source, as a Settings row's title and description.
+    let text_l = icon_r.r + 16.0;
+    let text_r = (cols_l - 16.0).max(text_l + 60.0);
+    let mid = cy;
+    let name_col = if can_open { theme::text() } else { theme::text_dim() };
+    ui.g.text_ex(Rect::ltrb(text_l, mid - 21.0, text_r, mid - 1.0), &entry.filename, 14.0, name_col, Align::Left, false, true);
+
+    let host = host_of(&entry.url).map(|h| h.trim_start_matches("www.").to_string()).unwrap_or_default();
+    let (status, status_col, desc) = match entry.state {
+        DownloadState::Failed => {
+            let reason = entry.reason.as_deref().filter(|r| !r.is_empty());
+            (Some("Failed"), theme::danger(), reason.map_or(host, str::to_string))
+        }
+        DownloadState::Canceled => (Some("Canceled"), theme::text_dim(), host),
+        DownloadState::Completed if !file_exists => (Some("Deleted"), theme::text_dim(), host),
+        _ => (None, theme::text_dim(), host),
     };
-    let mut rest = Vec::with_capacity(2);
-    if size > 0 && status.is_none() {
-        rest.push(format_bytes(size));
-    }
-    if let Some(h) = host {
-        rest.push(h);
-    }
-    let rest = rest.join(" \u{00b7} ");
-    let meta_r = Rect::ltrb(text_l, cy + 1.0, text_r, cy + 18.0);
-    let mut meta_l = text_l;
-    if let Some(status) = status.as_deref() {
-        let sw = ui.g.measure(status, 12.0, false).min(text_r - text_l);
-        ui.g.text_ex(Rect::ltrb(meta_l, meta_r.t, meta_l + sw + 1.0, meta_r.b), status, 12.0, status_col, Align::Left, false, true);
-        meta_l += sw;
-        if !rest.is_empty() {
-            meta_l += 1.0;
+    let desc_r = Rect::ltrb(text_l, mid + 1.0, text_r, mid + 19.0);
+    let mut desc_l = text_l;
+    if let Some(label) = status {
+        let bw = ui.g.measure(label, 11.5, true) + 14.0;
+        if desc_l + bw <= text_r {
+            s::badge(ui, desc_l, desc_r.center().y, label, status_col);
+            desc_l += bw + 8.0;
         }
     }
-    if !rest.is_empty() && meta_l + 24.0 < text_r {
-        let rest = if status.is_some() { format!(" \u{00b7} {rest}") } else { rest };
-        ui.g.text_ex(Rect::ltrb(meta_l, meta_r.t, text_r, meta_r.b), &rest, 12.0, theme::text_faint(), Align::Left, false, true);
+    if !desc.is_empty() && desc_l + 24.0 < text_r {
+        ui.g.text_ex(Rect::ltrb(desc_l, desc_r.t, text_r, desc_r.b), &desc, 13.0, theme::text_dim(), Align::Left, false, true);
+    }
+
+    let size = entry.total_bytes.unwrap_or(entry.received_bytes);
+    if show_size && size > 0 && completed {
+        let r = Rect::ltrb(size_r - SIZE_W, row.t, size_r, row.b);
+        ui.g.text_ex(r, &format_bytes(size), 13.0, theme::text_dim(), Align::Right, false, true);
     }
 
     // Time at rest; fades out as the actions fade in.
     if reveal < 1.0 {
         let stamp = entry.completed_at.unwrap_or(entry.started_at);
-        let time_r = Rect::ltrb(prim_r.l, row.t, row.r - PAD_X, row.b);
         let col = theme::text_faint().mul_alpha(1.0 - reveal);
-        ui.g.text_ex(time_r, &clock12(stamp, offset), 12.0, col, Align::Right, false, true);
+        let r = Rect::ltrb(time_l, row.t, time_r, row.b);
+        ui.g.text_ex(r, &clock12(stamp, offset), 13.0, col, Align::Right, false, true);
     }
 
     if reveal > 0.0 {
@@ -1056,37 +841,15 @@ fn file_icon(ui: &mut Ui, icons: &mut FileIcons, r: Rect, entry: &DownloadEntry,
 }
 
 
-/// Returns true if the user clicked "Clear filters".
-#[allow(clippy::too_many_arguments)]
-fn empty_state(
-    ui: &mut Ui,
-    x: f32,
-    y: f32,
-    w: f32,
-    total: usize,
-    default_dir: &str,
-    filter: Filter,
-    query: &str,
-) -> bool {
-    let cx = x + w / 2.0;
-    let cy = y + 66.0;
-    ui.g.fill_circle(pt(cx, cy), 28.0, theme::card());
-    ui.g.stroke_circle(pt(cx, cy), 28.0, theme::card_border(), 1.0);
-    if total == 0 {
-        icons::download(&mut ui.g, pt(cx, cy), 22.0, theme::text_dim());
-    } else {
-        icons::search(&mut ui.g, pt(cx, cy), 20.0, theme::text_dim());
-    }
-
-    let (title, body) = if total == 0 {
-        (
-            "No downloads yet".to_string(),
-            format!("Files you download appear here · saving to {default_dir}"),
-        )
+/// Placeholder when nothing matches, in the style of Settings > Blocked requests. Returns the y
+/// below it and whether "Clear filters" was clicked.
+fn empty_state(ui: &mut Ui, x: f32, y: f32, w: f32, total: usize, filter: Filter, query: &str) -> (f32, bool) {
+    let (title, note) = if total == 0 {
+        ("No downloads yet".to_string(), "Files you download will show up here.".to_string())
     } else if !query.trim().is_empty() {
         (
-            format!("No downloads match “{}”", query.trim()),
-            "Try a different filename, domain, or file type.".to_string(),
+            format!("No downloads match \u{201c}{}\u{201d}", query.trim()),
+            "Try a different file name, site or file type.".to_string(),
         )
     } else {
         let label = match filter {
@@ -1094,34 +857,32 @@ fn empty_state(
             Filter::Active => "active downloads",
             Filter::Category(c) => c.label(),
         };
-        (
-            format!("No {label}"),
-            "Try switching filters or clearing your search.".to_string(),
-        )
+        (format!("No {label}"), "Choose another filter or clear your search.".to_string())
     };
 
-    ui.g.text_ex(
-        Rect::xywh(x, cy + 40.0, w, 24.0),
-        &title,
-        15.0,
-        theme::text(),
-        Align::Center,
-        true,
-        true,
-    );
-    ui.g.text_ex(
-        Rect::xywh(x, cy + 66.0, w, 20.0),
-        &body,
-        12.5,
-        theme::text_faint(),
-        Align::Center,
-        false,
-        true,
-    );
-
-    if total > 0 && (!query.trim().is_empty() || filter != Filter::All) {
-        let btn_r = Rect::xywh(cx - 56.0, cy + 98.0, 112.0, 30.0);
-        return button(ui, id_of("dl-empty-reset"), btn_r, "Clear filters", true);
+    let cx = x + w / 2.0;
+    let mut y = y + 40.0;
+    let badge = pt(cx, y + 28.0);
+    ui.g.fill_circle(badge, 28.0, theme::text().mul_alpha(0.05));
+    ui.g.stroke_circle(badge, 28.0, s::edge(), 1.0);
+    if total == 0 {
+        icons::download(&mut ui.g, badge, 22.0, theme::text_dim());
+    } else {
+        icons::search(&mut ui.g, badge, 20.0, theme::text_dim());
     }
-    false
+    y += 56.0 + 20.0;
+    ui.g.text_ex(Rect::xywh(x, y, w, 22.0), &title, 15.0, theme::text(), Align::Center, true, true);
+    y += 26.0;
+    ui.g.text_ex(Rect::xywh(x, y, w, 20.0), &note, 13.0, theme::text_dim(), Align::Center, false, true);
+    y += 20.0;
+
+    let mut cleared = false;
+    if total > 0 && (!query.trim().is_empty() || filter != Filter::All) {
+        let label = "Clear filters";
+        let bw = (ui.g.measure(label, 13.0, false) + 28.0).max(72.0).round();
+        let (b, hit) = s::btn(ui, id_of("dl-empty-reset"), cx + bw / 2.0, y + 20.0 + s::BTN_H / 2.0, label, Btn::Secondary, true);
+        cleared = hit;
+        y = b.b;
+    }
+    (y + 40.0, cleared)
 }
