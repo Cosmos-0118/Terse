@@ -877,6 +877,14 @@ impl WebViewHost {
                 }
             }
         }
+        // Outside the borrow: completing a deferral may call back into the host.
+        let navs: Vec<Rc<TabNav>> =
+            self.shared.borrow().slots.values().map(|s| Rc::clone(&s.nav)).collect();
+        for nav in navs {
+            if let Some(left) = nav.gate.expire(now) {
+                next = soonest(next, left);
+            }
+        }
         for &tab in &discard {
             self.close_view(tab);
         }

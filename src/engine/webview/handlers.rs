@@ -24,7 +24,7 @@ use webview2_com::Microsoft::Web::WebView2::Win32::{
     ICoreWebView2_8, ICoreWebView2_10, ICoreWebView2_11, ICoreWebView2_15,
     ICoreWebView2Controller, ICoreWebView2Environment, ICoreWebView2Environment9,
     ICoreWebView2WebResourceResponse, COREWEBVIEW2_NAVIGATION_KIND_NEW_DOCUMENT,
-    ICoreWebView2Deferral, ICoreWebView2NavigationStartingEventArgs,
+    ICoreWebView2NavigationStartingEventArgs,
     ICoreWebView2NavigationStartingEventArgs3, ICoreWebView2NewWindowRequestedEventArgs,
     ICoreWebView2NewWindowRequestedEventArgs3,
 };
@@ -142,16 +142,18 @@ struct CosmeticState {
     last_stripped: RefCell<Option<String>>,
     /// Exceptions for the current page's generic cosmetic lookup.
     exceptions: RefCell<HashSet<String>>,
-    /// Script registrations still in flight. A document request is held until they finish, so
-    /// scriptlets are in place before the page's first inline script can run.
-    pending: Cell<u32>,
-    waiters: RefCell<Vec<ICoreWebView2Deferral>>,
+    /// The page's document request is held here until the newest registration finishes, so
+    /// scriptlets are in place before the page's first inline script can run. Shared with the
+    /// tab's `TabNav` so `maintain` can enforce its deadline.
+    gate: Rc<super::controller::DocGate>,
 }
 
 impl CosmeticState {
     /// Replace the registered script with the one for `page` (or just drop the old one).
     fn register(self: &Rc<Self>, webview: &ICoreWebView2, page: Option<CosmeticPage>) {
         self.generation.set(self.generation.get() + 1);
+        // A new navigation supersedes whatever the previous one was still waiting for.
+        self.gate.release();
         if let Some(old) = self.script_id.borrow_mut().take() {
             remove_script(webview, &old);
         }
@@ -164,17 +166,10 @@ impl CosmeticState {
         let this = Rc::clone(self);
         let wv = webview.clone();
         let generation = self.generation.get();
-        self.pending.set(self.pending.get() + 1);
+        self.gate.begin(generation);
         let handler = AddScriptToExecuteOnDocumentCreatedCompletedHandler::create(Box::new(
             move |res, id| {
-                this.pending.set(this.pending.get().saturating_sub(1));
-                if this.pending.get() == 0 {
-                    for waiter in this.waiters.borrow_mut().drain(..) {
-                        unsafe {
-                            let _ = waiter.Complete();
-                        }
-                    }
-                }
+                this.gate.finish(generation);
                 if res.is_err() {
                     return Ok(());
                 }
@@ -192,7 +187,7 @@ impl CosmeticState {
             webview.AddScriptToExecuteOnDocumentCreated(PCWSTR(script.as_ptr()), &handler)
         };
         if started.is_err() {
-            self.pending.set(self.pending.get().saturating_sub(1));
+            self.gate.finish(generation);
         }
     }
 }
@@ -515,7 +510,10 @@ impl ControllerCtx {
 
             // Cosmetic filtering + scriptlets: a bootstrap script registered per navigation, plus
             // the host side of its generic class/id lookup.
-            let cosmetic = Rc::new(CosmeticState::default());
+            let cosmetic = Rc::new(CosmeticState {
+                gate: Rc::clone(&nav.gate),
+                ..Default::default()
+            });
 
             // Ad & tracker blocking (and Incognito Sec-GPC / Referer trimming).
             let gpc_referer = self.net.incognito && self.net.gpc_and_referer;
@@ -569,10 +567,10 @@ impl ControllerCtx {
                             // Hold the page's own document until its scriptlets are registered;
                             // top-level navigations and PDF self-fetches are never blocked here.
                             if kind == COREWEBVIEW2_WEB_RESOURCE_CONTEXT_DOCUMENT
-                                && cosmetic.pending.get() > 0
+                                && cosmetic.gate.is_open()
                                 && let Ok(deferral) = args.GetDeferral()
                             {
-                                cosmetic.waiters.borrow_mut().push(deferral);
+                                cosmetic.gate.hold(deferral);
                             }
                             return Ok(());
                         }

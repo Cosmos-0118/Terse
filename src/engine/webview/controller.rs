@@ -13,7 +13,7 @@ use webview2_com::Microsoft::Web::WebView2::Win32::{
     COREWEBVIEW2_COLOR, COREWEBVIEW2_PREFERRED_COLOR_SCHEME_DARK,
     COREWEBVIEW2_PREFERRED_COLOR_SCHEME_LIGHT, COREWEBVIEW2_WEB_RESOURCE_REQUEST_SOURCE_KINDS_ALL,
     ICoreWebView2, ICoreWebView2Controller2, ICoreWebView2_13, ICoreWebView2_19, ICoreWebView2_22, ICoreWebView2Controller,
-    ICoreWebView2Environment, ICoreWebView2Settings, ICoreWebView2Settings4,
+    ICoreWebView2Deferral, ICoreWebView2Environment, ICoreWebView2Settings, ICoreWebView2Settings4,
 };
 use webview2_com::ExecuteScriptCompletedHandler;
 use windows::Win32::Foundation::RECT;
@@ -172,6 +172,70 @@ pub(super) fn set_request_filters(webview: &ICoreWebView2, enabled: bool) {
     }
 }
 
+/// Longest a page's own document request is held for its scriptlet registration. The
+/// registration normally finishes in milliseconds; this only bounds a callback that never comes.
+pub(super) const GATE_MAX: Duration = Duration::from_millis(1500);
+
+/// Holds a tab's document request until the newest scriptlet registration has completed.
+///
+/// Only the newest registration gates the page: a superseded one (its navigation was cancelled
+/// or restarted) can never leave the gate shut, and the hold is capped at [`GATE_MAX`]. A
+/// registration callback that is lost would otherwise hold every later load of the tab forever.
+#[derive(Default)]
+pub(super) struct DocGate {
+    /// Generation of the registration in flight; 0 when none.
+    inflight: Cell<u64>,
+    since: Cell<Option<Instant>>,
+    waiters: RefCell<Vec<ICoreWebView2Deferral>>,
+}
+
+impl DocGate {
+    pub(super) fn begin(&self, generation: u64) {
+        self.release();
+        self.inflight.set(generation);
+        self.since.set(Some(Instant::now()));
+    }
+
+    /// The registration of `generation` completed (or could not start). Stale ones are ignored.
+    pub(super) fn finish(&self, generation: u64) {
+        if self.inflight.get() == generation {
+            self.release();
+        }
+    }
+
+    pub(super) fn is_open(&self) -> bool {
+        self.inflight.get() != 0
+    }
+
+    pub(super) fn hold(&self, deferral: ICoreWebView2Deferral) {
+        self.waiters.borrow_mut().push(deferral);
+    }
+
+    /// Lets every held request go and clears the in-flight registration.
+    pub(super) fn release(&self) {
+        self.inflight.set(0);
+        self.since.set(None);
+        let held = std::mem::take(&mut *self.waiters.borrow_mut());
+        for deferral in held {
+            unsafe {
+                let _ = deferral.Complete();
+            }
+        }
+    }
+
+    /// Releases the gate once it has been shut for [`GATE_MAX`]; otherwise returns the time left.
+    pub(super) fn expire(&self, now: Instant) -> Option<Duration> {
+        let age = now.saturating_duration_since(self.since.get()?);
+        if age >= GATE_MAX {
+            crate::engine::telemetry::log!(0, "GATE-TIMEOUT", format_args!("age_ms={}", age.as_millis()));
+            self.release();
+            None
+        } else {
+            Some(GATE_MAX - age)
+        }
+    }
+}
+
 pub(super) struct Live {
     pub(super) controller: ICoreWebView2Controller,
     pub(super) webview: ICoreWebView2,
@@ -234,6 +298,8 @@ pub(super) struct TabNav {
     pub(super) webview: RefCell<Option<ICoreWebView2>>,
     /// In-flight HTTPS-First upgrade: `(upgraded_https_url, original_http_url)`.
     pub(super) https_upgrade: RefCell<Option<(String, String)>>,
+    /// Holds the page's document request while its scriptlets are being registered.
+    pub(super) gate: Rc<DocGate>,
 }
 
 pub(super) struct Slot {
