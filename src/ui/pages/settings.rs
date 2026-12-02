@@ -70,6 +70,10 @@ pub struct SettingsData<'a> {
     pub editing_proxy: bool,
     /// True when the official Tor Expert Bundle is already downloaded on disk.
     pub tor_installed: bool,
+    /// Version of the downloaded Tor bundle, when there is one.
+    pub tor_installed_version: Option<String>,
+    /// A Tor bundle update is downloading.
+    pub tor_updating: bool,
     /// The custom Start Page theme whose colours currently paint the top bar, if any.
     pub top_bar_theme: Option<&'a str>,
 }
@@ -1010,6 +1014,18 @@ fn privacy_section(
     {
         let y = card.rows[1];
         let mut rx = c.right() - PAD_X;
+        let tor_outdated = data
+            .tor_installed_version
+            .as_deref()
+            .is_some_and(|v| v != crate::engine::tor::TOR_VERSION);
+        if tor_outdated && !data.incognito {
+            let label = if data.tor_updating { "Updating…" } else { "Update" };
+            let (ub, hit) = btn(ui, id_of("incog-tor-update"), rx, y + ROW_H / 2.0, label, Btn::Secondary, !data.tor_updating);
+            if hit {
+                actions.push(AppAction::UpdateTorBundle);
+            }
+            rx = ub.l - 8.0;
+        }
         if data.tor_installed && !data.incognito {
             let (rb, hit) = btn(ui, id_of("incog-tor-remove"), rx, y + ROW_H / 2.0, "Remove", Btn::Secondary, true);
             if hit {
@@ -1029,8 +1045,12 @@ fn privacy_section(
         if hit {
             actions.push(AppAction::NewTorWindow);
         }
-        let tor_desc = if data.tor_installed {
-            format!("Tor Expert Bundle {} installed · Alt+Shift+N to launch", crate::engine::tor::TOR_VERSION)
+        let tor_desc = if let Some(v) = data.tor_installed_version.as_deref().filter(|_| data.tor_installed) {
+            if tor_outdated {
+                format!("Tor Expert Bundle {v} installed · update to {} available", crate::engine::tor::TOR_VERSION)
+            } else {
+                format!("Tor Expert Bundle {v} installed · Alt+Shift+N to launch")
+            }
         } else {
             format!(
                 "Downloads SHA-256 verified Tor {} on first use (keeps Terse lightweight) · Alt+Shift+N",

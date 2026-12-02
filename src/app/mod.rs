@@ -162,6 +162,10 @@ pub struct TerseApp {
     filter_rx: Receiver<Result<usize, String>>,
     /// When a background filter check last started; paces the automatic re-checks.
     last_filter_check: Instant,
+    /// Result of a background Tor bundle update.
+    tor_update_tx: Sender<Result<(), String>>,
+    tor_update_rx: Receiver<Result<(), String>>,
+    tor_updating: bool,
 
     /// Installed Start Page themes, and the active one (if it still exists).
     themes: Vec<String>,
@@ -276,6 +280,7 @@ impl TerseApp {
             FaviconCache::new(rt.clone(), waker)
         };
         let (filter_tx, filter_rx) = mpsc::channel();
+        let (tor_update_tx, tor_update_rx) = mpsc::channel();
         let (media_tx, media_rx) = mpsc::channel();
 
         shield.set_disabled_sites(settings.shield_off_sites.clone());
@@ -346,6 +351,9 @@ impl TerseApp {
             filter_tx,
             filter_rx,
             last_filter_check: Instant::now(),
+            tor_update_tx,
+            tor_update_rx,
+            tor_updating: false,
             themes: Vec::new(),
             start_theme: None,
             start_dirty: true,
@@ -749,6 +757,17 @@ impl TerseApp {
                 }
                 Err(e) => FilterStatus::Failed(e),
             };
+        }
+
+        while let Ok(res) = self.tor_update_rx.try_recv() {
+            self.tor_updating = false;
+            match res {
+                Ok(()) => self.show_toast(format!(
+                    "Tor updated to {}",
+                    crate::engine::tor::TOR_VERSION
+                )),
+                Err(e) => self.show_toast(format!("Tor update failed: {e}")),
+            }
         }
     }
 
@@ -1316,6 +1335,18 @@ impl TerseApp {
                         Ok(()) => self.show_toast("Tor bundle removed"),
                         Err(e) => self.show_toast(e),
                     }
+                }
+            }
+            AppAction::UpdateTorBundle => {
+                if !self.incognito && !self.tor_updating && crate::engine::tor::update_available() {
+                    self.tor_updating = true;
+                    self.show_toast("Updating Tor…");
+                    let (tx, waker) = (self.tor_update_tx.clone(), self.waker);
+                    self.rt.spawn(async move {
+                        let res = crate::engine::tor::update_bundle(waker).await;
+                        let _ = tx.send(res);
+                        waker.wake();
+                    });
                 }
             }
             AppAction::SetIncognitoDoh(p) => {
@@ -2230,6 +2261,8 @@ impl TerseApp {
                     incognito: self.incognito,
                     editing_proxy: self.editing_proxy,
                     tor_installed: crate::engine::tor::is_bundle_installed(),
+                    tor_installed_version: crate::engine::tor::installed_version(),
+                    tor_updating: self.tor_updating,
                     top_bar_theme: self
                         .start_theme
                         .as_deref()

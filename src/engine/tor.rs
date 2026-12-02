@@ -30,6 +30,8 @@ use crate::platform::wake::Waker;
 
 /// Pinned official Tor Expert Bundle release for Windows x86_64.
 pub const TOR_VERSION: &str = "15.0.26";
+/// Version of bundles unpacked before the `VERSION` marker existed (every release up to 0.6.0).
+const LEGACY_BUNDLE_VERSION: &str = "15.0.26";
 const TOR_BUNDLE_URL: &str =
     "https://archive.torproject.org/tor-package-archive/torbrowser/15.0.26/tor-expert-bundle-windows-x86_64-15.0.26.tar.gz";
 const TOR_BUNDLE_SHA256: &str =
@@ -140,6 +142,34 @@ pub fn managed_tor_exe() -> PathBuf {
 /// True when the Tor Expert Bundle has already been downloaded and extracted.
 pub fn is_bundle_installed() -> bool {
     managed_tor_exe().is_file()
+}
+
+/// Version of the downloaded Tor Expert Bundle, or `None` when it isn't installed.
+pub fn installed_version() -> Option<String> {
+    if !is_bundle_installed() {
+        return None;
+    }
+    let marked = fs::read_to_string(bundle_dir().join("VERSION")).ok();
+    Some(
+        marked
+            .map(|v| v.trim().to_owned())
+            .filter(|v| !v.is_empty())
+            .unwrap_or_else(|| LEGACY_BUNDLE_VERSION.to_owned()),
+    )
+}
+
+/// True when the installed bundle is not the version this build of Terse pins.
+pub fn update_available() -> bool {
+    installed_version().is_some_and(|v| v != TOR_VERSION)
+}
+
+/// Replaces the downloaded bundle with the pinned `TOR_VERSION`. The new bundle is downloaded,
+/// SHA-256 verified and unpacked first; the old one is swapped out only after that worked, and
+/// put back if the swap fails (for example while a Tor window still has `tor.exe` open).
+pub async fn update_bundle(waker: Waker) -> Result<(), String> {
+    let (tx, _rx) = mpsc::channel();
+    let cancel = Arc::new(AtomicBool::new(false));
+    download_bundle(&tx, waker, &cancel).await.map(|_| ())
 }
 
 /// Removes the downloaded Tor Expert Bundle from `<data_dir>/tor`.
@@ -372,7 +402,16 @@ async fn locate_or_download_tor(
         return Ok(on_path);
     }
 
-    // Download official pinned Tor Expert Bundle with streaming progress + SHA-256 verification.
+    download_bundle(tx, waker, cancel).await
+}
+
+/// Downloads the official pinned Tor Expert Bundle with streaming progress + SHA-256
+/// verification, and unpacks it as the managed bundle.
+async fn download_bundle(
+    tx: &Sender<TorEvent>,
+    waker: Waker,
+    cancel: &Arc<AtomicBool>,
+) -> Result<PathBuf, String> {
     send_ev(
         tx,
         waker,
@@ -488,17 +527,38 @@ fn extract_verified_bundle(
         return Err("Extracted Tor bundle did not contain tor\\tor.exe.".into());
     }
 
+    if let Err(e) = fs::write(stage_dir.join("VERSION"), TOR_VERSION) {
+        let _ = fs::remove_dir_all(&stage_dir);
+        return Err(format!("Couldn't write the Tor version marker: {e}"));
+    }
+
     let final_dir = bundle_dir();
-    if final_dir.exists() {
-        let _ = fs::remove_dir_all(&final_dir);
+    let old_dir = tor_root.join(format!("old-{pid}"));
+    let had_old = final_dir.exists();
+    if had_old {
+        // Move the current bundle aside rather than deleting it, so a failed swap loses nothing.
+        let _ = fs::remove_dir_all(&old_dir);
+        if fs::rename(&final_dir, &old_dir).is_err() {
+            let _ = fs::remove_dir_all(&stage_dir);
+            return Err(
+                "Couldn't replace the Tor bundle. Close any Tor windows and try again.".into(),
+            );
+        }
     }
     if fs::rename(&stage_dir, &final_dir).is_err() {
-        // Another window may have finished extracting simultaneously.
         let _ = fs::remove_dir_all(&stage_dir);
+        if had_old {
+            let _ = fs::rename(&old_dir, &final_dir);
+            return Err("Couldn't move the new Tor bundle into place.".into());
+        }
+        // Another window may have finished extracting simultaneously.
         if managed_tor_exe().is_file() {
             return Ok(managed_tor_exe());
         }
         return Err("Couldn't move extracted Tor bundle into place.".into());
+    }
+    if had_old {
+        let _ = fs::remove_dir_all(&old_dir);
     }
     Ok(managed_tor_exe())
 }

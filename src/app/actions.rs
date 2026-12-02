@@ -68,6 +68,7 @@ pub enum AppAction {
     NewTorCircuit,
     RetryTor,
     RemoveTorBundle,
+    UpdateTorBundle,
     SetIncognitoDoh(DohProvider),
     SetIncognitoDohStrict(bool),
     SetIncognitoHttpsFirst(bool),
