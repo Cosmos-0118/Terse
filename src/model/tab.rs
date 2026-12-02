@@ -226,6 +226,9 @@ pub struct Tab {
     pub zoom: f64,
     /// Where the page's main video was (seconds) when last reported; 0 = nothing to resume.
     pub media_time: f64,
+    /// Text typed in the address bar and left unsubmitted when focus moved away (tab switch);
+    /// put back when this tab is selected again. Memory only.
+    pub draft: Option<String>,
 }
 
 impl Tab {
@@ -250,6 +253,7 @@ impl Tab {
             muted: false,
             zoom: 1.0,
             media_time: 0.0,
+            draft: None,
         };
         tab.title = tab.fallback_title();
         tab

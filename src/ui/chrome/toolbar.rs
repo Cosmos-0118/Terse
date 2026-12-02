@@ -38,6 +38,12 @@ pub struct OmniboxState {
     pub bar_rect: Rect,
     /// Set by the controller: begin editing, seeded with this text.
     pub begin: Option<String>,
+    /// `begin` restores a tab's unsubmitted draft: caret at the end instead of select-all.
+    pub restore: bool,
+    /// The shell should stop editing (the tab switched to one without a draft).
+    pub end: bool,
+    /// The tab whose address the edit control is showing.
+    pub tab: u64,
 }
 
 pub struct ToolbarData<'a> {

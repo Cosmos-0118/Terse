@@ -70,7 +70,24 @@ impl TerseApp {
         self.session_dirty = true;
     }
 
+    /// Moving to tab `to`: park the address-bar text of the tab being left and bring back the
+    /// one `to` was left with, or stop editing if it has none.
+    fn carry_omni_draft(&mut self, to: u64) {
+        self.stash_omni_draft(None);
+        match self.tabs.iter().find(|t| t.id == to).and_then(|t| t.draft.clone()) {
+            Some(draft) => {
+                self.omni.begin = Some(draft);
+                self.omni.restore = true;
+            }
+            None if self.omni.editing => self.omni.end = true,
+            None => {}
+        }
+    }
+
     pub(super) fn select(&mut self, id: u64) {
+        if self.active != id && self.index_of(id).is_some() {
+            self.carry_omni_draft(id);
+        }
         let Some(tab) = self.tabs.iter().find(|t| t.id == id) else {
             return;
         };
@@ -88,7 +105,7 @@ impl TerseApp {
                 }
                 self.webview.navigate(id, &url);
             }
-            if !self.omni.editing {
+            if !self.omni.editing || self.omni.end {
                 self.webview.focus(id);
             }
         }

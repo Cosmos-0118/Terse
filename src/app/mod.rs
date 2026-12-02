@@ -512,6 +512,7 @@ impl TerseApp {
                             host_of(&tab.url) != host_of(&url) || tab.title == tab.fallback_title();
                         if !same_page(&tab.url, &url) {
                             tab.media_time = 0.0;
+                            tab.draft = None;
                         }
                         tab.url = url.clone();
                         if !self.incognito {

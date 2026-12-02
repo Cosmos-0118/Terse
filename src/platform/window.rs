@@ -594,19 +594,33 @@ impl Shell {
         let mut changed = false;
         unsafe {
             if let Some(seed) = self.app.omni.begin.take() {
+                let restore = std::mem::take(&mut self.app.omni.restore);
+                self.app.omni.end = false;
+                let seed_end = seed.encode_utf16().count();
                 self.suppress_edit_change = true;
-                let _ = SetWindowTextW(self.edit, &HSTRING::from(seed));
+                let _ = SetWindowTextW(self.edit, &HSTRING::from(&seed));
                 self.suppress_edit_change = false;
                 self.app.omni.editing = true;
                 self.app.on_omni_opened();
+                if restore {
+                    self.app.on_omni_restored(&seed);
+                }
                 set_edit_bg(theme::field_hover().colorref());
                 self.place_edit();
                 let _ = ShowWindow(self.edit, SW_SHOW);
                 let _ = SetFocus(Some(self.edit));
-                SendMessageW(self.edit, EM_SETSEL, Some(WPARAM(0)), Some(LPARAM(-1)));
+                if restore {
+                    // A draft keeps its text: typing continues where it stopped.
+                    SendMessageW(self.edit, EM_SETSEL, Some(WPARAM(seed_end)), Some(LPARAM(seed_end as isize)));
+                } else {
+                    SendMessageW(self.edit, EM_SETSEL, Some(WPARAM(0)), Some(LPARAM(-1)));
+                }
                 // Paint it now (themed, via WM_ERASEBKGND / WM_CTLCOLOREDIT), after focus and
                 // selection are final, so no unpainted frame sits over the Direct2D pill.
                 let _ = UpdateWindow(self.edit);
+                changed = true;
+            } else if std::mem::take(&mut self.app.omni.end) && self.app.omni.editing {
+                self.end_edit();
                 changed = true;
             } else if self.app.omni.editing {
                 self.place_edit();
@@ -1214,6 +1228,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             }
             WM_APP_EDIT_ESC => {
                 with_shell(|s| {
+                    s.app.discard_omni_draft();
                     s.end_edit();
                     s.app.handle_action(AppAction::FocusPage);
                     invalidate(hwnd);
@@ -1224,6 +1239,9 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                 with_shell(|s| {
                     // Ignore stale blur notices if the edit has already regained focus.
                     if GetFocus() != s.edit {
+                        // Focus left without Enter or Esc (a tab click, the page): keep the text.
+                        let text = s.app.omni.editing.then(|| s.edit_text());
+                        s.app.stash_omni_draft(text);
                         s.app.cancel_shortcut_entry();
                         s.end_edit();
                         invalidate(hwnd);

@@ -52,11 +52,44 @@ impl TerseApp {
     /// Called when the address bar enters edit mode. Keeps the dropdown closed until the
     /// user types or presses Down so opening a New Tab never covers the Start Page.
     pub fn on_omni_opened(&mut self) {
+        self.omni.tab = self.active;
         self.ac_open = false;
         self.ac_selected = None;
         self.ac_result = QueryResult::default();
         self.omni_typed.clear();
         self.suggest.clear();
+    }
+
+    /// A restored draft is what the user has typed so far.
+    pub fn on_omni_restored(&mut self, text: &str) {
+        self.omni_typed = text.to_string();
+    }
+
+    /// Keeps what was typed in the address bar with its tab, so switching away and back finds it
+    /// again. `edit_text` is the control's text when the shell has it (focus loss); otherwise the
+    /// last typed text. Text equal to the page's address is not a draft.
+    pub fn stash_omni_draft(&mut self, edit_text: Option<String>) {
+        if !self.omni.editing || self.adding_shortcut || self.editing_proxy {
+            return;
+        }
+        // With an inline completion showing, the control holds text the user did not type.
+        let text = match edit_text {
+            Some(t) if self.ac_result.inline.is_none() => t,
+            _ => self.omni_typed.clone(),
+        };
+        let id = self.omni.tab;
+        if let Some(tab) = self.tab_mut(id) {
+            let none = text.trim().is_empty() || text == tab.url;
+            tab.draft = (!none).then_some(text);
+        }
+    }
+
+    /// The typed text was submitted or abandoned on purpose: nothing to bring back.
+    pub fn discard_omni_draft(&mut self) {
+        let id = self.omni.tab;
+        if let Some(tab) = self.tab_mut(id) {
+            tab.draft = None;
+        }
     }
 
     /// Called when the address bar leaves edit mode.
@@ -287,6 +320,9 @@ impl TerseApp {
 
     /// Execute Enter in the address bar (`ctrl` wraps bare words in `.com`; `alt` opens in a new tab).
     pub fn on_omni_submit(&mut self, text: String, ctrl: bool, alt: bool) {
+        // Submitted text is not a draft, not even for the tab an Alt+Enter leaves.
+        self.discard_omni_draft();
+        self.omni_typed.clear();
         if self.adding_shortcut {
             self.handle_action(AppAction::Submit(text));
             return;
