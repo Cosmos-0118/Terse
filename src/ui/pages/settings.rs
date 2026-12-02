@@ -20,6 +20,8 @@ use std::time::Instant;
 use crate::model::tab::{BLOCKED_URL, CUSTOMIZE_URL, DIAGNOSTICS_URL, PRIVACY_URL};
 use crate::app::actions::AppAction;
 use crate::engine::favicon::FaviconCache;
+use crate::engine::update::{self, UpdateStatus};
+use crate::model::downloads::format_bytes;
 use crate::ui::widgets::{toggle, wash};
 use crate::ui::{Resp, Ui, icons, id_of, theme};
 
@@ -74,6 +76,8 @@ pub struct SettingsData<'a> {
     pub tor_installed_version: Option<String>,
     /// A Tor bundle update is downloading.
     pub tor_updating: bool,
+    /// Terse's own updates, shown under About.
+    pub update: &'a UpdateStatus,
     /// The custom Start Page theme whose colours currently paint the top bar, if any.
     pub top_bar_theme: Option<&'a str>,
 }
@@ -300,15 +304,15 @@ const RAIL_ITEM: f32 = 36.0;
 const CONTENT_MAX: f32 = 720.0;
 const TOP_PAD: f32 = 40.0;
 /// Row with a title and a description.
-const ROW_H: f32 = 64.0;
+pub(super) const ROW_H: f32 = 64.0;
 /// Row with a title only.
 const ROW_H_SM: f32 = 48.0;
 const FOOTER_H: f32 = 52.0;
-const PAD_X: f32 = 20.0;
-const RADIUS: f32 = 10.0;
+pub(super) const PAD_X: f32 = 20.0;
+pub(super) const RADIUS: f32 = 10.0;
 /// Space between one group's card and the next group's heading.
 const GROUP_GAP: f32 = 40.0;
-const BTN_H: f32 = 32.0;
+pub(super) const BTN_H: f32 = 32.0;
 
 // Activity log table.
 const LOG_HEAD_H: f32 = 36.0;
@@ -387,7 +391,7 @@ pub fn render(
         Section::NewTab => newtab_section(ui, &mut c, &data, favicons, actions),
         Section::Customize => customize_section(ui, &mut c, state, &data, actions),
         Section::Shortcuts => shortcuts_section(ui, &mut c),
-        Section::About => about_section(ui, &mut c),
+        Section::About => about_section(ui, &mut c, &data, actions),
         Section::System => system_section(ui, &mut c, &data, actions),
         Section::Diagnostics => diagnostics_section(ui, &mut c, state, &data, actions),
         Section::History | Section::Downloads | Section::Bookmarks => {}
@@ -1692,7 +1696,11 @@ fn shortcuts_section(ui: &mut Ui, c: &mut Col) {
     }
 }
 
-fn about_section(ui: &mut Ui, c: &mut Col) {
+fn about_section(ui: &mut Ui, c: &mut Col, data: &SettingsData<'_>, actions: &mut Vec<AppAction>) {
+    // Opening About checks for updates once per window, as Chrome and Edge do.
+    if matches!(data.update, UpdateStatus::Idle) {
+        actions.push(AppAction::CheckForUpdates);
+    }
     let head = 88.0;
     let info: [(&str, &str); 4] = [
         ("Rendering engine", "Microsoft Edge WebView2"),
@@ -1700,7 +1708,7 @@ fn about_section(ui: &mut Ui, c: &mut Col) {
         ("Interface", "Native Win32 · Direct2D"),
         ("License", "MPL-2.0"),
     ];
-    let card = list_card(ui, c, &[head, ROW_H_SM, ROW_H_SM, ROW_H_SM, ROW_H_SM], false);
+    let card = list_card(ui, c, &[head, ROW_H, ROW_H_SM, ROW_H_SM, ROW_H_SM, ROW_H_SM], false);
 
     let top = card.rows[0];
     let logo = Rect::xywh(c.x + PAD_X, top + (head - 48.0) / 2.0, 48.0, 48.0);
@@ -1712,7 +1720,9 @@ fn about_section(ui: &mut Ui, c: &mut Col) {
     let version = format!("Version {}", env!("CARGO_PKG_VERSION"));
     ui.g.text_ex(Rect::ltrb(tx, mid, tr, mid + 20.0), &version, 13.0, theme::text_dim(), Align::Left, false, true);
 
-    for ((k, v), &y) in info.iter().zip(&card.rows[1..]) {
+    update_row(ui, c, card.rows[1], data.update, actions);
+
+    for ((k, v), &y) in info.iter().zip(&card.rows[2..]) {
         let half = c.x + c.w * 0.45;
         ui.g.text_ex(Rect::ltrb(c.x + PAD_X, y, half, y + ROW_H_SM), k, 14.0, theme::text(), Align::Left, false, true);
         ui.g.text_ex(Rect::ltrb(half, y, tr, y + ROW_H_SM), v, 13.0, theme::text_dim(), Align::Right, false, true);
@@ -1741,6 +1751,79 @@ fn about_section(ui: &mut Ui, c: &mut Col) {
 
 // ------------------------------------------------------------------ layout
 
+/// Software update: what the last check found, with the next step on the right.
+fn update_row(ui: &mut Ui, c: &Col, y: f32, status: &UpdateStatus, actions: &mut Vec<AppAction>) {
+    let current = update::CURRENT;
+    let mut badge_label = None;
+    let mut desc_color = theme::text_dim();
+    let mut progress = None;
+    let (title, desc, buttons) = match status {
+        UpdateStatus::Idle | UpdateStatus::Checking => (
+            "Checking for updates\u{2026}",
+            "Asking GitHub for the latest release".to_string(),
+            vec![("Checking\u{2026}", Btn::Secondary, false, AppAction::CheckForUpdates)],
+        ),
+        UpdateStatus::UpToDate => (
+            "Terse is up to date",
+            format!("Version {current} is the latest release"),
+            vec![("Check again", Btn::Secondary, true, AppAction::CheckForUpdates)],
+        ),
+        UpdateStatus::Available(r) => {
+            badge_label = Some(format!("v{}", r.version));
+            let (desc, label) = if r.can_install() {
+                ("Terse will close, install it and open again".to_string(), "Update now")
+            } else {
+                ("Download the new version from GitHub".to_string(), "Download")
+            };
+            (
+                "Update available",
+                desc,
+                vec![
+                    ("Release notes", Btn::Secondary, true, AppAction::OpenReleasePage),
+                    (label, Btn::Primary, true, AppAction::InstallUpdate),
+                ],
+            )
+        }
+        UpdateStatus::Downloading { release, received, total } => {
+            badge_label = Some(format!("v{}", release.version));
+            let desc = match total {
+                Some(t) if *t > 0 => {
+                    progress = Some((*received as f32 / *t as f32).clamp(0.0, 1.0));
+                    format!("{} of {}", format_bytes(*received), format_bytes(*t))
+                }
+                _ => format_bytes(*received),
+            };
+            ("Downloading update", desc, vec![("Downloading\u{2026}", Btn::Primary, false, AppAction::InstallUpdate)])
+        }
+        UpdateStatus::Installing => (
+            "Installing update",
+            "Terse will open again when it's done".to_string(),
+            Vec::new(),
+        ),
+        UpdateStatus::Failed { release, error } => {
+            desc_color = theme::danger();
+            let (title, retry) = match release {
+                Some(_) => ("Couldn't install the update", AppAction::InstallUpdate),
+                None => ("Couldn't check for updates", AppAction::CheckForUpdates),
+            };
+            (title, error.clone(), vec![("Try again", Btn::Secondary, true, retry)])
+        }
+    };
+
+    let left = button_group(ui, "about-update", c.right() - PAD_X, y + ROW_H / 2.0, &buttons, actions);
+    let (l, r) = (c.x + PAD_X, left - 16.0);
+    row_text(ui, l, r, y, ROW_H, title, &desc, desc_color);
+    if let Some(label) = &badge_label {
+        title_badge(ui, l, y, ROW_H, title, true, label, theme::accent());
+    }
+    if let Some(p) = progress {
+        // Slim bar along the bottom of the row.
+        let bar = Rect::ltrb(l, y + ROW_H - 8.0, r, y + ROW_H - 5.0);
+        ui.g.fill_rect(bar, 1.5, theme::divider());
+        let eased = ui.anim(id_of("about-update-bar"), p, 0.14);
+        ui.g.fill_rect(Rect::xywh(bar.l, bar.t, (bar.w() * eased).max(3.0), bar.h()), 1.5, theme::accent());
+    }
+}
 /// Page title and description, closed by a hairline across the column.
 fn page_header(ui: &mut Ui, c: &mut Col, title: &str, blurb: &str) {
     ui.g.text_ex(Rect::xywh(c.x, c.y, c.w, 36.0), title, 26.0, theme::text(), Align::Left, true, true);
@@ -1774,7 +1857,7 @@ fn group(ui: &mut Ui, c: &mut Col, title: &str, desc: &str) -> Rect {
 }
 
 /// Card border: a little stronger than the page's hairlines so groups read as units.
-fn edge() -> Color {
+pub(super) fn edge() -> Color {
     theme::text().mul_alpha(0.10)
 }
 
@@ -1783,7 +1866,7 @@ fn footer_bg() -> Color {
     theme::card().lerp(theme::page(), 0.55).lerp(theme::text(), 0.015)
 }
 
-fn panel(ui: &mut Ui, r: Rect, border: Color) {
+pub(super) fn panel(ui: &mut Ui, r: Rect, border: Color) {
     ui.g.fill_rect(r, RADIUS, theme::card());
     ui.g.stroke_rect(r, RADIUS, border, 1.0);
 }
@@ -1853,7 +1936,7 @@ fn divider(ui: &mut Ui, c: &Col, y: f32) {
 
 /// Title (+ optional description) vertically centred in a row of height `h` at `y`.
 #[allow(clippy::too_many_arguments)]
-fn row_text(ui: &mut Ui, l: f32, r: f32, y: f32, h: f32, title: &str, desc: &str, desc_color: Color) {
+pub(super) fn row_text(ui: &mut Ui, l: f32, r: f32, y: f32, h: f32, title: &str, desc: &str, desc_color: Color) {
     if desc.is_empty() {
         ui.g.text_ex(Rect::ltrb(l, y, r, y + h), title, 14.0, theme::text(), Align::Left, false, true);
         return;
@@ -1865,7 +1948,7 @@ fn row_text(ui: &mut Ui, l: f32, r: f32, y: f32, h: f32, title: &str, desc: &str
 
 /// A badge just after a row's title (as laid out by [`row_text`]).
 #[allow(clippy::too_many_arguments)]
-fn title_badge(ui: &mut Ui, l: f32, y: f32, h: f32, title: &str, has_desc: bool, label: &str, col: Color) {
+pub(super) fn title_badge(ui: &mut Ui, l: f32, y: f32, h: f32, title: &str, has_desc: bool, label: &str, col: Color) {
     let mid = y + h / 2.0;
     let cy = if has_desc { mid - 11.0 } else { mid };
     let x = l + ui.g.measure(title, 14.0, false) + 8.0;
@@ -1873,14 +1956,14 @@ fn title_badge(ui: &mut Ui, l: f32, y: f32, h: f32, title: &str, has_desc: bool,
 }
 
 /// Small tinted pill with a label, left edge at `x`, centred on `cy`.
-fn badge(ui: &mut Ui, x: f32, cy: f32, label: &str, col: Color) {
+pub(super) fn badge(ui: &mut Ui, x: f32, cy: f32, label: &str, col: Color) {
     let w = ui.g.measure(label, 11.5, true) + 14.0;
     let r = Rect::xywh(x, cy - 10.0, w, 20.0);
     ui.g.fill_rect(r, 10.0, col.mul_alpha(0.16));
     ui.g.text_ex(r, label, 11.5, col, Align::Center, true, false);
 }
 
-fn restart_badge() -> (&'static str, Color) {
+pub(super) fn restart_badge() -> (&'static str, Color) {
     ("Restart required", theme::warn())
 }
 
@@ -1957,7 +2040,7 @@ fn radio(ui: &mut Ui, c: Pt, t: f32) {
 // ------------------------------------------------------------------ buttons
 
 #[derive(Clone, Copy, PartialEq, Eq)]
-enum Btn {
+pub(super) enum Btn {
     /// Bordered and neutral: most actions.
     Secondary,
     /// Filled with the accent: the one action a card is about.
@@ -1968,7 +2051,7 @@ enum Btn {
 
 /// A button sized to its label, right edge at `right`, centred on `cy`. Returns its rectangle
 /// and whether it was clicked.
-fn btn(ui: &mut Ui, id: u64, right: f32, cy: f32, label: &str, kind: Btn, enabled: bool) -> (Rect, bool) {
+pub(super) fn btn(ui: &mut Ui, id: u64, right: f32, cy: f32, label: &str, kind: Btn, enabled: bool) -> (Rect, bool) {
     let bold = kind == Btn::Primary;
     let w = (ui.g.measure(label, 13.0, bold) + 28.0).max(72.0).round();
     let r = Rect::xywh(right - w, cy - BTN_H / 2.0, w, BTN_H);

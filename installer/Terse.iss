@@ -75,6 +75,9 @@ Name: "{autodesktop}\{#MyAppName}"; Filename: "{app}\{#MyAppExeName}"; Tasks: de
 
 [Run]
 Filename: "{app}\{#MyAppExeName}"; Description: "Launch {#MyAppName}"; Flags: postinstall skipifsilent nowait
+; In-app updates (Settings > About) run Setup with /VERYSILENT /relaunch=1 after Terse closes:
+; start it again, un-elevated even if Setup asked for admin rights.
+Filename: "{app}\{#MyAppExeName}"; WorkingDir: "{app}"; Flags: nowait runasoriginaluser skipifnotsilent; Check: RelaunchRequested
 
 [InstallDelete]
 ; Remove files from an earlier build only when the chosen folder was registered by a
@@ -84,6 +87,11 @@ Type: filesandordirs; Name: "{app}\*"; Check: AppFolderIsOurs
 [Code]
 const
   WebView2ClientKey = 'Software\Microsoft\EdgeUpdate\Clients\{F3017226-FE2A-4295-8BDF-00C3A9A7E4C5}';
+
+function RelaunchRequested: Boolean;
+begin
+  Result := ExpandConstant('{param:relaunch|0}') = '1';
+end;
 
 function RegisteredInstallFolder(const Root: Integer): string;
 var

@@ -15,6 +15,7 @@ use crate::engine::adblock::AdblockShield;
 use crate::engine::favicon::FaviconCache;
 use crate::engine::suggest::SuggestClient;
 use crate::engine::tor::{TorSession, TorState};
+use crate::engine::update::{UpdateEvent, UpdateStatus};
 use crate::engine::webview::{IncognitoNetConfig, PhysicalRect, StartView, WebEvent, WebViewHost};
 use crate::model::autocomplete::{AutocompleteIndex, QueryResult};
 use crate::model::blocklog::{self, BlockEntry, BlockLog};
@@ -166,6 +167,10 @@ pub struct TerseApp {
     tor_update_tx: Sender<Result<(), String>>,
     tor_update_rx: Receiver<Result<(), String>>,
     tor_updating: bool,
+    /// Terse's own updates (Settings > About).
+    update: UpdateStatus,
+    update_tx: Sender<UpdateEvent>,
+    update_rx: Receiver<UpdateEvent>,
 
     /// Installed Start Page themes, and the active one (if it still exists).
     themes: Vec<String>,
@@ -281,6 +286,7 @@ impl TerseApp {
         };
         let (filter_tx, filter_rx) = mpsc::channel();
         let (tor_update_tx, tor_update_rx) = mpsc::channel();
+        let (update_tx, update_rx) = mpsc::channel();
         let (media_tx, media_rx) = mpsc::channel();
 
         shield.set_disabled_sites(settings.shield_off_sites.clone());
@@ -354,6 +360,9 @@ impl TerseApp {
             tor_update_tx,
             tor_update_rx,
             tor_updating: false,
+            update: UpdateStatus::Idle,
+            update_tx,
+            update_rx,
             themes: Vec::new(),
             start_theme: None,
             start_dirty: true,
@@ -769,6 +778,10 @@ impl TerseApp {
                 Err(e) => self.show_toast(format!("Tor update failed: {e}")),
             }
         }
+
+        while let Ok(ev) = self.update_rx.try_recv() {
+            self.on_update_event(ev);
+        }
     }
 
     /// Shields off (or back on) for the active tab's site, then reload it.
@@ -796,6 +809,82 @@ impl TerseApp {
         }
         self.notice = None;
         self.webview.reload(self.active);
+    }
+
+    fn on_update_event(&mut self, ev: UpdateEvent) {
+        match ev {
+            UpdateEvent::Checked(Ok(release)) if release.is_newer() => {
+                self.update = UpdateStatus::Available(release);
+            }
+            UpdateEvent::Checked(Ok(_)) => self.update = UpdateStatus::UpToDate,
+            UpdateEvent::Checked(Err(error)) => {
+                self.update = UpdateStatus::Failed { release: None, error };
+            }
+            UpdateEvent::Progress { received: r, total: t } => {
+                if let UpdateStatus::Downloading { received, total, .. } = &mut self.update {
+                    (*received, *total) = (r, t);
+                }
+            }
+            UpdateEvent::Launched(Ok(())) => {
+                // Setup waits for Terse to close, replaces the files and starts it again.
+                self.update = UpdateStatus::Installing;
+                self.win_cmds.push(WinCmd::Close);
+            }
+            UpdateEvent::Launched(Err(error)) => {
+                let release = match std::mem::take(&mut self.update) {
+                    UpdateStatus::Downloading { release, .. } => Some(release),
+                    _ => None,
+                };
+                self.update = UpdateStatus::Failed { release, error };
+            }
+        }
+    }
+
+    /// Ask GitHub for the latest release in the background (no-op while busy).
+    fn check_for_updates(&mut self) {
+        if matches!(
+            self.update,
+            UpdateStatus::Checking | UpdateStatus::Downloading { .. } | UpdateStatus::Installing
+        ) {
+            return;
+        }
+        self.update = UpdateStatus::Checking;
+        let (tx, waker) = (self.update_tx.clone(), self.waker);
+        self.rt.spawn(async move {
+            let _ = tx.send(UpdateEvent::Checked(crate::engine::update::check().await));
+            waker.wake();
+        });
+    }
+
+    /// Download and run the release the last check found; a copy that can't update itself
+    /// (the portable ZIP) opens the release page instead.
+    fn install_update(&mut self) {
+        let release = match &self.update {
+            UpdateStatus::Available(r) | UpdateStatus::Failed { release: Some(r), .. } => r.clone(),
+            _ => return,
+        };
+        if !release.can_install() {
+            self.open_release_page();
+            return;
+        }
+        self.update = UpdateStatus::Downloading { release: release.clone(), received: 0, total: None };
+        let (tx, waker) = (self.update_tx.clone(), self.waker);
+        self.rt.spawn(async move {
+            let res = crate::engine::update::install(release, tx.clone(), waker).await;
+            let _ = tx.send(UpdateEvent::Launched(res));
+            waker.wake();
+        });
+    }
+
+    fn open_release_page(&mut self) {
+        let url = match &self.update {
+            UpdateStatus::Available(r)
+            | UpdateStatus::Downloading { release: r, .. }
+            | UpdateStatus::Failed { release: Some(r), .. } => r.page_url.clone(),
+            _ => crate::engine::update::RELEASES_URL.to_string(),
+        };
+        let at = self.active_index() + 1;
+        self.open_tab(&url, at);
     }
 
     /// Download the community filter lists in the background (no-op while one is running).
@@ -1349,6 +1438,9 @@ impl TerseApp {
                     });
                 }
             }
+            AppAction::CheckForUpdates => self.check_for_updates(),
+            AppAction::InstallUpdate => self.install_update(),
+            AppAction::OpenReleasePage => self.open_release_page(),
             AppAction::SetIncognitoDoh(p) => {
                 self.settings.incognito.doh_provider = p;
                 self.settings.save();
@@ -2263,6 +2355,7 @@ impl TerseApp {
                     tor_installed: crate::engine::tor::is_bundle_installed(),
                     tor_installed_version: crate::engine::tor::installed_version(),
                     tor_updating: self.tor_updating,
+                    update: &self.update,
                     top_bar_theme: self
                         .start_theme
                         .as_deref()

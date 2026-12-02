@@ -69,6 +69,13 @@ pub enum AppAction {
     RetryTor,
     RemoveTorBundle,
     UpdateTorBundle,
+    /// Ask GitHub whether a newer Terse has been released.
+    CheckForUpdates,
+    /// Download and install the release the last check found (or open its page when this copy
+    /// can't update itself).
+    InstallUpdate,
+    /// Open the latest release's page in a new tab.
+    OpenReleasePage,
     SetIncognitoDoh(DohProvider),
     SetIncognitoDohStrict(bool),
     SetIncognitoHttpsFirst(bool),

@@ -5,4 +5,5 @@ pub mod media;
 pub mod suggest;
 pub mod telemetry;
 pub mod tor;
+pub mod update;
 pub mod webview;
