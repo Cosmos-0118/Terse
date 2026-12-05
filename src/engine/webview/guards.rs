@@ -502,3 +502,29 @@ impl ControllerCtx {
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    /// Runs the behavioural tests for `assets/filters/guard.js` (`tools/guard.test.mjs`, a fake DOM
+    /// under Node's built-in test runner). They are skipped when Node is not installed, except
+    /// in CI where it must be present.
+    #[test]
+    fn guard_js_behaviour() {
+        let root = env!("CARGO_MANIFEST_DIR");
+        let out = std::process::Command::new("node")
+            .args(["--test", &format!("{root}/tools/guard.test.mjs")])
+            .output();
+        match out {
+            Ok(out) => assert!(
+                out.status.success(),
+                "guard.js tests failed:\n{}{}",
+                String::from_utf8_lossy(&out.stdout),
+                String::from_utf8_lossy(&out.stderr)
+            ),
+            Err(e) if std::env::var_os("CI").is_none() => {
+                eprintln!("skipping guard.js tests: node not available ({e})");
+            }
+            Err(e) => panic!("node is required for the guard.js tests in CI: {e}"),
+        }
+    }
+}

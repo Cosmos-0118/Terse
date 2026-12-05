@@ -86,6 +86,8 @@ impl FaviconCache {
         while let Ok((url, image)) = self.rx.try_recv() {
             self.in_flight.remove(&url);
             let Some(image) = image else {
+                // Let the web view hand the bytes over again (e.g. its PNG failed to decode).
+                self.provided.remove(&url);
                 if self.failed.len() >= MAX_FAILED {
                     self.failed.retain(|_, t| t.elapsed() < RETRY_AFTER);
                     if self.failed.len() >= MAX_FAILED {
@@ -104,6 +106,9 @@ impl FaviconCache {
                 && let Some(oldest) = self.lru.pop_front()
             {
                 self.icons.remove(&oldest);
+                // Evicted icons must be re-providable: the site's own URL often can't be
+                // re-downloaded outside the web view (cookies, CSP, SVG, bot checks).
+                self.provided.remove(&oldest);
                 evicted.push(oldest);
             }
             self.icons.insert(url.clone(), Rc::new(image));
@@ -200,6 +205,9 @@ pub fn provide_bytes(
                 write_cached(&cache_path(&url), &icon);
             }
             let _ = tx.send((url, Some(icon)));
+            waker.wake();
+        } else {
+            let _ = tx.send((url, None));
             waker.wake();
         }
     });

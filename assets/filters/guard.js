@@ -212,6 +212,31 @@
             }
             return '';
         };
+        // A text field the person can type into: <input>/<textarea>, a contenteditable region
+        // (CodeMirror, ProseMirror, Monaco, Quill, ...) or an ARIA textbox.
+        var isEditable = function (n) {
+            var tag = String(n.tagName).toUpperCase();
+            if (tag === 'TEXTAREA') { return true; }
+            if (tag === 'INPUT') { return !/^(hidden|button|submit|reset|image|checkbox|radio|file|range|color)$/i.test(n.getAttribute('type') || ''); }
+            var ce = n.getAttribute('contenteditable');
+            if (ce !== null && ce.toLowerCase() !== 'false') { return true; }
+            return /^(textbox|searchbox|combobox)$/i.test(n.getAttribute('role') || '');
+        };
+        // The first visible editable control at or inside `root`, as a description, else ''.
+        // Ad panes are empty layers with nothing to type into; a full-size transparent host that
+        // wraps an editor (a code/rich-text editor mounted in `position:absolute; inset:0`) is the
+        // page's own UI, and zapping it steals the focus from the field the person clicked.
+        var editableIn = function (root) {
+            var all = [root].concat([].slice.call(root.querySelectorAll('*'), 0, 400));
+            for (var i = 0; i < all.length; i++) {
+                var n = all[i];
+                if (!isEditable(n)) { continue; }
+                var cs = getComputedStyle(n), r = n.getBoundingClientRect();
+                if (cs.display === 'none' || cs.visibility === 'hidden' || r.width < 3 || r.height < 3) { continue; }
+                return String(n.tagName).toLowerCase();
+            }
+            return '';
+        };
         // '' when `el` is a glass pane, otherwise why it isn't.
         var whyNotGlass = function (el) {
             try {
@@ -222,6 +247,8 @@
                 if (cs.pointerEvents === 'none') { return 'pointer-events:none'; }
                 var r = el.getBoundingClientRect();
                 if (r.width < innerWidth * 0.5 || r.height < innerHeight * 0.5) { return 'small ' + Math.round(r.width) + 'x' + Math.round(r.height); }
+                var editable = editableIn(el);
+                if (editable) { return 'editable:' + editable; }
                 if (parseFloat(cs.opacity) < 0.05) { return ''; }
                 if (!clearBg(cs)) { return 'own-bg ' + cs.backgroundColor + ' ' + cs.backgroundImage.slice(0, 40); }
                 return contentIn(el);

@@ -91,6 +91,22 @@ fn request_favicon_png(wv: &ICoreWebView2_15, uri: String, tx: super::EventTx) {
     }
 }
 
+/// Report the page's current favicon URI (empty when it has none, so the shell can fall back
+/// to `/favicon.ico` instead of keeping a stale icon) and fetch its rendered PNG. Called on
+/// `FaviconChanged` and again when a navigation completes: `GetFavicon` can come back empty
+/// if asked before the icon finished loading, and a missed event would leave a letter badge.
+fn sync_favicon(wv: &ICoreWebView2_15, tab: u64, tx: &super::EventTx) {
+    let mut uri = PWSTR::null();
+    if unsafe { wv.FaviconUri(&mut uri) }.is_err() {
+        return;
+    }
+    let uri = take_pwstr(uri);
+    let _ = tx.send(WebEvent::FaviconChanged(tab, uri.clone()));
+    if !uri.is_empty() {
+        request_favicon_png(wv, uri, tx.clone());
+    }
+}
+
 /// Browser shortcuts pressed while a page has focus are forwarded to the shell.
 pub(super) fn forward_shortcuts(controller: &ICoreWebView2Controller, tx: super::EventTx) {
     let mut token = Default::default();
@@ -945,6 +961,9 @@ impl ControllerCtx {
                             if !failed {
                                 if is_web(&src) {
                                     nav.committed_web.set(true);
+                                    if let Ok(wv15) = wv.cast::<ICoreWebView2_15>() {
+                                        sync_favicon(&wv15, tab, &tx);
+                                    }
                                 }
                             } else {
                                 // Network failure: replace the browser's error page with ours, but
@@ -1064,14 +1083,7 @@ impl ControllerCtx {
                     &FaviconChangedEventHandler::create(Box::new(move |sender, _| {
                         if let Some(wv) = sender.and_then(|s| s.cast::<ICoreWebView2_15>().ok())
                         {
-                            let mut uri = PWSTR::null();
-                            if wv.FaviconUri(&mut uri).is_ok() {
-                                let uri = take_pwstr(uri);
-                                if !uri.is_empty() {
-                                    let _ = tx.send(WebEvent::FaviconChanged(tab, uri.clone()));
-                                    request_favicon_png(&wv, uri, tx.clone());
-                                }
-                            }
+                            sync_favicon(&wv, tab, &tx);
                         }
                         Ok(())
                     })),

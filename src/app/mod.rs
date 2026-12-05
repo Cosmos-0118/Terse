@@ -524,9 +524,22 @@ impl TerseApp {
                     if left_site {
                         self.drop_permission_requests(id);
                     }
+                    // Icon the previous visit to the destination site recorded, shown at once.
+                    let known_icon = if self.incognito {
+                        None
+                    } else {
+                        host_of(&url)
+                            .and_then(|h| self.session.sites.get(&h))
+                            .and_then(|s| s.favicon_url.clone())
+                    };
                     if let Some(tab) = self.tab_mut(id) {
-                        let new_site =
-                            host_of(&tab.url) != host_of(&url) || tab.title == tab.fallback_title();
+                        let host_changed = host_of(&tab.url) != host_of(&url);
+                        if host_changed {
+                            // Never keep the previous site's icon on a new site; the real one
+                            // follows from the web view's favicon events.
+                            tab.favicon_url = known_icon;
+                        }
+                        let new_site = host_changed || tab.title == tab.fallback_title();
                         if !same_page(&tab.url, &url) {
                             tab.media_time = 0.0;
                             tab.draft = None;
@@ -617,12 +630,19 @@ impl TerseApp {
                 }
                 WebEvent::FaviconChanged(id, uri) => {
                     if let Some(tab) = self.tab_mut(id) {
-                        tab.favicon_url = Some(uri.clone());
-                        let url = tab.url.clone();
-                        if !self.incognito {
-                            self.session.update_site(&url, None, Some(&uri));
-                            self.top_sites = None;
-                            self.session_dirty = true;
+                        if uri.is_empty() {
+                            // The page declares no icon (PDFs, bare sites): like Chrome, try the
+                            // origin's /favicon.ico. Not recorded as the site's icon.
+                            tab.favicon_url = default_favicon_url(&tab.url);
+                        } else {
+                            let changed = tab.favicon_url.as_deref() != Some(uri.as_str());
+                            tab.favicon_url = Some(uri.clone());
+                            let url = tab.url.clone();
+                            if changed && !self.incognito {
+                                self.session.update_site(&url, None, Some(&uri));
+                                self.top_sites = None;
+                                self.session_dirty = true;
+                            }
                         }
                     }
                 }
@@ -2556,6 +2576,14 @@ fn build_tiles(settings: &AppSettings, session: &Session) -> Vec<Tile> {
         }
     }
     tiles
+}
+
+/// `https://host/favicon.ico` for a web address; `None` for anything else.
+fn default_favicon_url(page: &str) -> Option<String> {
+    let rest = page.strip_prefix("https://").or_else(|| page.strip_prefix("http://"))?;
+    let scheme = &page[..page.len() - rest.len()];
+    let host = rest.split(['/', '?', '#']).next().filter(|h| !h.is_empty())?;
+    Some(format!("{scheme}{host}/favicon.ico"))
 }
 
 /// Two addresses show the same page (fragments and a trailing slash aside).
