@@ -1,5 +1,5 @@
 // Cosmetic filtering bootstrap, injected at document start (top frame, or embedded frames when `D.f`).
-// `__DATA__` is replaced with { h: hostname, g: genericHide, hide: [selectors], proc: [json rules] }.
+// The host substitutes the per-page data object { h: hostname, g: genericHide, hide: [selectors], proc: [json rules] } for the placeholder on the `var D` line below (keep the placeholder token out of comments: only its first occurrence is replaced).
 // Generic `##.class` / `###id` rules are resolved lazily by the host (two-stage, like Brave):
 // the page reports the classes/ids it uses and the host answers with only the selectors that apply.
 (function () {

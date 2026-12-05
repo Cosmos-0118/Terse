@@ -346,6 +346,7 @@ impl WebViewHost {
 
     /// Create (lazily) the webview for `tab` and load `url` in it.
     pub fn navigate(&mut self, tab: u64, url: &str) {
+        crate::engine::telemetry::nav_started(tab, url);
         {
             let mut sh = self.shared.borrow_mut();
             if let Some(slot) = sh.slots.get_mut(&tab) {
@@ -499,6 +500,7 @@ impl WebViewHost {
     }
 
     pub fn reload(&self, tab: u64) {
+        crate::engine::telemetry::nav_started(tab, "reload");
         self.mark_host_nav(tab);
         self.with_live(tab, |l| unsafe {
             let _ = l.webview.Reload();
@@ -513,6 +515,7 @@ impl WebViewHost {
     }
 
     pub fn stop(&self, tab: u64) {
+        crate::engine::telemetry::nav_finished(tab);
         self.with_live(tab, |l| unsafe {
             let _ = l.webview.Stop();
         });
@@ -629,6 +632,7 @@ impl WebViewHost {
     /// If the tab owns active downloads, park its controller invisibly until they finish so
     /// WebView2 keeps delivering progress/state events and honours Pause/Resume/Cancel.
     fn close_view(&mut self, tab: u64) {
+        crate::engine::telemetry::nav_finished(tab);
         let (slot, keep_alive) = {
             let mut sh = self.shared.borrow_mut();
             let slot = sh.slots.remove(&tab);

@@ -1285,7 +1285,7 @@ fn diagnostics_section(
         card.rows[0],
         &Switch {
             title: "Write a diagnostics log",
-            desc: "Records blocking decisions in telemetry.log",
+            desc: "Compact log of navigations, failures and block totals (4 MB max)",
             id: "telemetry-toggle",
             on: data.telemetry,
             action: AppAction::SetTelemetry(!data.telemetry),

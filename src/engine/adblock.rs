@@ -998,6 +998,14 @@ fn count_valid_lines(text: &str) -> u64 {
 mod tests {
     use super::*;
 
+    #[test]
+    fn cosmetic_bootstrap_has_a_single_data_placeholder_in_code() {
+        // `replacen(.., 1)` swaps the first match, so a mention in a comment would leave the real
+        // `var D = __DATA__;` unreplaced and the script would throw on every page.
+        assert_eq!(COSMETIC_JS.matches("__DATA__").count(), 1);
+        assert!(COSMETIC_JS.contains("var D = __DATA__;"));
+    }
+
     fn js_resource(name: &str, content: &str) -> Resource {
         Resource {
             name: name.to_string(),

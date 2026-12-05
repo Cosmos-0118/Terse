@@ -741,6 +741,9 @@ impl ControllerCtx {
                                     &uri,
                                     redirected.as_bool(),
                                 );
+                                if !cancel {
+                                    telemetry::nav_started(tab, &uri);
+                                }
                                 if telemetry::enabled() {
                                     let origin = nav.origin.borrow().clone();
                                     telemetry::log!(
@@ -926,6 +929,11 @@ impl ControllerCtx {
                                 && !ok.as_bool()
                                 && a.WebErrorStatus(&mut status).is_ok()
                         });
+                        // A navigation superseded by a newer one reports `OperationCanceled` after the
+                        // new one has started; only a real end stops the stall watch.
+                        if !(failed && status == COREWEBVIEW2_WEB_ERROR_STATUS_OPERATION_CANCELED) {
+                            telemetry::nav_finished(tab);
+                        }
                         if failed {
                             telemetry::log!(tab, "NAV-FAIL", format_args!("status={}", status.0));
                         }
@@ -1494,12 +1502,14 @@ impl ControllerCtx {
                         let Some(args) = args else { return Ok(()) };
                         let mut kind = COREWEBVIEW2_PROCESS_FAILED_KIND::default();
                         let _ = args.ProcessFailedKind(&mut kind);
+                        telemetry::log!(tab, "PROCESS-FAILED", format_args!("kind={}", kind.0));
                         if kind == COREWEBVIEW2_PROCESS_FAILED_KIND_RENDER_PROCESS_EXITED {
                             let recent = last_crash
                                 .get()
                                 .is_some_and(|t| t.elapsed() < Duration::from_secs(10));
                             last_crash.set(Some(Instant::now()));
                             if !recent && let Some(wv) = sender {
+                                telemetry::nav_started(tab, "crash reload");
                                 let _ = wv.Reload();
                             }
                         }
