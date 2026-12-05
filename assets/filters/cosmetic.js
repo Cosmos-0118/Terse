@@ -153,9 +153,13 @@
         scheduleProcedural();
     }
     if (observing || rules.length) {
-        new MutationObserver(onMutations).observe(document, {
-            childList: true, subtree: true, attributes: observing, attributeFilter: ['class', 'id'],
-        });
+        // `attributeFilter` is only valid together with `attributes: true`.
+        new MutationObserver(onMutations).observe(
+            document,
+            observing
+                ? { childList: true, subtree: true, attributes: true, attributeFilter: ['class', 'id'] }
+                : { childList: true, subtree: true },
+        );
     }
     document.addEventListener('DOMContentLoaded', function () {
         if (observing) { scan(document.documentElement); scheduleFlush(); }

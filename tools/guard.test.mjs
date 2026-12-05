@@ -56,6 +56,7 @@ class El {
     get href() { return this.attrs.href || ''; }
     getAttribute(k) { return k in this.attrs ? this.attrs[k] : null; }
     hasAttribute(k) { return k in this.attrs; }
+    setAttribute(k, v) { this.attrs[k] = String(v); }
     getBoundingClientRect() {
         const [left, top, width, height] = this.rect;
         return { left, top, width, height, right: left + width, bottom: top + height };
@@ -85,12 +86,13 @@ function computed(el) {
 }
 
 // Builds a page: `build(body)` fills the body; returns helpers to drive the guard.
-function load(build) {
+function load(build, { hostname = 'example.test' } = {}) {
     const body = new El('body', { rect: [0, 0, VW, VH] });
     const html = new El('html', { rect: [0, 0, VW, VH] }).add(body);
     const posted = [];
     const listeners = {};
     const wvListeners = [];
+    const observers = [];
     const doc = {
         contentType: 'text/html', readyState: 'complete', visibilityState: 'visible',
         body, documentElement: html, activeElement: body,
@@ -111,11 +113,11 @@ function load(build) {
             .map(({ e }) => e);
     }
     const sandbox = {
-        location: { protocol: 'https:', hostname: 'example.test', href: 'https://example.test/' },
+        location: { protocol: 'https:', hostname, href: `https://${hostname}/` },
         document: doc, innerWidth: VW, innerHeight: VH, URL, JSON, Date, Math, setTimeout,
         history: { pushState() { } },
         MouseEvent: class { constructor(type, init) { this.type = type; Object.assign(this, init); } },
-        MutationObserver: class { observe() { } },
+        MutationObserver: class { constructor(fn) { observers.push(fn); } observe() { } },
         getComputedStyle: computed,
         addEventListener(type, fn) { (listeners[type] = listeners[type] || []).push(fn); },
         chrome: { webview: { postMessage: (m) => posted.push(JSON.parse(m)), addEventListener: (_t, fn) => wvListeners.push(fn) } },
@@ -135,7 +137,13 @@ function load(build) {
         for (const fn of listeners[type] || []) { if (!ev.stopped) { fn(ev); } }
         return ev;
     }
-    return { body, doc, posted, fire, stack };
+    // Reports `node` to the guard's MutationObserver as an element the page added after load.
+    const insert = (parent, node) => {
+        parent.add(node);
+        node.doc = doc;
+        for (const fn of observers) { fn([{ addedNodes: [node] }]); }
+    };
+    return { body, doc, posted, fire, stack, insert };
 }
 
 // ---- Scenario builders -----------------------------------------------------------------
@@ -208,4 +216,29 @@ test('an empty transparent host is still zapped when it wraps nothing editable',
     const down = page.fire('pointerdown', leaf, 513, 209);
     assert.equal(host.overrides.display, 'none');
     assert.ok(down.stopped);
+});
+
+// A floating, address-less frame that the page's own script fills in later: an ad card on an
+// ordinary site, but Google's account / app-launcher card on Google's own pages.
+const floatingFrame = () => new El('iframe', { css: { position: 'fixed', zIndex: '2000' }, rect: [1500, 60, 380, 500] });
+
+test('a blank floating frame added by an ordinary page is held and zapped as an ad card', () => {
+    const page = load(() => { });
+    const frame = floatingFrame();
+    page.insert(page.body, frame);
+    assert.equal(frame.overrides.display, 'none');
+    assert.equal(frame.attrs.src, 'about:blank');
+    assert.ok(page.posted.some((m) => m.t === 'ad'));
+});
+
+test("Google's own account card (blank floating frame on a Google page) is left alone", () => {
+    for (const hostname of ['www.google.com', 'myaccount.google.com', 'www.google.co.in']) {
+        const page = load(() => { }, { hostname });
+        const frame = floatingFrame();
+        page.insert(page.body, frame);
+        assert.equal(frame.overrides.display, undefined, `${hostname}: not hidden`);
+        assert.equal(frame.overrides.visibility, undefined, `${hostname}: not held out of sight`);
+        assert.equal(frame.attrs.src, undefined, `${hostname}: never navigated away`);
+        assert.ok(!page.posted.some((m) => m.t === 'ad'), `${hostname}: no ad report`);
+    }
 });

@@ -187,18 +187,36 @@ pub(super) struct DocGate {
     inflight: Cell<u64>,
     since: Cell<Option<Instant>>,
     waiters: RefCell<Vec<ICoreWebView2Deferral>>,
+    /// What the registration in flight is for, so a slow or lost one can be reported.
+    tab: Cell<u64>,
+    what: RefCell<String>,
 }
 
+/// A registration slower than this is written to the log, finished or not.
+const GATE_SLOW: Duration = Duration::from_millis(250);
+
 impl DocGate {
-    pub(super) fn begin(&self, generation: u64) {
+    pub(super) fn begin(&self, generation: u64, tab: u64, what: String) {
         self.release();
         self.inflight.set(generation);
         self.since.set(Some(Instant::now()));
+        self.tab.set(tab);
+        *self.what.borrow_mut() = what;
     }
 
     /// The registration of `generation` completed (or could not start). Stale ones are ignored.
-    pub(super) fn finish(&self, generation: u64) {
+    pub(super) fn finish(&self, generation: u64, ok: bool) {
         if self.inflight.get() == generation {
+            if let Some(since) = self.since.get() {
+                let age = since.elapsed();
+                if age >= GATE_SLOW || !ok {
+                    crate::engine::telemetry::log!(
+                        self.tab.get(),
+                        "GATE-SLOW",
+                        format_args!("ms={} ok={ok} {}", age.as_millis(), self.what.borrow()),
+                    );
+                }
+            }
             self.release();
         }
     }
@@ -227,7 +245,11 @@ impl DocGate {
     pub(super) fn expire(&self, now: Instant) -> Option<Duration> {
         let age = now.saturating_duration_since(self.since.get()?);
         if age >= GATE_MAX {
-            crate::engine::telemetry::log!(0, "GATE-TIMEOUT", format_args!("age_ms={}", age.as_millis()));
+            crate::engine::telemetry::log!(
+                self.tab.get(),
+                "GATE-TIMEOUT",
+                format_args!("age_ms={} held={} {}", age.as_millis(), self.waiters.borrow().len(), self.what.borrow()),
+            );
             self.release();
             None
         } else {

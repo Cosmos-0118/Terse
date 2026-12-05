@@ -166,7 +166,7 @@ struct CosmeticState {
 
 impl CosmeticState {
     /// Replace the registered script with the one for `page` (or just drop the old one).
-    fn register(self: &Rc<Self>, webview: &ICoreWebView2, page: Option<CosmeticPage>) {
+    fn register(self: &Rc<Self>, webview: &ICoreWebView2, tab: u64, url: &str, page: Option<CosmeticPage>) {
         self.generation.set(self.generation.get() + 1);
         // A new navigation supersedes whatever the previous one was still waiting for.
         self.gate.release();
@@ -182,10 +182,14 @@ impl CosmeticState {
         let this = Rc::clone(self);
         let wv = webview.clone();
         let generation = self.generation.get();
-        self.gate.begin(generation);
+        self.gate.begin(
+            generation,
+            tab,
+            format!("script_bytes={} url={url:?}", page.script.len()),
+        );
         let handler = AddScriptToExecuteOnDocumentCreatedCompletedHandler::create(Box::new(
             move |res, id| {
-                this.gate.finish(generation);
+                this.gate.finish(generation, res.is_ok());
                 if res.is_err() {
                     return Ok(());
                 }
@@ -203,7 +207,7 @@ impl CosmeticState {
             webview.AddScriptToExecuteOnDocumentCreated(PCWSTR(script.as_ptr()), &handler)
         };
         if started.is_err() {
-            self.gate.finish(generation);
+            self.gate.finish(generation, false);
         }
     }
 }
@@ -385,16 +389,29 @@ fn parse_log(message: &str) -> Option<String> {
         return None;
     }
     let line: Line = serde_json::from_str(message).ok()?;
-    (line.t == "log").then_some(line.m)
+    (line.t == "log").then(|| one_line(&line.m))
 }
 
-/// A page-guard `{"t":"ad"}` message: the page script removed an unprompted ad overlay.
-fn parse_ad(message: &str) -> bool {
+/// Page text for a log record: control characters (newlines) become spaces, so a page can never
+/// forge a record of its own.
+fn one_line(text: &str) -> String {
+    text.chars().map(|c| if c.is_control() { ' ' } else { c }).collect()
+}
+
+/// A page-guard `{"t":"ad","d":details}` message: the page script removed an unprompted ad
+/// overlay. Returns the details (empty unless diagnostics are on and the guard sent them).
+fn parse_ad(message: &str) -> Option<String> {
     #[derive(serde::Deserialize)]
     struct Ad {
         t: String,
+        #[serde(default)]
+        d: String,
     }
-    message.len() < 64 && serde_json::from_str::<Ad>(message).is_ok_and(|a| a.t == "ad")
+    if message.len() > 1024 {
+        return None;
+    }
+    let ad: Ad = serde_json::from_str(message).ok()?;
+    (ad.t == "ad").then(|| if telemetry::enabled() { one_line(&ad.d) } else { String::new() })
 }
 
 /// A page-guard `{"t":"ov","v":bool}` message: whether a viewport-sized overlay iframe has focus.
@@ -690,8 +707,8 @@ impl ControllerCtx {
                             telemetry::log!(tab, "JS", format_args!("{line}"));
                             return Ok(());
                         }
-                        if parse_ad(&msg) {
-                            telemetry::log!(tab, "AD-ZAPPED", format_args!("by page guard"));
+                        if let Some(detail) = parse_ad(&msg) {
+                            telemetry::log!(tab, "AD-ZAPPED", format_args!("by page guard {detail}"));
                             let _ = tx.send(WebEvent::AdBlocked(tab));
                             return Ok(());
                         }
@@ -866,7 +883,7 @@ impl ControllerCtx {
                                     } else {
                                         shield.cosmetic_page(&uri, false)
                                     };
-                                    cosmetic.register(wv, page_cosmetic);
+                                    cosmetic.register(wv, tab, &uri, page_cosmetic);
                                 }
                                 *source.borrow_mut() = uri;
                             }

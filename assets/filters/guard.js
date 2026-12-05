@@ -36,6 +36,13 @@
                 (el.tagName === 'A' ? ' href=' + String(el.href).slice(0, 140) : '');
         } catch (e) { return 'desc-error'; }
     };
+    // The message that tells the host an ad layer was removed. While diagnostics are on it also
+    // says which layer and why, so the log explains the removal without any extra switch.
+    var adMsg = function (el, why) {
+        var m = { t: 'ad' };
+        if (TEL) { m.d = (why + ' page=' + String(location.href).slice(0, 140) + ' el=' + desc(el)).slice(0, 700); }
+        return JSON.stringify(m);
+    };
     if (TEL && wv) {
         // Every frame: what was clicked, and every window.open with who/when/why.
         tlog('guard installed readyState=' + document.readyState);
@@ -324,7 +331,7 @@
                 } catch (err) { /* ignore */ }
                 hideNode(root);
                 root.__zapped = 1;
-                try { wv.postMessage(JSON.stringify({ t: 'ad' })); } catch (err) { /* ignore */ }
+                try { wv.postMessage(adMsg(root, 'glass-click')); } catch (err) { /* ignore */ }
                 gesture = { until: Date.now() + 1500, x: e.clientX, y: e.clientY, done: false };
                 e.stopImmediatePropagation();
                 e.preventDefault();
@@ -382,17 +389,22 @@
                     (baseOf(h) === baseOf(location.hostname) || TRUSTED.test(h));
             } catch (err) { return false; }
         };
-        var zapNode = function (el) {
+        var zapNode = function (el, why) {
             try {
+                var msg = adMsg(el, why); // described before it is hidden, so the rect and src are real
                 el.style.setProperty('display', 'none', 'important');
                 el.style.setProperty('pointer-events', 'none', 'important');
                 if (el.tagName === 'IFRAME') { el.setAttribute('src', 'about:blank'); }
-                wv.postMessage(JSON.stringify({ t: 'ad' }));
+                wv.postMessage(msg);
             } catch (err) { /* ignore */ }
         };
         // Pop-up cards (corner toasts, "your device is infected" boxes, sponsor widgets) are
         // frames the ad script builds itself, with no address of their own, in a fixed layer.
+        // Google's own pages build their account / app-launcher card the same way (a floating
+        // frame with no address attribute, navigated by script), so they are never judged by it.
+        var OWN_PAGE = /(^|\.)google\.[a-z]{2,3}(\.[a-z]{2})?$/i.test(location.hostname);
         var blankFrame = function (f) {
+            if (OWN_PAGE) { return false; }
             var s = f.getAttribute('src');
             return f.hasAttribute('srcdoc') || !s || /^\s*(about:blank|javascript:)/i.test(s);
         };
@@ -442,7 +454,10 @@
                     var top = false;
                     try { top = !frame && parseInt(getComputedStyle(el).zIndex, 10) >= 2147483000; } catch (err) { /* ignore */ }
                     if (!quiet && !top) { return; }
-                    if (bad) { el.__zapped = 1; el.__held = 0; zapNode(el); }
+                    if (bad) {
+                        el.__zapped = 1; el.__held = 0;
+                        zapNode(el, (frame ? (suspiciousFrame(el) ? 'blank-floating-frame' : 'overlay-frame') : 'glass-pane') + ' after=' + ms + 'ms');
+                    }
                 };
                 if (ms === 0) { run(); } else { setTimeout(run, ms); }
             });

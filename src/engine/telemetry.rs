@@ -16,9 +16,15 @@
 //! The disk side is cheap by construction: lines are formatted once, URLs lose their query and
 //! fragment, long lines are clipped, identical neighbours collapse into `^ xN more`, and a
 //! background thread appends the batch with a single write every few seconds (never one write per
-//! line). The file rotates at 1 MiB and keeps three older ones, so the log can never exceed 4 MiB.
+//! line). The file rotates at 8 MiB and keeps four older ones, so the log can never exceed 40 MiB;
+//! the disk tier is so small that this is weeks of use, and a rotation or a skipped context dump
+//! is always written into the log itself, so a gap is visible rather than silent.
+//! A panic is written (and flushed) before the process aborts, see [`install_panic_hook`].
 //! `TERSE_TELEMETRY_VERBOSE=1` writes everything unredacted instead, still capped by the same
 //! rotation. `TERSE_TELEMETRY_FILE` overrides the path; the log lives in `<data dir>/logs`.
+//!
+//! Records that explain a decision (an ad layer removed, a popup blocked, a slow gate) carry the
+//! details they need on the disk tier, so verbose mode is never required to understand a bug.
 //!
 //! Line format: `+<ms since start> tab=<id> <KIND> <details>`.
 
@@ -35,9 +41,9 @@ const TICK: Duration = Duration::from_secs(5);
 /// Pending text is written early once it reaches this size.
 const BATCH_BYTES: usize = 32 * 1024;
 /// The active file rotates when a batch would push it past this.
-const FILE_CAP: u64 = 1 << 20;
-/// Rotated files kept next to the active one (`telemetry.1.log` .. `telemetry.3.log`).
-const ROTATED: usize = 3;
+const FILE_CAP: u64 = 8 << 20;
+/// Rotated files kept next to the active one (`telemetry.1.log` .. `telemetry.4.log`).
+const ROTATED: usize = 4;
 /// Memory held by the context ring.
 const RING_BYTES: usize = 384 * 1024;
 /// Longest record on disk (clipped with an ellipsis).
@@ -47,8 +53,8 @@ const VERBOSE_LINE_MAX: usize = 2000;
 /// A navigation still unfinished after this is reported as a stalled load.
 const STALL_AFTER: Duration = Duration::from_secs(25);
 /// Minimum gap between two context dumps, and the most dumps one run may write.
-const DUMP_GAP: Duration = Duration::from_secs(30);
-const DUMP_MAX: u32 = 16;
+const DUMP_GAP: Duration = Duration::from_secs(3);
+const DUMP_MAX: u32 = 256;
 /// Ring lines written per dump.
 const DUMP_LINES: usize = 160;
 /// Blocked-request summaries and wall-clock stamps.
@@ -84,7 +90,7 @@ fn tier(kind: &str, body: &str) -> Tier {
 
 /// Records that trigger an immediate flush and a context dump.
 fn is_urgent(kind: &str, body: &str) -> bool {
-    matches!(kind, "GATE-TIMEOUT" | "PROCESS-FAILED" | "LOAD-STALL")
+    matches!(kind, "GATE-TIMEOUT" | "PROCESS-FAILED" | "LOAD-STALL" | "PANIC")
         || (kind == "CDP-ERR" && body.contains("dispatch failed"))
 }
 
@@ -146,9 +152,15 @@ struct State {
     generation: u64,
     /// Formatted text waiting for the next single write.
     pending: String,
-    /// Newest context records, bounded by `RING_BYTES`.
-    ring: VecDeque<(u64, String)>,
+    /// Newest context records as (sequence, tab, line), bounded by `RING_BYTES`.
+    ring: VecDeque<(u64, u64, String)>,
     ring_bytes: usize,
+    /// Sequence number of the newest ring record.
+    seq: u64,
+    /// Per tab (0 = all): the newest record a dump already wrote, so dumps never repeat lines.
+    dumped: HashMap<u64, u64>,
+    /// Dumps the rate limit swallowed since the last note in the log.
+    skipped_dumps: u32,
     /// The last disk record (without its timestamp) and how many identical ones followed it.
     last_tail: String,
     repeats: u32,
@@ -177,6 +189,9 @@ impl State {
             pending: String::new(),
             ring: VecDeque::new(),
             ring_bytes: 0,
+            seq: 0,
+            dumped: HashMap::new(),
+            skipped_dumps: 0,
             last_tail: String::new(),
             repeats: 0,
             blocked: 0,
@@ -209,21 +224,32 @@ impl State {
 
     fn rotate(&mut self) {
         self.file = None;
-        let _ = fs::remove_file(rotated_path(&self.path, ROTATED));
+        let dropped = fs::remove_file(rotated_path(&self.path, ROTATED)).is_ok();
         for n in (1..ROTATED).rev() {
             let _ = fs::rename(rotated_path(&self.path, n), rotated_path(&self.path, n + 1));
         }
-        let _ = fs::rename(&self.path, rotated_path(&self.path, 1));
+        // A file something else holds open can refuse to move. Truncate it in place then, so the
+        // size bound still holds instead of the log growing without limit.
+        let moved = fs::rename(&self.path, rotated_path(&self.path, 1)).is_ok();
+        if !moved {
+            let _ = File::create(&self.path);
+        }
         if self.reopen().is_some() {
-            self.pending.insert_str(0, &format!("# continued, unix {}\n", unix_now()));
+            let note = match (moved, dropped) {
+                (false, _) => "rotation failed, the previous records were discarded",
+                (true, true) => "rotated, the oldest log was dropped",
+                (true, false) => "rotated",
+            };
+            self.pending.insert_str(0, &format!("# continued, unix {}: {note}\n", unix_now()));
         }
     }
 
     fn ring_push(&mut self, tab: u64, line: String) {
         self.ring_bytes += line.len();
-        self.ring.push_back((tab, line));
+        self.seq += 1;
+        self.ring.push_back((self.seq, tab, line));
         while self.ring_bytes > RING_BYTES {
-            let Some((_, old)) = self.ring.pop_front() else { break };
+            let Some((_, _, old)) = self.ring.pop_front() else { break };
             self.ring_bytes -= old.len();
         }
     }
@@ -307,19 +333,24 @@ impl State {
         }
         let gap_ok = self.last_dump.is_none_or(|t| now.duration_since(t) >= DUMP_GAP);
         if self.dumps >= DUMP_MAX || !gap_ok {
+            self.skipped_dumps += 1;
             return;
         }
         self.dumps += 1;
         self.last_dump = Some(now);
+        // Only what no earlier dump of this tab already wrote.
+        let seen = [tab, 0].iter().filter_map(|t| self.dumped.get(t)).copied().max().unwrap_or(0);
         let mut lines: Vec<&str> = self
             .ring
             .iter()
             .rev()
-            .filter(|(t, _)| tab == 0 || *t == tab || *t == 0)
+            .take_while(|(seq, _, _)| *seq > seen)
+            .filter(|(_, t, _)| tab == 0 || *t == tab || *t == 0)
             .take(DUMP_LINES)
-            .map(|(_, l)| l.as_str())
+            .map(|(_, _, l)| l.as_str())
             .collect();
         lines.reverse();
+        self.dumped.insert(tab, self.seq);
         let mut block = format!("# context for tab {tab} ({reason}), {} records\n", lines.len());
         for l in lines {
             block.push_str(l);
@@ -369,6 +400,14 @@ impl State {
                 .push_str(&format!("+{ms} tab={tab} LOAD-STALL secs={secs} url={url:?}\n"));
             self.dump(tab, "load stalled", now);
         }
+        if self.skipped_dumps > 0 {
+            self.note_repeats();
+            self.pending.push_str(&format!(
+                "# {} context dump(s) skipped by the rate limit; the records themselves are above\n",
+                self.skipped_dumps
+            ));
+            self.skipped_dumps = 0;
+        }
         if now.duration_since(self.last_summary) >= SUMMARY_EVERY {
             self.last_summary = now;
             self.summarize();
@@ -383,6 +422,15 @@ impl State {
 
     /// Last write before the log closes.
     fn finish(&mut self) {
+        self.summarize();
+        self.flush();
+    }
+
+    /// A panic: the record and the newest context, written now (the process is about to abort).
+    fn panicked(&mut self, thread: &str, at: &str, message: &str) {
+        self.record(0, "PANIC", &format!("thread={thread:?} at={at} message={message:?}"));
+        self.last_dump = None;
+        self.dump(0, "PANIC", Instant::now());
         self.summarize();
         self.flush();
     }
@@ -445,6 +493,37 @@ pub fn set_enabled(on: bool) {
     let _ = std::thread::Builder::new()
         .name("terse-telemetry".into())
         .spawn(move || worker(generation));
+}
+
+/// Makes a panic reach the log before the process dies (release builds abort on panic and the
+/// background thread would never get to flush). Chains to the previous hook, and writes nothing
+/// while telemetry is off.
+pub fn install_panic_hook() {
+    let previous = std::panic::take_hook();
+    std::panic::set_hook(Box::new(move |info| {
+        if enabled() {
+            let at = info.location().map_or_else(String::new, |l| format!("{}:{}", l.file(), l.line()));
+            let payload = info.payload();
+            let message = payload
+                .downcast_ref::<&str>()
+                .map(|s| (*s).to_string())
+                .or_else(|| payload.downcast_ref::<String>().cloned())
+                .unwrap_or_default();
+            let thread = std::thread::current().name().unwrap_or("?").to_string();
+            // `try_lock`: a panic raised while the log itself was locked must not deadlock here.
+            let guard = match SINK.try_lock() {
+                Ok(g) => Some(g),
+                Err(std::sync::TryLockError::Poisoned(e)) => Some(e.into_inner()),
+                Err(std::sync::TryLockError::WouldBlock) => None,
+            };
+            if let Some(mut guard) = guard
+                && let Some(state) = guard.as_mut()
+            {
+                state.panicked(&thread, &at, &message);
+            }
+        }
+        previous(info);
+    }));
 }
 
 /// True when records are being collected (lets callers skip building expensive details).
@@ -642,6 +721,49 @@ mod tests {
         s.record(1, "NET-REQ", "GET url=\"https://a.test/p?q=1\"");
         s.flush();
         assert!(read(&path).contains("NET-REQ GET url=\"https://a.test/p?q=1\""));
+        let _ = fs::remove_dir_all(path.parent().unwrap());
+    }
+
+    #[test]
+    fn dumps_never_repeat_records_and_a_skipped_dump_is_reported() {
+        let path = temp("dump-repeat");
+        let mut s = State::open(&path, false).unwrap();
+        let t0 = Instant::now();
+        s.record(1, "NET-REQ", "GET url=\"https://a.test/one\"");
+        s.dump(1, "first", t0);
+        s.record(1, "NET-REQ", "GET url=\"https://a.test/two\"");
+        s.dump(1, "swallowed", t0 + Duration::from_secs(1));
+        s.dump(1, "second", t0 + DUMP_GAP + Duration::from_secs(1));
+        s.tick(t0 + DUMP_GAP + Duration::from_secs(2));
+        let text = read(&path);
+        assert_eq!(text.matches("a.test/one").count(), 1, "{text}");
+        assert_eq!(text.matches("a.test/two").count(), 1, "{text}");
+        assert!(text.contains("# 1 context dump(s) skipped by the rate limit"), "{text}");
+        let _ = fs::remove_dir_all(path.parent().unwrap());
+    }
+
+    #[test]
+    fn a_panic_is_written_at_once_with_its_context() {
+        let path = temp("panic");
+        let mut s = State::open(&path, false).unwrap();
+        s.record(3, "NET-REQ", "GET url=\"https://a.test/before\"");
+        s.panicked("main", "src/x.rs:9", "boom");
+        let text = read(&path);
+        assert!(text.contains("tab=0 PANIC thread=\"main\" at=src/x.rs:9 message=\"boom\""), "{text}");
+        assert!(text.contains("# context for tab 0 (PANIC)") && text.contains("a.test/before"), "{text}");
+        assert!(is_urgent("PANIC", ""));
+        let _ = fs::remove_dir_all(path.parent().unwrap());
+    }
+
+    #[test]
+    fn a_rotation_is_written_into_the_new_log() {
+        let path = temp("rotation-note");
+        let mut s = State::open(&path, false).unwrap();
+        s.rotate();
+        s.record(1, "NAV", "after");
+        s.flush();
+        assert!(read(&path).contains(": rotated\n"), "{}", read(&path));
+        assert!(rotated_path(&path, 1).exists());
         let _ = fs::remove_dir_all(path.parent().unwrap());
     }
 }

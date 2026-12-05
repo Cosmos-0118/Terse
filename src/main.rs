@@ -63,6 +63,7 @@ fn main() {
             .filter_map(|a| a.into_string().ok()),
     );
     model::storage::set_incognito(launch.incognito);
+    engine::telemetry::install_panic_hook();
 
     let _ = tracing_subscriber::fmt()
         .with_env_filter(
