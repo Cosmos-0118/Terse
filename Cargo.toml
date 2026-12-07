@@ -20,7 +20,7 @@ tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 
 # Brave's adblock-rust network filter
 adblock = "0.13"
-base64 = "0.22"
+base64 = "0.23"
 
 # Favicon decoding
 image = { version = "0.25", default-features = false, features = ["ico", "png", "jpeg", "webp", "gif", "bmp"] }
