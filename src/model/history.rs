@@ -5,7 +5,7 @@ use std::collections::HashMap;
 
 use serde::{Deserialize, Serialize};
 
-use super::storage::{load_json, save_json};
+use super::storage::{load_json, save_json, save_json_in_background};
 
 /// Oldest entries are dropped beyond this many.
 pub const MAX_ENTRIES: usize = 5000;
@@ -45,6 +45,11 @@ impl History {
 
     pub fn save(&self) {
         save_json("history.json", self);
+    }
+
+    /// [`Self::save`] on a blocking worker (see [`save_json_in_background`]).
+    pub fn save_in_background(&self, rt: &tokio::runtime::Handle) {
+        save_json_in_background(rt, "history.json", self, false);
     }
 
     /// Notes a visit to a web page; other schemes (`terse://`, `about:`) are never recorded.

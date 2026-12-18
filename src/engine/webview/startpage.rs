@@ -368,6 +368,22 @@ impl WebViewHost {
         self.shared.borrow().start.live.is_some()
     }
 
+    /// Nothing is pending on the Start Page: if it is wanted on screen it exists, has loaded
+    /// and is shown; if not, it is hidden. While it is not settled, `start_page_sync` must keep
+    /// being called every frame.
+    pub fn start_page_settled(&self, wanted: bool) -> bool {
+        let sh = self.shared.borrow();
+        let sp = &sh.start;
+        if sp.creating || sp.failed.get() {
+            return false;
+        }
+        match &sp.live {
+            None => !wanted,
+            Some(_) if wanted => sp.visible && sp.shown && sp.loaded.get(),
+            Some(_) => !sp.visible,
+        }
+    }
+
     /// Suspend the Start Page once it has been hidden a while. Returns when it next needs a call.
     pub fn start_page_maintain(&mut self) -> Option<Duration> {
         let mut sh = self.shared.borrow_mut();

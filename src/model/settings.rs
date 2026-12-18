@@ -3,7 +3,7 @@
 use serde::{Deserialize, Serialize};
 
 use super::omnibox::{host_of, looks_like_url, normalize_url, origin_of};
-use super::storage::{load_json, save_json};
+use super::storage::{load_json, save_json, save_json_in_background};
 
 /// Most shortcuts a user can pin to the New Tab page.
 pub const MAX_SHORTCUTS: usize = 10;
@@ -445,6 +445,11 @@ impl AppSettings {
 
     pub fn save(&self) {
         save_json("settings.json", self);
+    }
+
+    /// [`Self::save`] on a blocking worker (see [`save_json_in_background`]).
+    pub fn save_in_background(&self, rt: &tokio::runtime::Handle) {
+        save_json_in_background(rt, "settings.json", self, false);
     }
 
     /// Pin the site typed by the user. Returns false if it isn't an address, is already

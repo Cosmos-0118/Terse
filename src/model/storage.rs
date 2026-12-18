@@ -71,11 +71,63 @@ pub fn save_json_explicit<T: Serialize>(name: &str, value: &T) {
     save_json_unconditional(name, value);
 }
 
+/// Like [`save_json`] / [`save_json_explicit`], but the write happens on a blocking worker, so
+/// disk, NTFS and antivirus latency (10-30 ms spikes) never lands on the UI thread. The value
+/// is snapshotted now; if writers finish out of order, an older snapshot never replaces a newer
+/// one, and a later synchronous save (shutdown flush) supersedes any still pending.
+pub fn save_json_in_background<T>(rt: &tokio::runtime::Handle, name: &'static str, value: &T, explicit: bool)
+where
+    T: Serialize + Clone + Send + 'static,
+{
+    if !explicit && is_incognito() {
+        return;
+    }
+    let generation = next_generation(name);
+    let value = value.clone();
+    rt.spawn_blocking(move || write_generation(name, &value, generation));
+}
+
 fn save_json_unconditional<T: Serialize>(name: &str, value: &T) {
+    write_generation(name, value, next_generation(name));
+}
+
+/// Per file: `(newest generation issued, newest generation written)`.
+fn generations() -> std::sync::MutexGuard<'static, std::collections::HashMap<String, (u64, u64)>> {
+    static GENERATIONS: std::sync::OnceLock<
+        std::sync::Mutex<std::collections::HashMap<String, (u64, u64)>>,
+    > = std::sync::OnceLock::new();
+    GENERATIONS
+        .get_or_init(Default::default)
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+}
+
+fn next_generation(name: &str) -> u64 {
+    let mut map = generations();
+    let entry = map.entry(name.to_string()).or_default();
+    entry.0 += 1;
+    entry.0
+}
+
+/// Records that `generation` is being written; false if a newer snapshot already was.
+fn claim_generation(name: &str, generation: u64) -> bool {
+    let mut map = generations();
+    let entry = map.entry(name.to_string()).or_default();
+    if generation <= entry.1 {
+        return false;
+    }
+    entry.1 = generation;
+    true
+}
+
+fn write_generation<T: Serialize>(name: &str, value: &T, generation: u64) {
     let Ok(json) = serde_json::to_string_pretty(value) else {
         return;
     };
     let _guard = write_lock();
+    if !claim_generation(name, generation) {
+        return;
+    }
     let _ = write_atomic_locked(name, json.as_bytes(), false);
 }
 
@@ -110,4 +162,30 @@ pub fn write_atomic_locked(name: &str, bytes: &[u8], durable: bool) -> std::io::
         let _ = std::fs::remove_file(&tmp);
     }
     result
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn an_older_snapshot_never_replaces_a_newer_one() {
+        let name = "ordering-test.json";
+        let older = next_generation(name);
+        let newer = next_generation(name);
+        assert!(newer > older);
+        assert!(claim_generation(name, newer));
+        assert!(!claim_generation(name, older), "stale background write is dropped");
+        assert!(!claim_generation(name, newer), "the same snapshot is not written twice");
+        let latest = next_generation(name);
+        assert!(claim_generation(name, latest));
+    }
+
+    #[test]
+    fn files_are_ordered_independently() {
+        let a = next_generation("order-a.json");
+        let b = next_generation("order-b.json");
+        assert!(claim_generation("order-b.json", b));
+        assert!(claim_generation("order-a.json", a));
+    }
 }

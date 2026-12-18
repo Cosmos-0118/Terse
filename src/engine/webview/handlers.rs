@@ -158,18 +158,17 @@ struct CosmeticState {
     last_stripped: RefCell<Option<String>>,
     /// Exceptions for the current page's generic cosmetic lookup.
     exceptions: RefCell<HashSet<String>>,
-    /// The page's document request is held here until the newest registration finishes, so
-    /// scriptlets are in place before the page's first inline script can run. Shared with the
-    /// tab's `TabNav` so `maintain` can enforce its deadline.
-    gate: Rc<super::controller::DocGate>,
 }
 
 impl CosmeticState {
     /// Replace the registered script with the one for `page` (or just drop the old one).
-    fn register(self: &Rc<Self>, webview: &ICoreWebView2, tab: u64, url: &str, page: Option<CosmeticPage>) {
+    ///
+    /// The page's document request is never held for this: the registration completes a few
+    /// milliseconds after the response commits, and holding the request for it only ever added
+    /// load time. A registration that finishes after a newer navigation started removes itself
+    /// (generation check below).
+    fn register(self: &Rc<Self>, webview: &ICoreWebView2, page: Option<CosmeticPage>) {
         self.generation.set(self.generation.get() + 1);
-        // A new navigation supersedes whatever the previous one was still waiting for.
-        self.gate.release();
         if let Some(old) = self.script_id.borrow_mut().take() {
             remove_script(webview, &old);
         }
@@ -182,14 +181,8 @@ impl CosmeticState {
         let this = Rc::clone(self);
         let wv = webview.clone();
         let generation = self.generation.get();
-        self.gate.begin(
-            generation,
-            tab,
-            format!("script_bytes={} url={url:?}", page.script.len()),
-        );
         let handler = AddScriptToExecuteOnDocumentCreatedCompletedHandler::create(Box::new(
             move |res, id| {
-                this.gate.finish(generation, res.is_ok());
                 if res.is_err() {
                     return Ok(());
                 }
@@ -203,11 +196,8 @@ impl CosmeticState {
             },
         ));
         let script = HSTRING::from(page.script);
-        let started = unsafe {
-            webview.AddScriptToExecuteOnDocumentCreated(PCWSTR(script.as_ptr()), &handler)
-        };
-        if started.is_err() {
-            self.gate.finish(generation, false);
+        unsafe {
+            let _ = webview.AddScriptToExecuteOnDocumentCreated(PCWSTR(script.as_ptr()), &handler);
         }
     }
 }
@@ -543,10 +533,7 @@ impl ControllerCtx {
 
             // Cosmetic filtering + scriptlets: a bootstrap script registered per navigation, plus
             // the host side of its generic class/id lookup.
-            let cosmetic = Rc::new(CosmeticState {
-                gate: Rc::clone(&nav.gate),
-                ..Default::default()
-            });
+            let cosmetic = Rc::new(CosmeticState::default());
 
             // Ad & tracker blocking (and Incognito Sec-GPC / Referer trimming).
             let gpc_referer = self.net.incognito && self.net.gpc_and_referer;
@@ -561,7 +548,6 @@ impl ControllerCtx {
                 let env = env.clone();
                 let shield = Rc::clone(&self.shield);
                 let source = Rc::clone(&source);
-                let cosmetic = Rc::clone(&cosmetic);
                 let tx = self.tx.clone();
                 let added = webview.add_WebResourceRequested(
                     &WebResourceRequestedEventHandler::create(Box::new(move |_, args| {
@@ -596,18 +582,14 @@ impl ControllerCtx {
                         let mut kind = COREWEBVIEW2_WEB_RESOURCE_CONTEXT_ALL;
                         let _ = args.ResourceContext(&mut kind);
                         let src = source.borrow();
-                        if uri == *src {
-                            // Hold the page's own document until its scriptlets are registered;
-                            // top-level navigations and PDF self-fetches are never blocked here.
-                            if kind == COREWEBVIEW2_WEB_RESOURCE_CONTEXT_DOCUMENT
-                                && cosmetic.gate.is_open()
-                                && let Ok(deferral) = args.GetDeferral()
-                            {
-                                cosmetic.gate.hold(deferral);
-                            }
+                        // The page's own document (top-level navigations, PDF self-fetches) is
+                        // never blocked here, and never held.
+                        if uri == *src || !shield.is_enabled() {
                             return Ok(());
                         }
-                        if !shield.is_enabled() {
+                        // The CDP tap already judged this kind of request (`Fetch.requestPaused`);
+                        // a second `shield.check` on the UI thread only repeats its answer.
+                        if super::cdp::covers(kind) {
                             return Ok(());
                         }
                         let mut method = PWSTR::null();
@@ -883,7 +865,7 @@ impl ControllerCtx {
                                     } else {
                                         shield.cosmetic_page(&uri, false)
                                     };
-                                    cosmetic.register(wv, tab, &uri, page_cosmetic);
+                                    cosmetic.register(wv, page_cosmetic);
                                 }
                                 *source.borrow_mut() = uri;
                             }

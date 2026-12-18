@@ -22,7 +22,7 @@ use windows::Win32::Graphics::Direct2D::{
     D2D1_EXTEND_MODE_CLAMP, D2D1_FACTORY_TYPE_SINGLE_THREADED, D2D1_GAMMA_2_2,
     D2D1_HWND_RENDER_TARGET_PROPERTIES, D2D1_LINE_JOIN_ROUND,
     D2D1_LINEAR_GRADIENT_BRUSH_PROPERTIES, D2D1_PRESENT_OPTIONS_IMMEDIATELY,
-    D2D1_PRESENT_OPTIONS_RETAIN_CONTENTS, D2D1_RENDER_TARGET_PROPERTIES,
+    D2D1_RENDER_TARGET_PROPERTIES,
     D2D1_RENDER_TARGET_TYPE_DEFAULT, D2D1_RENDER_TARGET_TYPE_SOFTWARE, D2D1_ROUNDED_RECT,
     D2D1_STROKE_STYLE_PROPERTIES, D2D1_SWEEP_DIRECTION_CLOCKWISE, D2D1CreateFactory, ID2D1Bitmap,
     ID2D1Factory, ID2D1HwndRenderTarget, ID2D1PathGeometry, ID2D1SolidColorBrush,
@@ -204,10 +204,11 @@ impl Gfx {
                     height: h,
                 },
                 // Non-blocking present (DWM composites vsync-aligned with no tearing) so `EndDraw`
-                // never stalls the UI thread's WebView2 COM callbacks, and retained contents so
-                // chrome-only repaints preserve the rest of the frame.
-                presentOptions: D2D1_PRESENT_OPTIONS_IMMEDIATELY
-                    | D2D1_PRESENT_OPTIONS_RETAIN_CONTENTS,
+                // never stalls the UI thread's WebView2 COM callbacks. Contents are NOT retained:
+                // keeping them forces a full-surface copy that stalled `EndDraw` for 15-30 ms
+                // while WebView2's GPU process was busy. The window clips its children, so every
+                // pixel not under a web view (chrome, resize border strips) is repainted each frame.
+                presentOptions: D2D1_PRESENT_OPTIONS_IMMEDIATELY,
             };
             let rt = self
                 .d2d

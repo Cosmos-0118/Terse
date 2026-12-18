@@ -333,10 +333,13 @@ fn address_field(
         }
     }
 
-    // Site security indicator.
+    // Site security indicator. Typed text that is parked while the bar is not focused (the
+    // window lost focus, or the page was clicked) shows in place of the address.
     let icon_c = pt(rect.l + 18.0, rect.center().y);
     let mut text_left = rect.l + 34.0;
+    let parked_draft = tab.draft.as_deref().filter(|d| !editing && !d.trim().is_empty());
     match (page, omnibox::security_of(&tab.url)) {
+        _ if parked_draft.is_some() => icons::search(&mut ui.g, icon_c, 14.0, theme::text_dim()),
         (Page::Web, Security::Secure) if !editing => icons::lock(&mut ui.g, icon_c, 12.0, theme::text_dim()),
         (Page::Web, Security::Onion) if !editing => {
             icons::lock(&mut ui.g, icon_c, 12.0, theme::accent());
@@ -391,6 +394,7 @@ fn address_field(
     );
     if !editing {
         let shown = match page {
+            _ if parked_draft.is_some() => parked_draft.unwrap_or_default().to_string(),
             Page::NewTab => String::new(),
             Page::Settings => SETTINGS_URL.to_string(),
             Page::History => HISTORY_URL.to_string(),

@@ -110,7 +110,7 @@ impl TerseApp {
 
     pub(super) fn set_start_page(&mut self, id: Option<String>) {
         self.settings.start_page = id;
-        self.settings.save();
+        self.save_settings();
         self.refresh_start();
     }
 
@@ -148,7 +148,7 @@ impl TerseApp {
     pub(super) fn delete_theme(&mut self, id: &str) {
         if themes::delete(id).is_ok() && self.settings.start_page.as_deref() == Some(id) {
             self.settings.start_page = None;
-            self.settings.save();
+            self.save_settings();
         }
         self.refresh_start();
     }
@@ -219,7 +219,7 @@ impl TerseApp {
             // Asking for matching colours means wanting them on the bar.
             if !self.settings.start_page_chrome {
                 self.settings.start_page_chrome = true;
-                self.settings.save();
+                self.save_settings();
             }
             self.refresh_start();
         }

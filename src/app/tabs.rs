@@ -397,11 +397,36 @@ impl TerseApp {
     }
 
     /// Ask the shell to start editing the address bar, seeded with the page URL.
+    /// A tab's unsubmitted draft comes back as typed (caret at the end, and `omni_typed` is
+    /// seeded from it so a later blur never overwrites the draft with nothing).
     pub(super) fn begin_edit(&mut self) {
-        let seed = match self.tabs.iter().find(|t| t.id == self.active) {
+        let tab = self.tabs.iter().find(|t| t.id == self.active);
+        if let Some(draft) = tab.and_then(|t| t.draft.clone()) {
+            self.omni.begin = Some(draft);
+            self.omni.restore = true;
+            return;
+        }
+        let seed = match tab {
             Some(t) if t.page() == Page::Web => t.url.clone(),
             _ => String::new(),
         };
+        self.omni.restore = false;
         self.omni.begin = Some(seed);
+    }
+
+    /// Whether editing the address bar of tab `id` is worth resuming after the window was
+    /// deactivated: it has an unsubmitted draft or is a New Tab.
+    pub fn can_resume_edit(&self, id: u64) -> bool {
+        self.active == id
+            && self
+                .tabs
+                .iter()
+                .find(|t| t.id == id)
+                .is_some_and(|t| t.draft.is_some() || t.page() == Page::NewTab)
+    }
+
+    /// Re-open the address bar after the window was reactivated.
+    pub fn resume_edit(&mut self) {
+        self.begin_edit();
     }
 }

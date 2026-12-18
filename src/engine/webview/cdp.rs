@@ -13,9 +13,17 @@ use std::rc::Rc;
 
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as BASE64;
+use std::borrow::Cow;
+
+use serde::Deserialize;
 use serde_json::{Value, json};
 use webview2_com::Microsoft::Web::WebView2::Win32::{
-    ICoreWebView2, ICoreWebView2_11, ICoreWebView2DevToolsProtocolEventReceivedEventArgs2,
+    COREWEBVIEW2_WEB_RESOURCE_CONTEXT, COREWEBVIEW2_WEB_RESOURCE_CONTEXT_DOCUMENT,
+    COREWEBVIEW2_WEB_RESOURCE_CONTEXT_EVENT_SOURCE, COREWEBVIEW2_WEB_RESOURCE_CONTEXT_FETCH,
+    COREWEBVIEW2_WEB_RESOURCE_CONTEXT_IMAGE, COREWEBVIEW2_WEB_RESOURCE_CONTEXT_OTHER,
+    COREWEBVIEW2_WEB_RESOURCE_CONTEXT_PING, COREWEBVIEW2_WEB_RESOURCE_CONTEXT_SCRIPT,
+    COREWEBVIEW2_WEB_RESOURCE_CONTEXT_XML_HTTP_REQUEST, ICoreWebView2, ICoreWebView2_11,
+    ICoreWebView2DevToolsProtocolEventReceivedEventArgs2,
 };
 use webview2_com::{
     CallDevToolsProtocolMethodCompletedHandler, DevToolsProtocolEventReceivedEventHandler,
@@ -122,6 +130,66 @@ const FETCH_ENABLE: (&str, &str) = (
 {"urlPattern":"http*","resourceType":"Other"}]}"#,
 );
 
+/// Whether the CDP blocker already judges requests of this `WebResourceRequested` context, so
+/// the event handler must not run the shield on them a second time. False when CDP is turned
+/// off (`TERSE_NO_CDP`) so the event keeps blocking on its own.
+pub(super) fn covers(ctx: COREWEBVIEW2_WEB_RESOURCE_CONTEXT) -> bool {
+    static CDP_ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *CDP_ON.get_or_init(|| std::env::var_os("TERSE_NO_CDP").is_none())
+        && matches!(
+            ctx,
+            COREWEBVIEW2_WEB_RESOURCE_CONTEXT_DOCUMENT
+                | COREWEBVIEW2_WEB_RESOURCE_CONTEXT_SCRIPT
+                | COREWEBVIEW2_WEB_RESOURCE_CONTEXT_XML_HTTP_REQUEST
+                | COREWEBVIEW2_WEB_RESOURCE_CONTEXT_FETCH
+                | COREWEBVIEW2_WEB_RESOURCE_CONTEXT_IMAGE
+                | COREWEBVIEW2_WEB_RESOURCE_CONTEXT_PING
+                | COREWEBVIEW2_WEB_RESOURCE_CONTEXT_EVENT_SOURCE
+                | COREWEBVIEW2_WEB_RESOURCE_CONTEXT_OTHER
+        )
+}
+
+/// The few fields of a `Fetch.requestPaused` event the blocker reads. These events fire for
+/// every held request on the UI thread, so they are parsed straight into this instead of a
+/// full `serde_json::Value` tree.
+#[derive(Deserialize)]
+struct Paused<'a> {
+    #[serde(rename = "requestId", borrow, default)]
+    request_id: Cow<'a, str>,
+    #[serde(rename = "frameId", borrow, default)]
+    frame_id: Cow<'a, str>,
+    #[serde(rename = "resourceType", borrow, default)]
+    resource_type: Cow<'a, str>,
+    #[serde(borrow)]
+    request: PausedRequest<'a>,
+}
+
+#[derive(Deserialize)]
+struct PausedRequest<'a> {
+    #[serde(borrow, default)]
+    url: Cow<'a, str>,
+    #[serde(borrow, default)]
+    method: Cow<'a, str>,
+}
+
+/// `{"requestId":..}` plus an optional extra member, without building a `Value`.
+fn request_params(rid: &str, extra: &str) -> String {
+    let rid = serde_json::to_string(rid).unwrap_or_else(|_| "\"\"".into());
+    format!(r#"{{"requestId":{rid}{extra}}}"#)
+}
+
+/// Failures that are expected races, not bugs: a page that aborts or navigates cancels its
+/// paused requests before the answer arrives (`Invalid InterceptionId`), and a short-lived
+/// target can detach before a call reaches it (`Session with given id not found`).
+fn is_benign_race(method: &str, out: &str) -> bool {
+    out.contains("Session with given id not found")
+        || out.contains("-32001")
+        || (matches!(
+            method,
+            "Fetch.continueRequest" | "Fetch.failRequest" | "Fetch.fulfillRequest"
+        ) && (out.contains("Invalid InterceptionId") || out.contains("-32602")))
+}
+
 /// Extra domains the telemetry tap needs on the page and on every auto-attached frame session.
 const TAP_ON: [(&str, &str); 4] = [
     ("Network.enable", "{}"),
@@ -159,7 +227,9 @@ fn call_then(
     let mut after = Some(after);
     let done = CallDevToolsProtocolMethodCompletedHandler::create(Box::new(move |res, out| {
         if res.is_err() {
-            telemetry::log!(tab, "CDP-ERR", format_args!("{method} failed: {out}"));
+            // Races stay in the context ring (a dump still shows them) but never reach disk.
+            let kind = if is_benign_race(method, &out) { "CDP-RACE" } else { "CDP-ERR" };
+            telemetry::log!(tab, kind, format_args!("{method} failed: {out}"));
         }
         if let Some(f) = after.take() {
             f();
@@ -211,6 +281,7 @@ fn subscribe(webview: &ICoreWebView2, tab: u64, name: &'static str) -> Option<i6
         if !tap && !NET_EVENTS.contains(&name) {
             return Ok(());
         }
+        let hot = name == "Fetch.requestPaused";
         let mut json = PWSTR::null();
         let _pj = crate::perf::scope("cdp.read-json", 0);
         if unsafe { args.ParameterObjectAsJson(&mut json) }.is_err() {
@@ -224,6 +295,16 @@ fn subscribe(webview: &ICoreWebView2, tab: u64, name: &'static str) -> Option<i6
             if unsafe { a2.SessionId(&mut s) }.is_ok() {
                 session = take_pwstr(s);
             }
+        }
+        if hot {
+            let paused = {
+                let _p = crate::perf::scope("cdp.parse", json.len() as u32);
+                serde_json::from_str::<Paused>(&json)
+            };
+            if let Ok(paused) = paused {
+                on_request_paused(&wv, tab, &session, &paused);
+            }
+            return Ok(());
         }
         let parsed = {
             let _p = crate::perf::scope("cdp.parse", json.len() as u32);
@@ -343,22 +424,22 @@ fn engine_type(cdp: &str) -> &'static str {
 }
 
 /// Answers one paused request: pass it on, fail it, or fulfil it with a neutered stand-in.
-fn on_request_paused(wv: &ICoreWebView2, tab: u64, session: &str, v: &Value) {
-    let rid = st(v, "/requestId");
+fn on_request_paused(wv: &ICoreWebView2, tab: u64, session: &str, v: &Paused) {
+    let rid = &*v.request_id;
     if rid.is_empty() {
         return;
     }
     let proceed = |wv: &ICoreWebView2| {
-        call(wv, session, tab, "Fetch.continueRequest", &json!({ "requestId": rid }).to_string());
+        call(wv, session, tab, "Fetch.continueRequest", &request_params(rid, ""));
     };
     let Some(net) = net_for(tab) else { return proceed(wv) };
-    let url = st(v, "/request/url");
-    let rtype = st(v, "/resourceType");
+    let url = &*v.request.url;
+    let rtype = &*v.resource_type;
     // The page itself, internal schemes, and any top-level document are never blocked. (It must
     // not be held either: WebView2 completes script registrations only while that request runs.)
     if rtype == "Preflight"
         || (!url.starts_with("http://") && !url.starts_with("https://"))
-        || (rtype == "Document" && !net.subframes.borrow().contains(st(v, "/frameId")))
+        || (rtype == "Document" && !net.subframes.borrow().contains(&*v.frame_id))
     {
         return proceed(wv);
     }
@@ -366,7 +447,7 @@ fn on_request_paused(wv: &ICoreWebView2, tab: u64, session: &str, v: &Value) {
     if page.is_empty() || url == page {
         return proceed(wv);
     }
-    let method = match st(v, "/request/method") {
+    let method = match &*v.request.method {
         "" => "GET",
         m => m,
     };
@@ -410,7 +491,7 @@ fn on_request_paused(wv: &ICoreWebView2, tab: u64, session: &str, v: &Value) {
                 session,
                 tab,
                 "Fetch.failRequest",
-                &json!({ "requestId": rid, "errorReason": "BlockedByClient" }).to_string(),
+                &request_params(rid, r#","errorReason":"BlockedByClient""#),
             );
         }
         Verdict::Redirect { mime, body } => {
@@ -499,10 +580,6 @@ fn stack(v: &Value) -> String {
 fn on_event(wv: &ICoreWebView2, tab: u64, name: &str, session: &str, v: &Value, tap: bool) {
     let ses = if session.is_empty() { "main" } else { &session[..session.len().min(6)] };
     match name {
-        "Fetch.requestPaused" => {
-            on_request_paused(wv, tab, session, v);
-            return;
-        }
         "Page.frameAttached" => {
             if let Some(net) = net_for(tab) {
                 net.subframes.borrow_mut().insert(st(v, "/frameId").to_string());
@@ -571,7 +648,11 @@ fn on_event(wv: &ICoreWebView2, tab: u64, name: &str, session: &str, v: &Value, 
                     enable_domains(wv, sid, tab, tap);
                 }
                 _ => {
-                    call(wv, sid, tab, FETCH_ENABLE.0, FETCH_ENABLE.1);
+                    // Dedicated workers have no `Fetch` domain (`'Fetch.enable' wasn't found`);
+                    // only service / shared workers can be paused. Every one still resumes below.
+                    if matches!(kind, "service_worker" | "shared_worker") {
+                        call(wv, sid, tab, FETCH_ENABLE.0, FETCH_ENABLE.1);
+                    }
                     if tap {
                         call(wv, sid, tab, "Network.enable", "{}");
                     }
@@ -885,4 +966,56 @@ fn is_internal_target(kind: &str, url: &str) -> bool {
         || url.starts_with("edge://")
         || url.starts_with("chrome://")
         || url.starts_with("devtools://")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn paused_event_parses_without_a_value_tree() {
+        let json = r#"{"requestId":"interception-job-1.0","request":{"url":"https://a.test/x?q=\u0026r","method":"POST","headers":{"A":"b"},"initialPriority":"High"},"frameId":"F1","resourceType":"XHR","networkId":"9"}"#;
+        let p: Paused = serde_json::from_str(json).unwrap();
+        assert_eq!(&*p.request_id, "interception-job-1.0");
+        assert_eq!(&*p.frame_id, "F1");
+        assert_eq!(&*p.resource_type, "XHR");
+        assert_eq!(&*p.request.url, "https://a.test/x?q=&r");
+        assert_eq!(&*p.request.method, "POST");
+    }
+
+    #[test]
+    fn request_params_are_valid_json() {
+        let v: Value = serde_json::from_str(&request_params("a\"b", "")).unwrap();
+        assert_eq!(v["requestId"], "a\"b");
+        let v: Value =
+            serde_json::from_str(&request_params("r1", r#","errorReason":"BlockedByClient""#)).unwrap();
+        assert_eq!(v["errorReason"], "BlockedByClient");
+        assert_eq!(v["requestId"], "r1");
+    }
+
+    #[test]
+    fn expected_races_are_not_errors() {
+        let bad_id = r#"{"code":-32602,"message":"Invalid InterceptionId."}"#;
+        assert!(is_benign_race("Fetch.continueRequest", bad_id));
+        assert!(is_benign_race("Fetch.failRequest", bad_id));
+        assert!(!is_benign_race("Page.enable", bad_id));
+        let gone = r#"{"code":-32001,"message":"Session with given id not found."}"#;
+        assert!(is_benign_race("Page.enable", gone));
+        assert!(!is_benign_race("Fetch.enable", r#"{"code":-32601,"message":"x"}"#));
+    }
+
+    #[test]
+    fn only_requests_the_blocker_holds_are_covered() {
+        use webview2_com::Microsoft::Web::WebView2::Win32::{
+            COREWEBVIEW2_WEB_RESOURCE_CONTEXT_FONT, COREWEBVIEW2_WEB_RESOURCE_CONTEXT_STYLESHEET,
+            COREWEBVIEW2_WEB_RESOURCE_CONTEXT_WEBSOCKET,
+        };
+        if std::env::var_os("TERSE_NO_CDP").is_none() {
+            assert!(covers(COREWEBVIEW2_WEB_RESOURCE_CONTEXT_SCRIPT));
+            assert!(covers(COREWEBVIEW2_WEB_RESOURCE_CONTEXT_IMAGE));
+        }
+        assert!(!covers(COREWEBVIEW2_WEB_RESOURCE_CONTEXT_STYLESHEET));
+        assert!(!covers(COREWEBVIEW2_WEB_RESOURCE_CONTEXT_FONT));
+        assert!(!covers(COREWEBVIEW2_WEB_RESOURCE_CONTEXT_WEBSOCKET));
+    }
 }

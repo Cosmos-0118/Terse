@@ -3,7 +3,7 @@
 use serde::{Deserialize, Serialize};
 
 use super::omnibox::host_of;
-use super::storage::{load_json, save_json_explicit};
+use super::storage::{load_json, save_json_explicit, save_json_in_background};
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(default)]
@@ -49,6 +49,11 @@ impl Bookmarks {
 
     pub fn save(&self) {
         save_json_explicit("bookmarks.json", self);
+    }
+
+    /// [`Self::save`] on a blocking worker (see [`save_json_in_background`]).
+    pub fn save_in_background(&self, rt: &tokio::runtime::Handle) {
+        save_json_in_background(rt, "bookmarks.json", self, true);
     }
 
     fn repair(&mut self) {

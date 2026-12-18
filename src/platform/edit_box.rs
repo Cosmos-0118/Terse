@@ -221,7 +221,7 @@ unsafe extern "system" fn edit_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM
                     post(WM_APP_EDIT_ESC, 0, 0);
                     return LRESULT(0);
                 }
-                if !alt && ((vk == VK_DOWN.0 as u32 && !ctrl) || (ctrl && !shift && vk == b'N' as u32)) {
+                if !alt && vk == VK_DOWN.0 as u32 && !ctrl {
                     post(WM_APP_EDIT_NAV, NAV_DOWN, 0);
                     return LRESULT(0);
                 }
@@ -276,7 +276,7 @@ unsafe extern "system" fn edit_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM
                     return LRESULT(1);
                 }
             }
-            WM_KILLFOCUS => post(WM_APP_EDIT_BLUR, 0, 0),
+            WM_KILLFOCUS => post(WM_APP_EDIT_BLUR, wp.0, 0),
             // The stock EDIT menu is always light; show the same themed menu as the chrome.
             WM_CONTEXTMENU => {
                 show_edit_menu(hwnd, lp);

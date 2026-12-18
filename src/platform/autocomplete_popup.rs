@@ -15,7 +15,7 @@ use windows::Win32::Graphics::Dwm::{
 };
 use windows::Win32::Graphics::Gdi::{
     BeginPaint, ClientToScreen, EndPaint, GetMonitorInfoW, InvalidateRect,
-    MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromWindow, PAINTSTRUCT, UpdateWindow,
+    MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromWindow, PAINTSTRUCT,
 };
 use windows::Win32::UI::Controls::WM_MOUSELEAVE;
 use windows::Win32::UI::Input::KeyboardAndMouse::{
@@ -470,6 +470,8 @@ impl AutocompletePopup {
                 }
             }
         });
+        let size_changed = next_rect.right - next_rect.left != self.last_rect.right - self.last_rect.left
+            || next_rect.bottom - next_rect.top != self.last_rect.bottom - self.last_rect.top;
         unsafe {
             if !self.visible || rect_changed {
                 let _ = SetWindowPos(
@@ -481,19 +483,24 @@ impl AutocompletePopup {
                     h_px,
                     SWP_NOACTIVATE | SWP_SHOWWINDOW,
                 );
+                let first_show = !self.visible;
                 self.last_rect = next_rect;
                 self.visible = true;
-                STATE.with(|cell| {
-                    if let Ok(mut guard) = cell.try_borrow_mut()
-                        && let Some(st) = guard.as_mut()
-                        && let Some(ref mut g) = st.gfx
-                    {
-                        g.resize();
-                    }
-                });
+                // Only a changed size needs the render target resized.
+                if size_changed || first_show {
+                    STATE.with(|cell| {
+                        if let Ok(mut guard) = cell.try_borrow_mut()
+                            && let Some(st) = guard.as_mut()
+                            && let Some(ref mut g) = st.gfx
+                        {
+                            g.resize();
+                        }
+                    });
+                }
             }
+            // Painted on the next paint cycle: a synchronous `UpdateWindow` here ran a full
+            // Direct2D `EndDraw` inside every keystroke's `EN_CHANGE`.
             let _ = InvalidateRect(Some(self.hwnd), None, false);
-            let _ = UpdateWindow(self.hwnd);
         }
     }
 }

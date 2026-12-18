@@ -8,7 +8,7 @@ use std::time::Instant;
 
 use serde::{Deserialize, Serialize};
 
-use super::storage::{load_json, save_json};
+use super::storage::{load_json, save_json, save_json_in_background};
 
 /// Oldest completed/interrupted entries are dropped beyond this many.
 pub const MAX_ENTRIES: usize = 1000;
@@ -259,6 +259,11 @@ impl Downloads {
     }
     pub fn save(&self) {
         save_json("downloads.json", self);
+    }
+
+    /// [`Self::save`] on a blocking worker (see [`save_json_in_background`]).
+    pub fn save_in_background(&self, rt: &tokio::runtime::Handle) {
+        save_json_in_background(rt, "downloads.json", self, false);
     }
 
     /// Highest persisted ID + 1, used to seed WebView2's live ID counter without collisions.

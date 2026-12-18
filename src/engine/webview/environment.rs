@@ -390,13 +390,25 @@ impl ControllerCtx {
             sh.spare = Spare::Creating;
         }
         let shared = Rc::clone(&self.shared);
+        let parent = HWND(self.parent as *mut c_void);
+        // Only remember a host child control (the address-bar edit box), never `parent` itself:
+        // the edit box hides as soon as editing ends, so restoring it on async completion can
+        // never pull focus out of a web page the user clicked in the meantime.
+        let edit_focus = super::controller::host_focus(parent).filter(|&h| h != parent);
         let handler = CreateCoreWebView2ControllerCompletedHandler::create(Box::new(
             move |res, controller| {
                 let mut sh = shared.borrow_mut();
                 match (res, controller) {
                     (Ok(()), Some(c)) => {
-                        unsafe {
+                        super::controller::keep_host_focus(parent, || unsafe {
                             let _ = c.SetIsVisible(false);
+                        });
+                        // Creating the controller may have pulled focus into WebView2; give it
+                        // back to the edit box if it is still open and visible.
+                        if let Some(prev) = edit_focus
+                            && super::controller::host_focus(parent).is_none()
+                        {
+                            super::controller::restore_host_focus(parent, prev);
                         }
                         sh.spare = Spare::Ready(c);
                     }

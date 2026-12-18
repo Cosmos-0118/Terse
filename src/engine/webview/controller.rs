@@ -13,10 +13,15 @@ use webview2_com::Microsoft::Web::WebView2::Win32::{
     COREWEBVIEW2_COLOR, COREWEBVIEW2_PREFERRED_COLOR_SCHEME_DARK,
     COREWEBVIEW2_PREFERRED_COLOR_SCHEME_LIGHT, COREWEBVIEW2_WEB_RESOURCE_REQUEST_SOURCE_KINDS_ALL,
     ICoreWebView2, ICoreWebView2Controller2, ICoreWebView2_13, ICoreWebView2_19, ICoreWebView2_22, ICoreWebView2Controller,
-    ICoreWebView2Deferral, ICoreWebView2Environment, ICoreWebView2Settings, ICoreWebView2Settings4,
+    ICoreWebView2Environment, ICoreWebView2Settings, ICoreWebView2Settings4,
 };
 use webview2_com::ExecuteScriptCompletedHandler;
-use windows::Win32::Foundation::RECT;
+use windows::Win32::Foundation::{HWND, RECT};
+use windows::Win32::System::Threading::GetCurrentThreadId;
+use windows::Win32::UI::Input::KeyboardAndMouse::{GetActiveWindow, GetFocus, SetFocus};
+use windows::Win32::UI::WindowsAndMessaging::{
+    GetParent, GetWindowThreadProcessId, IsWindow, IsWindowVisible,
+};
 use windows_core::{HSTRING, Interface, PCWSTR, w};
 use std::time::{Duration, Instant};
 
@@ -172,92 +177,6 @@ pub(super) fn set_request_filters(webview: &ICoreWebView2, enabled: bool) {
     }
 }
 
-/// Longest a page's own document request is held for its scriptlet registration. The
-/// registration normally finishes in milliseconds; this only bounds a callback that never comes.
-pub(super) const GATE_MAX: Duration = Duration::from_millis(1500);
-
-/// Holds a tab's document request until the newest scriptlet registration has completed.
-///
-/// Only the newest registration gates the page: a superseded one (its navigation was cancelled
-/// or restarted) can never leave the gate shut, and the hold is capped at [`GATE_MAX`]. A
-/// registration callback that is lost would otherwise hold every later load of the tab forever.
-#[derive(Default)]
-pub(super) struct DocGate {
-    /// Generation of the registration in flight; 0 when none.
-    inflight: Cell<u64>,
-    since: Cell<Option<Instant>>,
-    waiters: RefCell<Vec<ICoreWebView2Deferral>>,
-    /// What the registration in flight is for, so a slow or lost one can be reported.
-    tab: Cell<u64>,
-    what: RefCell<String>,
-}
-
-/// A registration slower than this is written to the log, finished or not.
-const GATE_SLOW: Duration = Duration::from_millis(250);
-
-impl DocGate {
-    pub(super) fn begin(&self, generation: u64, tab: u64, what: String) {
-        self.release();
-        self.inflight.set(generation);
-        self.since.set(Some(Instant::now()));
-        self.tab.set(tab);
-        *self.what.borrow_mut() = what;
-    }
-
-    /// The registration of `generation` completed (or could not start). Stale ones are ignored.
-    pub(super) fn finish(&self, generation: u64, ok: bool) {
-        if self.inflight.get() == generation {
-            if let Some(since) = self.since.get() {
-                let age = since.elapsed();
-                if age >= GATE_SLOW || !ok {
-                    crate::engine::telemetry::log!(
-                        self.tab.get(),
-                        "GATE-SLOW",
-                        format_args!("ms={} ok={ok} {}", age.as_millis(), self.what.borrow()),
-                    );
-                }
-            }
-            self.release();
-        }
-    }
-
-    pub(super) fn is_open(&self) -> bool {
-        self.inflight.get() != 0
-    }
-
-    pub(super) fn hold(&self, deferral: ICoreWebView2Deferral) {
-        self.waiters.borrow_mut().push(deferral);
-    }
-
-    /// Lets every held request go and clears the in-flight registration.
-    pub(super) fn release(&self) {
-        self.inflight.set(0);
-        self.since.set(None);
-        let held = std::mem::take(&mut *self.waiters.borrow_mut());
-        for deferral in held {
-            unsafe {
-                let _ = deferral.Complete();
-            }
-        }
-    }
-
-    /// Releases the gate once it has been shut for [`GATE_MAX`]; otherwise returns the time left.
-    pub(super) fn expire(&self, now: Instant) -> Option<Duration> {
-        let age = now.saturating_duration_since(self.since.get()?);
-        if age >= GATE_MAX {
-            crate::engine::telemetry::log!(
-                self.tab.get(),
-                "GATE-TIMEOUT",
-                format_args!("age_ms={} held={} {}", age.as_millis(), self.waiters.borrow().len(), self.what.borrow()),
-            );
-            self.release();
-            None
-        } else {
-            Some(GATE_MAX - age)
-        }
-    }
-}
-
 pub(super) struct Live {
     pub(super) controller: ICoreWebView2Controller,
     pub(super) webview: ICoreWebView2,
@@ -320,8 +239,6 @@ pub(super) struct TabNav {
     pub(super) webview: RefCell<Option<ICoreWebView2>>,
     /// In-flight HTTPS-First upgrade: `(upgraded_https_url, original_http_url)`.
     pub(super) https_upgrade: RefCell<Option<(String, String)>>,
-    /// Holds the page's document request while its scriptlets are being registered.
-    pub(super) gate: Rc<DocGate>,
 }
 
 pub(super) struct Slot {
@@ -509,9 +426,50 @@ pub(super) fn apply_bounds(live: &Live, rect: PhysicalRect) {
     }
 }
 
+/// The focused window if it is the shell window itself or one of its direct children on this
+/// thread (the address-bar edit box). WebView2's own child windows are not host focus.
+pub(super) fn host_focus(parent: HWND) -> Option<HWND> {
+    unsafe {
+        let f = GetFocus();
+        if f.0.is_null() || GetWindowThreadProcessId(f, None) != GetCurrentThreadId() {
+            return None;
+        }
+        (f == parent || GetParent(f).ok() == Some(parent)).then_some(f)
+    }
+}
+
+/// Put focus back on `prev` if WebView2 took it meanwhile (it would otherwise blur the
+/// address bar and close the edit session). Only runs while `parent` is still active.
+pub(super) fn restore_host_focus(parent: HWND, prev: HWND) {
+    unsafe {
+        if GetActiveWindow() == parent
+            && GetFocus() != prev
+            && IsWindow(Some(prev)).as_bool()
+            && IsWindowVisible(prev).as_bool()
+        {
+            let _ = SetFocus(Some(prev));
+        }
+    }
+}
+
+/// Run `f` (which may show / hide / create a web view) without letting it move focus away
+/// from the host window's own controls.
+pub(super) fn keep_host_focus<R>(parent: HWND, f: impl FnOnce() -> R) -> R {
+    let prev = host_focus(parent);
+    let out = f();
+    if let Some(prev) = prev {
+        restore_host_focus(parent, prev);
+    }
+    out
+}
+
 pub(super) fn apply_visibility(live: &Live, visible: bool) {
     unsafe {
-        let _ = live.controller.SetIsVisible(visible);
+        let mut parent = HWND::default();
+        let _ = live.controller.ParentWindow(&mut parent);
+        keep_host_focus(parent, || {
+            let _ = live.controller.SetIsVisible(visible);
+        });
     }
     // Becoming visible restores the normal target; hiding keeps it until `maintain()`
     // demotes the tab, so a quick switch back finds its caches intact.

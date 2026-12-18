@@ -323,13 +323,14 @@ impl WebViewHost {
         self.shared.borrow().slots.contains_key(&tab)
     }
 
-    /// The tab's native web view exists, so it covers whatever the shell paints under it.
+    /// The tab's native web view exists and is on screen (not hidden, not held back while a
+    /// new tab's page starts), so it covers whatever the shell paints under it.
     pub fn is_live(&self, tab: u64) -> bool {
         self.shared
             .borrow()
             .slots
             .get(&tab)
-            .is_some_and(|s| s.live.is_some())
+            .is_some_and(|s| s.live.is_some() && s.visible && s.hold.is_none())
     }
 
     /// Resume the main video at `secs` when `tab`'s view is next created on `url` (a restored or
@@ -791,6 +792,7 @@ impl WebViewHost {
     /// Demote, suspend and discard tabs that have been hidden for a while (never `keep`, popups
     /// whose opener may still reference them, or ones playing audio). Discarded tabs lose their
     /// web view and are returned so the shell can mark them unloaded; selecting one reloads it.
+    /// At most one tab is discarded per call (more waiting: the second value is short).
     /// The second value is when `maintain` next has work to do.
     pub fn maintain(&mut self, keep: u64) -> (Vec<u64>, Option<Duration>) {
         let now = Instant::now();
@@ -834,6 +836,10 @@ impl WebViewHost {
                 if (over_cap || hidden_for >= DISCARD_AFTER) && !slot.nav.popup_child.get() {
                     if playing_audio(live) || has_download {
                         slot.hidden_since = Some(now);
+                    } else if !discard.is_empty() {
+                        // One `controller.Close()` per tick: stacked COM teardowns froze the
+                        // UI thread for over a second. The rest wait for the next tick.
+                        next = soonest(next, MAINTAIN_MORE);
                     } else {
                         live_count -= 1;
                         discard.push(tab);
@@ -879,14 +885,6 @@ impl WebViewHost {
                 if !slot.nav.popup_child.get() && hidden_for < DISCARD_AFTER {
                     next = soonest(next, DISCARD_AFTER - hidden_for);
                 }
-            }
-        }
-        // Outside the borrow: completing a deferral may call back into the host.
-        let navs: Vec<Rc<TabNav>> =
-            self.shared.borrow().slots.values().map(|s| Rc::clone(&s.nav)).collect();
-        for nav in navs {
-            if let Some(left) = nav.gate.expire(now) {
-                next = soonest(next, left);
             }
         }
         for &tab in &discard {
@@ -965,6 +963,9 @@ impl WebViewHost {
         self.shared.borrow_mut().env = EnvState::Idle;
     }
 }
+
+/// Delay before `maintain` runs again when it left more tabs to discard.
+const MAINTAIN_MORE: Duration = Duration::from_millis(150);
 
 fn soonest(cur: Option<Duration>, d: Duration) -> Option<Duration> {
     Some(cur.map_or(d, |c| c.min(d)))

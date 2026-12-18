@@ -81,6 +81,22 @@ struct PendingSync {
     page: Page,
 }
 
+/// What `sync_webviews` last applied to the native web views. An animation frame that finds
+/// everything unchanged skips the COM calls (`SetBounds`, `SetIsVisible`, ...) altogether.
+#[derive(Clone, Copy, PartialEq)]
+struct SyncKey {
+    web: Option<PhysicalRect>,
+    start: Option<PhysicalRect>,
+    active_id: u64,
+    page: Page,
+    minimized: bool,
+    bg: [u8; 3],
+}
+
+/// Web view upkeep (hidden-tab demotion, suspension, discarding) runs at most this often while
+/// something is animating, so its COM work never lands inside an animation frame.
+const MAINTAIN_BUSY_DELAY: Duration = Duration::from_millis(250);
+
 pub struct TerseApp {
     rt: Handle,
     incognito: bool,
@@ -115,6 +131,9 @@ pub struct TerseApp {
     downloads_dirty: bool,
     last_downloads_save: Instant,
     bookmarks: Bookmarks,
+    /// A background write of the settings / bookmarks was queued; shutdown flushes them.
+    settings_dirty: bool,
+    bookmarks_dirty: bool,
     /// Timestamp of the last completed download, for the brief toolbar completion ring.
     download_done_at: Option<Instant>,
     /// Engine switches the WebView2 environment booted with (changes need a restart).
@@ -179,6 +198,10 @@ pub struct TerseApp {
     start_dirty: bool,
     /// Web view layout computed by `frame`, applied by `sync_webviews` after presenting.
     pending_sync: Option<PendingSync>,
+    last_sync: Option<SyncKey>,
+    last_sync_theme: Option<String>,
+    /// Earliest time the web views' upkeep (`maintain`) needs to run again.
+    next_maintain_at: Instant,
     /// The active theme has a snapshot to go back to.
     can_undo: bool,
     /// The active theme's wallpaper, and the progress of choosing a new one.
@@ -323,6 +346,8 @@ impl TerseApp {
             downloads_dirty: false,
             last_downloads_save: Instant::now(),
             bookmarks: Bookmarks::load(),
+            settings_dirty: false,
+            bookmarks_dirty: false,
             download_done_at: None,
             engine_at_boot,
             blocklog: BlockLog::default(),
@@ -367,6 +392,9 @@ impl TerseApp {
             start_theme: None,
             start_dirty: true,
             pending_sync: None,
+            last_sync: None,
+            last_sync_theme: None,
+            next_maintain_at: Instant::now(),
             can_undo: false,
             start_wallpaper: None,
             media_status: settings::MediaStatus::Idle,
@@ -429,6 +457,10 @@ impl TerseApp {
                 .filter(|id| app.tabs.iter().any(|t| t.id == *id))
                 .unwrap_or_else(|| app.tabs[0].id);
             app.select(id);
+            // Launching onto a New Tab starts in the address bar, like opening one.
+            if app.tabs.iter().any(|t| t.id == id && t.page() == Page::NewTab) {
+                app.begin_edit();
+            }
             // Restoring isn't a change worth rewriting the session file for.
             app.session_dirty = false;
             if let Some(url) = initial_url {
@@ -478,7 +510,7 @@ impl TerseApp {
         for ev in self.webview.poll_events() {
             match ev {
                 WebEvent::Ready(id) => {
-                    if id == self.active && !self.omni.editing {
+                    if id == self.active && !self.omni.editing && self.omni.begin.is_none() {
                         self.webview.focus(id);
                     }
                 }
@@ -825,7 +857,7 @@ impl TerseApp {
         // In incognito mode, site trust overrides stay strictly in-memory so visited hosts never
         // leak into settings.json.
         if !self.incognito {
-            self.settings.save();
+            self.save_settings();
         }
         self.notice = None;
         self.webview.reload(self.active);
@@ -948,6 +980,7 @@ impl TerseApp {
             Shortcut::NewTab => {
                 self.open_tab(NEW_TAB_URL, self.tabs.len());
             }
+            Shortcut::NewWindow => crate::platform::window::spawn_window(false, false, None),
             Shortcut::NewIncognitoWindow => {
                 crate::platform::window::spawn_window(true, false, None);
             }
@@ -1025,7 +1058,7 @@ impl TerseApp {
             Shortcut::ToggleBookmark => self.toggle_active_bookmark(),
             Shortcut::ToggleBookmarksBar => {
                 self.settings.show_bookmarks_bar = !self.settings.show_bookmarks_bar;
-                self.settings.save();
+                self.save_settings();
             }
         }
     }
@@ -1047,7 +1080,7 @@ impl TerseApp {
         let added = self
             .bookmarks
             .toggle(&url, &title, favicon_url, now_secs());
-        self.bookmarks.save();
+        self.save_bookmarks();
         self.invalidate_autocomplete();
         let msg = if added {
             "Bookmarked"
@@ -1463,31 +1496,31 @@ impl TerseApp {
             AppAction::OpenReleasePage => self.open_release_page(),
             AppAction::SetIncognitoDoh(p) => {
                 self.settings.incognito.doh_provider = p;
-                self.settings.save();
+                self.save_settings();
             }
             AppAction::SetIncognitoDohStrict(on) => {
                 self.settings.incognito.doh_strict = on;
-                self.settings.save();
+                self.save_settings();
             }
             AppAction::SetIncognitoHttpsFirst(on) => {
                 self.settings.incognito.https_first = on;
-                self.settings.save();
+                self.save_settings();
             }
             AppAction::SetIncognitoStrictTracking(on) => {
                 self.settings.incognito.strict_tracking = on;
-                self.settings.save();
+                self.save_settings();
             }
             AppAction::SetIncognitoWebRtcBlock(on) => {
                 self.settings.incognito.webrtc_block = on;
-                self.settings.save();
+                self.save_settings();
             }
             AppAction::SetIncognitoGpcReferer(on) => {
                 self.settings.incognito.gpc_and_referer = on;
-                self.settings.save();
+                self.save_settings();
             }
             AppAction::SetIncognitoAntiFingerprint(on) => {
                 self.settings.incognito.anti_fingerprint = on;
-                self.settings.save();
+                self.save_settings();
             }
             AppAction::SetIncognitoProxyPrompt => {
                 if !self.incognito {
@@ -1505,7 +1538,7 @@ impl TerseApp {
             AppAction::ClearIncognitoProxy => {
                 if !self.incognito {
                     self.settings.incognito.proxy_url = None;
-                    self.settings.save();
+                    self.save_settings();
                     self.show_toast("Incognito proxy cleared");
                 }
             }
@@ -1526,13 +1559,13 @@ impl TerseApp {
                     let trimmed = text.trim();
                     if trimmed.is_empty() {
                         self.settings.incognito.proxy_url = None;
-                        self.settings.save();
+                        self.save_settings();
                         self.show_toast("Incognito proxy cleared");
                     } else {
                         match parse_incognito_proxy(trimmed) {
                             Ok(parsed) => {
                                 self.settings.incognito.proxy_url = Some(trimmed.to_string());
-                                self.settings.save();
+                                self.save_settings();
                                 self.show_toast(format!("Proxy set: {}", parsed.display()));
                             }
                             Err(msg) => self.show_toast(msg),
@@ -1540,7 +1573,7 @@ impl TerseApp {
                     }
                 } else if std::mem::take(&mut self.adding_shortcut) {
                     if self.settings.add_shortcut(&text) {
-                        self.settings.save();
+                        self.save_settings();
                         self.top_sites = None;
                     }
                 } else if let Some(url) = omnibox::resolve_input(&text, self.settings.search_engine) {
@@ -1590,11 +1623,11 @@ impl TerseApp {
             AppAction::ToggleBookmark => self.toggle_active_bookmark(),
             AppAction::SetShowBookmarksBar(on) => {
                 self.settings.show_bookmarks_bar = on;
-                self.settings.save();
+                self.save_settings();
             }
             AppAction::RemoveBookmark(id) => {
                 if self.bookmarks.remove(id) {
-                    self.bookmarks.save();
+                    self.save_bookmarks();
                 }
             }
             AppAction::BeginRenameBookmark(id) => {
@@ -1605,7 +1638,7 @@ impl TerseApp {
             }
             AppAction::RenameBookmark { id, title } => {
                 if self.bookmarks.rename(id, &title) {
-                    self.bookmarks.save();
+                    self.save_bookmarks();
                     self.invalidate_autocomplete();
                     self.show_toast("Bookmark renamed");
                 }
@@ -1619,17 +1652,17 @@ impl TerseApp {
             }
             AppAction::AddBookmarkFolder(name) => {
                 if self.bookmarks.add_folder(&name) {
-                    self.bookmarks.save();
+                    self.save_bookmarks();
                 }
             }
             AppAction::RemoveBookmarkFolder(name) => {
                 if self.bookmarks.remove_folder(&name) {
-                    self.bookmarks.save();
+                    self.save_bookmarks();
                 }
             }
             AppAction::MoveBookmarkToFolder { id, folder } => {
                 if self.bookmarks.set_folder(id, folder) {
-                    self.bookmarks.save();
+                    self.save_bookmarks();
                 }
             }
             AppAction::OpenBookmarkFolderMenu { folder, pos } => {
@@ -1739,7 +1772,7 @@ impl TerseApp {
                 self.shield.set_enabled(on);
                 self.webview.set_adblock_filters(on);
                 self.settings.adblock_enabled = on;
-                self.settings.save();
+                self.save_settings();
                 // Reload so the change applies to the current page.
                 if self
                     .tabs
@@ -1768,7 +1801,7 @@ impl TerseApp {
             AppAction::ResetSitePermissions => self.reset_site_permissions(),
             AppAction::SetSearchEngine(e) => {
                 self.settings.search_engine = e;
-                self.settings.save();
+                self.save_settings();
                 crate::engine::webview::set_search_template(e.template());
             }
             AppAction::SetTheme(id) => {
@@ -1779,7 +1812,7 @@ impl TerseApp {
                 if reclaim {
                     self.settings.start_page_chrome = false;
                 }
-                self.settings.save();
+                self.save_settings();
                 self.apply_theme();
                 if reclaim {
                     self.refresh_start();
@@ -1787,7 +1820,7 @@ impl TerseApp {
             }
             AppAction::SetStartPageChrome(on) => {
                 self.settings.start_page_chrome = on;
-                self.settings.save();
+                self.save_settings();
                 self.refresh_start();
             }
             AppAction::SystemThemeChanged => {
@@ -1797,7 +1830,7 @@ impl TerseApp {
             }
             AppAction::SetForceDarkPages(on) => {
                 self.settings.force_dark_pages = on;
-                self.settings.save();
+                self.save_settings();
                 self.apply_theme();
                 // Reload so the current page picks the change up.
                 if self
@@ -1810,14 +1843,14 @@ impl TerseApp {
             }
             AppAction::SetRestoreSession(on) => {
                 self.settings.restore_session = on;
-                self.settings.save();
+                self.save_settings();
             }
             AppAction::SetTelemetry(on) => {
                 if self.incognito {
                     return;
                 }
                 self.settings.telemetry = on;
-                self.settings.save();
+                self.save_settings();
                 crate::engine::telemetry::set_enabled(on);
                 self.webview.set_telemetry(on);
             }
@@ -1826,12 +1859,12 @@ impl TerseApp {
                     return;
                 }
                 self.settings.perf_log = on;
-                self.settings.save();
+                self.save_settings();
                 crate::perf::set_enabled(on);
             }
             AppAction::SetShowRecentSites(on) => {
                 self.settings.show_recent_sites = on;
-                self.settings.save();
+                self.save_settings();
                 self.top_sites = None;
             }
             AppAction::AddShortcutPrompt => {
@@ -1840,7 +1873,7 @@ impl TerseApp {
             }
             AppAction::RemoveShortcut(url) => {
                 self.settings.shortcuts.retain(|s| s.url != url);
-                self.settings.save();
+                self.save_settings();
                 self.top_sites = None;
             }
             AppAction::HideTopSite(host) => {
@@ -1902,13 +1935,13 @@ impl TerseApp {
                 {
                     let s = dir.to_string_lossy().into_owned();
                     self.settings.download_dir = Some(s.clone());
-                    self.settings.save();
+                    self.save_settings();
                     self.webview.set_download_dir(Some(s));
                 }
             }
             AppAction::ResetDownloadFolder => {
                 self.settings.download_dir = None;
-                self.settings.save();
+                self.save_settings();
                 self.webview.set_download_dir(None);
             }
             AppAction::OpenDownloadFolder => {
@@ -1924,14 +1957,14 @@ impl TerseApp {
             }
             AppAction::SetParallelDownloads(on) => {
                 self.settings.parallel_downloads = on;
-                self.settings.save();
+                self.save_settings();
             }
             AppAction::SetSavePasswords(on) => {
                 if self.incognito {
                     return;
                 }
                 self.settings.save_passwords = on;
-                self.settings.save();
+                self.save_settings();
                 self.webview.set_autofill(on, self.settings.autofill_forms);
             }
             AppAction::SetAutofillForms(on) => {
@@ -1939,47 +1972,47 @@ impl TerseApp {
                     return;
                 }
                 self.settings.autofill_forms = on;
-                self.settings.save();
+                self.save_settings();
                 self.webview.set_autofill(self.settings.save_passwords, on);
             }
             AppAction::SetCasting(on) => {
                 self.settings.casting = on;
-                self.settings.save();
+                self.save_settings();
             }
             AppAction::SetPreloadPages(on) => {
                 self.settings.preload_pages = on;
-                self.settings.save();
+                self.save_settings();
             }
             AppAction::SetGpuRasterization(on) => {
                 self.settings.gpu_rasterization = on;
-                self.settings.save();
+                self.save_settings();
             }
             AppAction::SetAcSearchSuggestions(on) => {
                 self.settings.autocomplete.search_suggestions = on;
                 if !on {
                     self.suggest.clear();
                 }
-                self.settings.save();
+                self.save_settings();
             }
             AppAction::SetAcInlineAutofill(on) => {
                 self.settings.autocomplete.inline_autofill = on;
-                self.settings.save();
+                self.save_settings();
             }
             AppAction::SetAcHistory(on) => {
                 self.settings.autocomplete.history = on;
-                self.settings.save();
+                self.save_settings();
             }
             AppAction::SetAcBookmarks(on) => {
                 self.settings.autocomplete.bookmarks = on;
-                self.settings.save();
+                self.save_settings();
             }
             AppAction::SetAcOpenTabs(on) => {
                 self.settings.autocomplete.open_tabs = on;
-                self.settings.save();
+                self.save_settings();
             }
             AppAction::SetAcQuickTools(on) => {
                 self.settings.autocomplete.quick_tools = on;
-                self.settings.save();
+                self.save_settings();
             }
         }
     }
@@ -2049,8 +2082,16 @@ impl TerseApp {
 
     /// Synchronous save, for shutdown, Windows log-off/restart and sleep.
     pub fn save_session(&mut self) {
+        // Bookmarks are the one thing an Incognito window may save. The synchronous write here
+        // supersedes any background save still pending.
+        if std::mem::take(&mut self.bookmarks_dirty) {
+            self.bookmarks.save();
+        }
         if self.incognito {
             return;
+        }
+        if std::mem::take(&mut self.settings_dirty) {
+            self.settings.save();
         }
         if self.claim_session() {
             self.snapshot_session();
@@ -2064,6 +2105,21 @@ impl TerseApp {
         }
     }
 
+    /// Persist the settings without blocking the UI thread on disk I/O.
+    pub(super) fn save_settings(&mut self) {
+        if self.incognito {
+            return;
+        }
+        self.settings_dirty = true;
+        self.settings.save_in_background(&self.rt);
+    }
+
+    /// Persist the bookmarks without blocking the UI thread on disk I/O.
+    pub(super) fn save_bookmarks(&mut self) {
+        self.bookmarks_dirty = true;
+        self.bookmarks.save_in_background(&self.rt);
+    }
+
     fn save_history_in_background(&mut self) {
         if self.incognito {
             self.history_dirty = false;
@@ -2071,8 +2127,7 @@ impl TerseApp {
         }
         self.history_dirty = false;
         self.last_history_save = Instant::now();
-        let history = self.history.clone();
-        self.rt.spawn_blocking(move || history.save());
+        self.history.save_in_background(&self.rt);
     }
 
     fn save_downloads_in_background(&mut self) {
@@ -2082,8 +2137,7 @@ impl TerseApp {
         }
         self.downloads_dirty = false;
         self.last_downloads_save = Instant::now();
-        let downloads = self.downloads.clone();
-        self.rt.spawn_blocking(move || downloads.save());
+        self.downloads.save_in_background(&self.rt);
     }
     // -------------------------------------------------------------- frame
 
@@ -2096,51 +2150,87 @@ impl TerseApp {
             return;
         };
         let _p = crate::perf::scope("webview-sync", 0);
-        match web_rect {
-            Some(r) if !self.minimized => {
-                self.webview
-                    .set_bounds(active_id, to_physical_rect(r, ui.g.scale));
-                self.webview.show_only(Some(active_id));
-            }
-            _ => self.webview.show_only(None),
-        }
-        if self.start_dirty {
-            self.start_dirty = false;
-            let json = self.start_init_json();
-            self.webview.start_page_set_init(json);
-        }
+        let now = Instant::now();
         let bg = theme::page();
         let bg = [bg.r, bg.g, bg.b].map(|v| (v.clamp(0.0, 1.0) * 255.0).round() as u8);
+        let web_phys = web_rect
+            .filter(|_| !self.minimized)
+            .map(|r| to_physical_rect(r, ui.g.scale));
         let start_phys = start_rect
             .filter(|_| !self.minimized)
             .map(|r| to_physical_rect(r, ui.g.scale));
-        let had_start = self.webview.start_page_live();
-        let view = self.start_theme.as_deref().map(|id| {
-            if page == Page::Editor { StartView::Editor(id) } else { StartView::Theme(id) }
-        });
-        self.webview.start_page_sync(view, start_phys, bg);
-        self.watch_theme_files(ui, page, had_start);
-        if start_phys.is_some() && !had_start {
-            // The web view is created asynchronously; check again shortly.
-            ui.request_frame_after(Duration::from_millis(50));
-        }
-        let start_next = self.webview.start_page_maintain();
-        let (discarded, next) = self.webview.maintain(self.active);
-        let next = match (next, start_next) {
-            (Some(a), Some(b)) => Some(a.min(b)),
-            (a, b) => a.or(b),
+        let key = SyncKey {
+            web: web_phys,
+            start: start_phys,
+            active_id,
+            page,
+            minimized: self.minimized,
+            bg,
         };
-        for id in discarded {
-            if let Some(t) = self.tab_mut(id) {
-                t.loading = false;
-                t.load.reset();
-                // Zoom and mute are kept: the web view re-applies them when the tab reloads.
-                t.playing_audio = false;
+        let same_theme = self.last_sync_theme.as_deref() == self.start_theme.as_deref();
+        let unchanged = same_theme && self.last_sync == Some(key);
+        // A steady animation frame (a spinner, a hover fade) has nothing to tell the web views.
+        // The Start Page is only skipped once it has settled (created, loaded, shown).
+        let steady = unchanged
+            && ui.animating
+            && !self.start_dirty
+            && self.webview.start_page_settled(start_phys.is_some());
+        if !unchanged {
+            self.last_sync = Some(key);
+            self.last_sync_theme = self.start_theme.clone();
+            // The set of shown / hidden views changed: re-check upkeep soon.
+            self.next_maintain_at = now;
+        }
+        if !steady {
+            match web_phys {
+                Some(r) => {
+                    self.webview.set_bounds(active_id, r);
+                    self.webview.show_only(Some(active_id));
+                }
+                None => self.webview.show_only(None),
+            }
+            if self.start_dirty {
+                self.start_dirty = false;
+                let json = self.start_init_json();
+                self.webview.start_page_set_init(json);
+            }
+            let had_start = self.webview.start_page_live();
+            let view = self.start_theme.as_deref().map(|id| {
+                if page == Page::Editor { StartView::Editor(id) } else { StartView::Theme(id) }
+            });
+            self.webview.start_page_sync(view, start_phys, bg);
+            self.watch_theme_files(ui, page, had_start);
+            if start_phys.is_some() && !had_start {
+                // The web view is created asynchronously; check again shortly.
+                ui.request_frame_after(Duration::from_millis(50));
             }
         }
-        ui.request_frame_after(
-            next.map_or(Duration::from_secs(60), |d| d.max(Duration::from_secs(1))),
-        );
+
+        // Upkeep (demote / suspend / discard hidden tabs) is not per-frame work: it runs when
+        // due, and never inside an animation frame.
+        if now >= self.next_maintain_at {
+            if ui.animating {
+                self.next_maintain_at = now + MAINTAIN_BUSY_DELAY;
+            } else {
+                let start_next = self.webview.start_page_maintain();
+                let (discarded, next) = self.webview.maintain(self.active);
+                let next = match (next, start_next) {
+                    (Some(a), Some(b)) => Some(a.min(b)),
+                    (a, b) => a.or(b),
+                };
+                for id in discarded {
+                    if let Some(t) = self.tab_mut(id) {
+                        t.loading = false;
+                        t.load.reset();
+                        // Zoom and mute are kept: the web view re-applies them when the tab reloads.
+                        t.playing_audio = false;
+                    }
+                }
+                self.next_maintain_at = now
+                    + next.map_or(Duration::from_secs(60), |d| d.max(Duration::from_millis(100)));
+            }
+        }
+        ui.request_frame_after(self.next_maintain_at.saturating_duration_since(Instant::now()));
     }
     /// Poll events, lay out and paint the whole window, and sync the native web view.
     /// Returns the actions to run once painting is finished.
@@ -2467,9 +2557,10 @@ impl TerseApp {
             }
         }
 
-        if windowed && !chrome_only {
+        if windowed {
             // The web view is inset so the resize grips stay reachable; paint that inset in the
-            // frame colour so it reads as a uniform window border on every page type.
+            // frame colour so it reads as a uniform window border on every page type. It is
+            // painted on chrome-only frames too: the swap chain keeps nothing from the last frame.
             let m = RESIZE_MARGIN;
             let t = content_top;
             ui.g.fill_rect(Rect::ltrb(0.0, t, m, h), 0.0, theme::frame());

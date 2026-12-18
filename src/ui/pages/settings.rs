@@ -283,6 +283,7 @@ const SHORTCUTS: &[(&str, &[Shortcut])] = &[
     (
         "Browser",
         &[
+            ("New window", &[&["Ctrl", "N"]]),
             ("New Incognito window", &[&["Ctrl", "Shift", "N"]]),
             ("New Incognito with Tor", &[&["Alt", "Shift", "N"]]),
             ("History", &[&["Ctrl", "H"]]),

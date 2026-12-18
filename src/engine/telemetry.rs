@@ -74,7 +74,9 @@ fn tier(kind: &str, body: &str) -> Tier {
     match kind {
         "NET-REQ" | "NET-RES" | "JS" | "CDP" | "CDP-TARGET" | "CDP-ATTACH" | "CDP-DETACH"
         | "LIFECYCLE" | "FRAME-ATTACHED" | "FRAME-SCHED-NAV" | "FRAME-REQ-NAV" | "FRAME-NAV"
-        | "NAV-IN-DOC" | "CLICK" | "OVERLAY-FOCUS" | "SHIELD-EVT" | "SHIELD-HANDLER" => {
+        | "NAV-IN-DOC" | "CLICK" | "OVERLAY-FOCUS" | "SHIELD-EVT" | "SHIELD-HANDLER"
+        // Expected races with a page that aborts or a target that detaches.
+        | "CDP-RACE" => {
             Tier::Context
         }
         // One record per blocked request; the NET-FAIL / BROWSER-LOG echoes of the same
@@ -90,7 +92,7 @@ fn tier(kind: &str, body: &str) -> Tier {
 
 /// Records that trigger an immediate flush and a context dump.
 fn is_urgent(kind: &str, body: &str) -> bool {
-    matches!(kind, "GATE-TIMEOUT" | "PROCESS-FAILED" | "LOAD-STALL" | "PANIC")
+    matches!(kind, "PROCESS-FAILED" | "LOAD-STALL" | "PANIC")
         || (kind == "CDP-ERR" && body.contains("dispatch failed"))
 }
 
@@ -609,7 +611,7 @@ mod tests {
         assert_eq!(tier("EXCEPTION", ""), Tier::Disk);
         assert_eq!(tier("SOMETHING-NEW", ""), Tier::Disk);
         assert_eq!(tier("CDP-ERR", "Fetch.enable failed: 'Fetch.enable' wasn't found"), Tier::Context);
-        assert!(is_urgent("GATE-TIMEOUT", ""));
+        assert_eq!(tier("CDP-RACE", "Fetch.continueRequest failed"), Tier::Context);
         assert!(is_urgent("CDP-ERR", "x dispatch failed"));
         assert!(!is_urgent("CDP-ERR", "x failed"));
     }

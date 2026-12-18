@@ -20,7 +20,7 @@ use windows::Win32::Graphics::Gdi::{
     MONITOR_DEFAULTTONEAREST, MONITOR_DEFAULTTONULL, MONITORINFO, MonitorFromRect, MonitorFromWindow, PAINTSTRUCT,
     ScreenToClient, UpdateWindow, ValidateRect,
 };
-use windows::Win32::UI::Controls::{EM_SETSEL, MARGINS, WM_MOUSELEAVE};
+use windows::Win32::UI::Controls::{EM_GETSEL, EM_SETSEL, MARGINS, WM_MOUSELEAVE};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::Ole::OleInitialize;
 use windows::Win32::UI::HiDpi::{
@@ -28,7 +28,7 @@ use windows::Win32::UI::HiDpi::{
     GetSystemMetricsForDpi, SetProcessDpiAwarenessContext,
 };
 use windows::Win32::UI::Input::KeyboardAndMouse::{
-    GetFocus, ReleaseCapture, SetCapture, SetFocus, TME_LEAVE, TRACKMOUSEEVENT, TrackMouseEvent,
+    GetActiveWindow, GetFocus, ReleaseCapture, SetCapture, SetFocus, TME_LEAVE, TRACKMOUSEEVENT, TrackMouseEvent,
 };
 use windows::Win32::UI::WindowsAndMessaging::*;
 use windows_core::{HSTRING, PCWSTR, w};
@@ -193,6 +193,11 @@ struct Shell {
     pre_fullscreen: Option<(RECT, bool)>,
     /// Native popup menu queued by `apply_cmds` and shown on `WM_APP_MENU` outside `SHELL` borrow.
     pending_menu: Option<(Pt, Vec<ContextMenuEntry>)>,
+    /// The address bar was being edited when the window was deactivated (Alt+Tab, another app):
+    /// `(tab, selection start, selection end)`, resumed when the window is activated again.
+    paused_edit: Option<(u64, u32, u32)>,
+    /// Selection to apply the next time the edit box opens (resuming a paused edit).
+    resume_sel: Option<(u32, u32)>,
 }
 thread_local! {
     static SHELL: RefCell<Option<Shell>> = const { RefCell::new(None) };
@@ -487,6 +492,8 @@ pub fn run(rt: Handle, launch: LaunchConfig) -> i32 {
             dwm_dark: None,
             pre_fullscreen: None,
             pending_menu: None,
+            paused_edit: None,
+            resume_sel: None,
         };
         SHELL.with(|s| *s.borrow_mut() = Some(shell));
 
@@ -502,6 +509,14 @@ pub fn run(rt: Handle, launch: LaunchConfig) -> i32 {
         let _ = ShowWindow(hwnd, show);
         let _ = UpdateWindow(hwnd);
         set_cloak(hwnd, false);
+        // The window was cloaked while the first frame opened the address bar (a New Tab): make
+        // sure it kept focus and selection through the reveal.
+        with_shell(|s| {
+            if s.app.omni.editing {
+                let _ = SetFocus(Some(s.edit));
+                SendMessageW(s.edit, EM_SETSEL, Some(WPARAM(0)), Some(LPARAM(-1)));
+            }
+        });
         invalidate(hwnd);
 
         let mut msg = MSG::default();
@@ -554,7 +569,17 @@ impl Shell {
         self.ui.g.end();
         drop(_p);
         // Only now move / show / hide the native web views: the new frame is already presented.
+        // Showing or hiding a WebView2 (the Start Page, the outgoing tab) must not pull focus
+        // out of an address-bar edit session.
+        let edit_focused = self.app.omni.editing && unsafe { GetFocus() } == self.edit;
         self.app.sync_webviews(&mut self.ui);
+        if edit_focused {
+            unsafe {
+                if GetActiveWindow() == self.hwnd && GetFocus() != self.edit {
+                    let _ = SetFocus(Some(self.edit));
+                }
+            }
+        }
         if self.minimized || self.app.omni.editing {
             self.tooltip.hide();
         } else if let Some(delay) =
@@ -609,7 +634,11 @@ impl Shell {
                 self.place_edit();
                 let _ = ShowWindow(self.edit, SW_SHOW);
                 let _ = SetFocus(Some(self.edit));
-                if restore {
+                if let Some((a, b)) = self.resume_sel.take() {
+                    // Resuming after the window was reactivated: exact selection as left.
+                    let (a, b) = (a.min(seed_end as u32), b.min(seed_end as u32));
+                    SendMessageW(self.edit, EM_SETSEL, Some(WPARAM(a as usize)), Some(LPARAM(b as isize)));
+                } else if restore {
                     // A draft keeps its text: typing continues where it stopped.
                     SendMessageW(self.edit, EM_SETSEL, Some(WPARAM(seed_end)), Some(LPARAM(seed_end as isize)));
                 } else {
@@ -657,6 +686,59 @@ impl Shell {
                 SWP_NOZORDER | SWP_NOACTIVATE,
             );
         }
+    }
+
+    /// The window lost activation while the address bar was open: park its text and selection
+    /// so activating the window again picks up where the user stopped.
+    fn pause_edit(&mut self) {
+        if !self.app.omni.editing {
+            return;
+        }
+        let (mut a, mut b) = (0u32, 0u32);
+        unsafe {
+            SendMessageW(
+                self.edit,
+                EM_GETSEL,
+                Some(WPARAM(&mut a as *mut u32 as usize)),
+                Some(LPARAM(&mut b as *mut u32 as isize)),
+            );
+        }
+        if self.paused_edit.is_none() {
+            self.paused_edit = Some((self.app.omni.tab, a, b));
+        }
+        let text = self.edit_text();
+        self.app.stash_omni_draft(Some(text));
+        self.tooltip.hide();
+        self.autocomplete.hide();
+    }
+
+    /// The window is active again by keyboard / taskbar: reopen the address bar if it was open.
+    fn resume_paused_edit(&mut self) {
+        let Some((tab, a, b)) = self.paused_edit.take() else {
+            return;
+        };
+        if self.app.omni.editing {
+            // Activation arrived before the queued `WM_APP_EDIT_BLUR` ran: reclaim focus on the
+            // edit box now so the stale blur sees `GetFocus() == self.edit` and leaves it open.
+            if self.app.omni.tab == tab {
+                unsafe {
+                    let _ = SetFocus(Some(self.edit));
+                    SendMessageW(
+                        self.edit,
+                        EM_SETSEL,
+                        Some(WPARAM(a as usize)),
+                        Some(LPARAM(b as isize)),
+                    );
+                }
+            }
+            return;
+        }
+        if !self.app.can_resume_edit(tab) {
+            return;
+        }
+        self.app.resume_edit();
+        self.resume_sel = Some((a, b));
+        invalidate(self.hwnd);
     }
 
     fn end_edit(&mut self) {
@@ -1011,12 +1093,17 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                 DefWindowProcW(hwnd, msg, wp, lp)
             }
             WM_ACTIVATE => {
-                if (wp.0 & 0xFFFF) as u32 == WA_INACTIVE {
-                    with_shell(|s| {
+                let state = (wp.0 & 0xFFFF) as u32;
+                with_shell(|s| match state {
+                    WA_INACTIVE => {
                         s.tooltip.hide();
                         s.autocomplete.hide();
-                    });
-                }
+                        s.pause_edit();
+                    }
+                    // A click decides focus itself (clicking the address bar opens it).
+                    WA_CLICKACTIVE => s.paused_edit = None,
+                    _ => s.resume_paused_edit(),
+                });
                 DefWindowProcW(hwnd, msg, wp, lp)
             }
             WM_COMMAND => {
@@ -1239,6 +1326,17 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                 with_shell(|s| {
                     // Ignore stale blur notices if the edit has already regained focus.
                     if GetFocus() != s.edit {
+                        // `wp` is the window receiving focus: none (0) or another process's when
+                        // the whole window was deactivated rather than clicked away from.
+                        let inactive = GetActiveWindow() != hwnd || GetForegroundWindow() != hwnd;
+                        if inactive {
+                            // Alt+Tab / another app: activating the window resumes the edit.
+                            if s.app.omni.editing && s.paused_edit.is_none() {
+                                s.pause_edit();
+                            }
+                        } else {
+                            s.paused_edit = None;
+                        }
                         // Focus left without Enter or Esc (a tab click, the page): keep the text.
                         let text = s.app.omni.editing.then(|| s.edit_text());
                         s.app.stash_omni_draft(text);
@@ -1280,13 +1378,16 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                 let need_paint = with_shell(|s| {
                     s.app.apply_background_work();
                     s.app.poll_events();
-                    let cmds = s.sync_edit() | s.apply_cmds();
+                    // `sync_edit` runs in `paint` only: here it would place the edit box before the
+                    // frame laid out `text_rect` and before `sync_webviews` hid the outgoing view.
+                    let cmds = s.apply_cmds();
                     if s.app.omni.editing {
                         s.sync_autocomplete();
                     }
+                    let edit_pending = s.app.omni.begin.is_some() || s.app.omni.end;
                     // While vblank pacing is active, visual updates (e.g. blocked-ad counter bursts)
                     // coalesce cleanly onto the next vsync frame instead of causing mid-frame repaints.
-                    !s.pacer.is_active() || cmds
+                    !s.pacer.is_active() || cmds || edit_pending
                 })
                 .unwrap_or(true);
                 if need_paint {
