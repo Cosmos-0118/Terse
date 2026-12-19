@@ -68,6 +68,13 @@ const CANCEL_TIMEOUT: Duration = Duration::from_millis(1500);
 /// large executable, and the scan may still quarantine the file), so this is only a last-resort
 /// fallback for operations that never report their final state.
 const DISK_COMPLETE_STABLE: Duration = Duration::from_secs(20);
+/// How long a tab whose navigation was aborted into a download (`NavigationCompleted` with
+/// `CONNECTION_ABORTED`) is kept alive while waiting for `DownloadStarting`. Chromium hands the
+/// stream to the download subsystem and aborts the navigation first; `DownloadStarting` only
+/// fires after the async download-target determination (path, collision, SmartScreen / Safe
+/// Browsing), which takes from a few ms to several seconds on slow origins. Closing the
+/// controller in that gap kills the download before it is ever reported.
+pub(super) const PENDING_DOWNLOAD_GRACE: Duration = Duration::from_secs(15);
 
 pub(super) struct LiveOp {
     pub(super) op: ICoreWebView2DownloadOperation,
@@ -92,6 +99,10 @@ pub(super) struct DownloadStore {
     /// preserves WebView2's COM event sink (`BytesReceivedChanged` / `StateChanged`) and
     /// keeps `Pause`/`Resume`/`Cancel` responsive.
     pub(super) detached_views: HashMap<u64, Live>,
+    /// Tabs whose navigation was aborted into a download that WebView2 has not reported yet
+    /// (`DownloadStarting` pending): tab -> lease deadline. Such a tab's controller is parked
+    /// instead of closed so the event can still fire.
+    pub(super) pending_starts: HashMap<u64, Instant>,
     pub(super) default_dir: Option<String>,
     pub(super) last_sync: Option<Instant>,
 }
@@ -103,6 +114,7 @@ impl DownloadStore {
             ops: HashMap::new(),
             paused: HashSet::new(),
             detached_views: HashMap::new(),
+            pending_starts: HashMap::new(),
             default_dir,
             last_sync: None,
         }
@@ -124,16 +136,54 @@ impl DownloadStore {
             .any(|o| o.tab == tab && o.last_state.is_live())
     }
 
+    /// Start (or extend) the grace lease for a download `tab` is about to report.
+    pub(super) fn arm_pending_start(&mut self, tab: u64, now: Instant) {
+        self.pending_starts.insert(tab, now + PENDING_DOWNLOAD_GRACE);
+    }
+
+    pub(super) fn clear_pending_start(&mut self, tab: u64) {
+        self.pending_starts.remove(&tab);
+    }
+
+    pub(super) fn has_pending_for_tab(&self, tab: u64, now: Instant) -> bool {
+        self.pending_starts
+            .get(&tab)
+            .is_some_and(|&deadline| now < deadline)
+    }
+
+    /// The tab owns a running download or is still expected to report one.
+    pub(super) fn has_live_or_pending_for_tab(&self, tab: u64, now: Instant) -> bool {
+        self.has_live_for_tab(tab) || self.has_pending_for_tab(tab, now)
+    }
+
+    /// Time until the next detached-controller cleanup is due (`Duration::ZERO` if an idle
+    /// detached view or expired lease is already ready to reap).
+    pub(super) fn next_pending_expiry(&self, now: Instant) -> Option<Duration> {
+        if self
+            .detached_views
+            .keys()
+            .any(|&tab| !self.has_live_or_pending_for_tab(tab, now))
+        {
+            return Some(Duration::ZERO);
+        }
+        self.pending_starts
+            .values()
+            .map(|&deadline| deadline.saturating_duration_since(now))
+            .min()
+    }
     pub(super) fn park_detached(&mut self, tab: u64, live: Live) -> Option<Live> {
         self.detached_views.insert(tab, live)
     }
 
-    pub(super) fn take_idle_detached(&mut self) -> Vec<Live> {
+    /// Drop expired leases and take the parked controllers that no longer have a live or
+    /// pending download to serve.
+    pub(super) fn take_idle_detached(&mut self, now: Instant) -> Vec<Live> {
+        self.pending_starts.retain(|_, &mut deadline| now < deadline);
         let idle_tabs: Vec<u64> = self
             .detached_views
             .keys()
             .copied()
-            .filter(|&tab| !self.has_live_for_tab(tab))
+            .filter(|&tab| !self.has_live_or_pending_for_tab(tab, now))
             .collect();
         idle_tabs
             .into_iter()
@@ -142,6 +192,7 @@ impl DownloadStore {
     }
 
     pub(super) fn take_all_detached(&mut self) -> Vec<Live> {
+        self.pending_starts.clear();
         self.detached_views.drain().map(|(_, live)| live).collect()
     }
 }
@@ -195,6 +246,8 @@ pub(super) fn register_download_handler(
         }
         let url = take_pwstr(uri_pw);
         let page = source.borrow().clone();
+        // The navigation that was aborted into this download, if any (see `NavigationCompleted`).
+        let handoff = nav.download_handoff.take();
 
         // 1. Adblock & drive-by download protection (only when shields are active on this site).
         if shield.is_enabled() && !shield.site_disabled(&page) {
@@ -202,7 +255,8 @@ pub(super) fn register_download_handler(
                 || (within(nav.chain_started.get(), Duration::from_secs(10))
                     && (nav.chain_host.get()
                         || nav.chain_user.get()
-                        || nav.popup_child.get()));
+                        || nav.popup_child.get()))
+                || within(handoff, PENDING_DOWNLOAD_GRACE);
             let listed = shield.check(&url, &page, "other", "GET") == Verdict::Block;
             let drive_by = !asked && risky_download(&url) && shield.cross_site(&url, &page);
             telemetry::log!(
@@ -214,7 +268,9 @@ pub(super) fn register_download_handler(
                 unsafe {
                     let _ = args.SetCancel(true);
                 }
-                let _ = tx.send(WebEvent::AdBlocked(tab));
+                // Nothing will be reported for this tab: drop the lease so `sync_ops` closes any
+                // parked controller safely outside this WebView2 COM callback.
+                shared.borrow_mut().downloads.clear_pending_start(tab);
                 let _ = tx.send(WebEvent::BlockLog {
                     kind: BlockKind::Download,
                     url,
@@ -260,6 +316,8 @@ pub(super) fn register_download_handler(
         let id = {
             let mut sh = shared.borrow_mut();
             let id = sh.downloads.alloc_id();
+            // The live op now keeps any detached controller alive until the transfer ends.
+            sh.downloads.clear_pending_start(tab);
             sh.downloads.ops.insert(
                 id,
                 LiveOp {
@@ -433,7 +491,7 @@ fn apply_snapshot(shared: &Rc<RefCell<Shared>>, tx: &EventTx, id: u64, snap: OpS
                     sh.downloads.ops.remove(&id);
                 }
             }
-            let idle = sh.downloads.take_idle_detached();
+            let idle = sh.downloads.take_idle_detached(Instant::now());
             let emit = if changed {
                 Emit::State(OpSnapshot {
                     received: effective_received,
@@ -488,7 +546,7 @@ fn force_finalize(
         let mut sh = shared.borrow_mut();
         sh.downloads.paused.remove(&id);
         sh.downloads.ops.remove(&id);
-        sh.downloads.take_idle_detached()
+        sh.downloads.take_idle_detached(Instant::now())
     };
     close_live_views(idle_views);
     let _ = tx.send(WebEvent::DownloadState {
@@ -606,6 +664,16 @@ fn attach_operation_events(
 /// reconciled promptly.
 pub(super) fn sync_ops(shared: &Rc<RefCell<Shared>>, tx: &EventTx) {
     let now = Instant::now();
+    // Reap expired pending-download leases and the controllers they were holding.
+    let reaped = {
+        let mut sh = shared.borrow_mut();
+        if sh.downloads.pending_starts.is_empty() && sh.downloads.detached_views.is_empty() {
+            Vec::new()
+        } else {
+            sh.downloads.take_idle_detached(now)
+        }
+    };
+    close_live_views(reaped);
     let live_batch = {
         let mut sh = shared.borrow_mut();
         if !sh.downloads.has_live() {
@@ -1077,4 +1145,84 @@ fn same_dir(a: &Path, b: &Path) -> bool {
             .to_ascii_lowercase()
     };
     norm(a) == norm(b)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn store() -> DownloadStore {
+        DownloadStore::new(1, None)
+    }
+
+    #[test]
+    fn pending_start_is_active_until_its_deadline() {
+        let mut s = store();
+        let t0 = Instant::now();
+        assert!(!s.has_pending_for_tab(7, t0));
+        s.arm_pending_start(7, t0);
+        assert!(s.has_pending_for_tab(7, t0));
+        assert!(s.has_live_or_pending_for_tab(7, t0));
+        assert!(!s.has_pending_for_tab(8, t0));
+        let almost = t0 + PENDING_DOWNLOAD_GRACE - Duration::from_millis(1);
+        assert!(s.has_pending_for_tab(7, almost));
+        // Expired at, and after, the deadline.
+        assert!(!s.has_pending_for_tab(7, t0 + PENDING_DOWNLOAD_GRACE));
+        assert!(!s.has_pending_for_tab(7, t0 + PENDING_DOWNLOAD_GRACE * 2));
+    }
+
+    #[test]
+    fn clearing_ends_the_lease() {
+        let mut s = store();
+        let t0 = Instant::now();
+        s.arm_pending_start(7, t0);
+        s.clear_pending_start(7);
+        assert!(!s.has_pending_for_tab(7, t0));
+        assert!(s.next_pending_expiry(t0).is_none());
+    }
+
+    #[test]
+    fn rearming_extends_the_lease() {
+        let mut s = store();
+        let t0 = Instant::now();
+        s.arm_pending_start(7, t0);
+        let later = t0 + Duration::from_secs(10);
+        s.arm_pending_start(7, later);
+        assert!(s.has_pending_for_tab(7, t0 + PENDING_DOWNLOAD_GRACE));
+    }
+
+    #[test]
+    fn next_pending_expiry_is_the_soonest_lease() {
+        let mut s = store();
+        let t0 = Instant::now();
+        assert!(s.next_pending_expiry(t0).is_none());
+        s.arm_pending_start(1, t0 + Duration::from_secs(5));
+        s.arm_pending_start(2, t0);
+        assert_eq!(s.next_pending_expiry(t0), Some(PENDING_DOWNLOAD_GRACE));
+        assert_eq!(
+            s.next_pending_expiry(t0 + Duration::from_secs(4)),
+            Some(PENDING_DOWNLOAD_GRACE - Duration::from_secs(4))
+        );
+        // Already expired leases report zero rather than underflowing.
+        assert_eq!(
+            s.next_pending_expiry(t0 + PENDING_DOWNLOAD_GRACE * 3),
+            Some(Duration::ZERO)
+        );
+    }
+
+    #[test]
+    fn take_idle_detached_prunes_expired_leases() {
+        let mut s = store();
+        let t0 = Instant::now();
+        s.arm_pending_start(1, t0);
+        s.arm_pending_start(2, t0 + Duration::from_secs(10));
+        assert!(s.take_idle_detached(t0).is_empty());
+        assert_eq!(s.pending_starts.len(), 2);
+        let after = t0 + PENDING_DOWNLOAD_GRACE;
+        assert!(s.take_idle_detached(after).is_empty());
+        assert_eq!(s.pending_starts.len(), 1);
+        assert!(s.pending_starts.contains_key(&2));
+        s.take_all_detached();
+        assert!(s.pending_starts.is_empty());
+    }
 }

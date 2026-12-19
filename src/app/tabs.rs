@@ -9,6 +9,26 @@ use super::TerseApp;
 
 const MAX_CLOSED_TABS: usize = 25;
 
+/// The tab to activate after the active tab at `idx` was removed from `tabs` (non-empty):
+/// its opener if still open, else, like Chrome, the tab to the right, else the one to the left.
+fn next_active_after_close(tabs: &[Tab], idx: usize, opener: Option<u64>) -> u64 {
+    opener
+        .filter(|&op| tabs.iter().any(|t| t.id == op))
+        .unwrap_or_else(|| tabs[idx.min(tabs.len() - 1)].id)
+}
+
+/// Whether a closed tab goes on the Ctrl+Shift+T list.
+fn records_closed(record_closed: bool, incognito: bool, page: Page) -> bool {
+    record_closed && !incognito && page == Page::Web
+}
+
+/// The user left tab `id` by hand: closing it no longer returns to its opener.
+fn forget_opener(tabs: &mut [Tab], id: u64) {
+    if let Some(t) = tabs.iter_mut().find(|t| t.id == id) {
+        t.opener = None;
+    }
+}
+
 impl TerseApp {
     pub(super) fn alloc_id(&mut self) -> u64 {
         let id = self.next_id;
@@ -58,6 +78,7 @@ impl TerseApp {
     pub(super) fn open_popup_tab(&mut self, id: u64, opener: u64, url: &str) {
         let mut tab = Tab::new(id, url);
         tab.popup = true;
+        tab.opener = Some(opener);
         tab.loading = true;
         tab.load.start();
         let at = self
@@ -87,6 +108,8 @@ impl TerseApp {
     pub(super) fn select(&mut self, id: u64) {
         if self.active != id && self.index_of(id).is_some() {
             self.carry_omni_draft(id);
+            // Switching away by hand: the tab no longer returns to its opener when closed.
+            forget_opener(&mut self.tabs, self.active);
         }
         let Some(tab) = self.tabs.iter().find(|t| t.id == id) else {
             return;
@@ -120,10 +143,21 @@ impl TerseApp {
     }
 
     pub(super) fn close_tab(&mut self, id: u64) {
+        self.close_tab_inner(id, true);
+    }
+
+    /// Close a tab the page itself asked to close (or a window opened only to start a
+    /// download): it never joins the recently-closed list.
+    pub(super) fn close_tab_from_web(&mut self, id: u64) {
+        self.close_tab_inner(id, false);
+    }
+
+    fn close_tab_inner(&mut self, id: u64, record_closed: bool) {
         let Some(idx) = self.index_of(id) else { return };
         let tab = self.tabs.remove(idx);
         self.webview.close(id);
-        if !self.incognito && tab.page() == Page::Web {
+        let opener = tab.opener;
+        if records_closed(record_closed, self.incognito, tab.page()) {
             self.closed.push(SavedTab {
                 url: tab.url,
                 title: tab.title,
@@ -143,8 +177,7 @@ impl TerseApp {
         if self.tabs.is_empty() {
             self.open_tab(NEW_TAB_URL, 0);
         } else if self.active == id {
-            // Like Chrome: activate the tab to the right, else the one to the left.
-            let next = self.tabs[idx.min(self.tabs.len() - 1)].id;
+            let next = next_active_after_close(&self.tabs, idx, opener);
             self.select(next);
         }
     }
@@ -428,5 +461,53 @@ impl TerseApp {
     /// Re-open the address bar after the window was reactivated.
     pub fn resume_edit(&mut self) {
         self.begin_edit();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn tabs(ids: &[u64]) -> Vec<Tab> {
+        ids.iter().map(|&id| Tab::new(id, "https://example.com")).collect()
+    }
+
+    #[test]
+    fn closing_a_popup_returns_to_its_opener() {
+        // [1 opener, 2 downloads page, 3 popup] with the popup (idx 1 after removal) closed.
+        let remaining = tabs(&[1, 2, 4]);
+        assert_eq!(next_active_after_close(&remaining, 1, Some(1)), 1);
+    }
+
+    #[test]
+    fn falls_back_to_right_then_left_neighbour() {
+        let remaining = tabs(&[1, 2, 4]);
+        // No opener: the tab that slid into the closed slot (right neighbour).
+        assert_eq!(next_active_after_close(&remaining, 1, None), 2);
+        // Opener already gone: same fallback.
+        assert_eq!(next_active_after_close(&remaining, 1, Some(99)), 2);
+        // Closed the last tab: the left neighbour.
+        assert_eq!(next_active_after_close(&remaining, 3, None), 4);
+    }
+
+    #[test]
+    fn leaving_a_tab_by_hand_forgets_its_opener() {
+        let mut list = tabs(&[1, 2]);
+        list[1].opener = Some(1);
+        forget_opener(&mut list, 1);
+        assert_eq!(list[1].opener, Some(1), "only the tab being left is cleared");
+        forget_opener(&mut list, 2);
+        assert_eq!(list[1].opener, None);
+        let idx = 1;
+        let opener = list[1].opener;
+        assert_eq!(next_active_after_close(&list[..1], idx, opener), 1);
+    }
+
+    #[test]
+    fn web_initiated_and_private_closes_are_not_recorded() {
+        assert!(records_closed(true, false, Page::Web));
+        assert!(!records_closed(false, false, Page::Web));
+        assert!(!records_closed(true, true, Page::Web));
+        assert!(!records_closed(true, false, Page::Settings));
     }
 }

@@ -229,6 +229,9 @@ pub struct Tab {
     /// Text typed in the address bar and left unsubmitted when focus moved away (tab switch);
     /// put back when this tab is selected again. Memory only.
     pub draft: Option<String>,
+    /// The tab whose page opened this window; closing this tab while it is still the one
+    /// selected from birth returns there. Cleared once the user switches away from it.
+    pub opener: Option<u64>,
 }
 
 impl Tab {
@@ -254,6 +257,7 @@ impl Tab {
             zoom: 1.0,
             media_time: 0.0,
             draft: None,
+            opener: None,
         };
         tab.title = tab.fallback_title();
         tab

@@ -739,7 +739,7 @@ impl TerseApp {
                         t.zoom = factor;
                     }
                 }
-                WebEvent::CloseRequested(id) => self.close_tab(id),
+                WebEvent::CloseRequested(id) => self.close_tab_from_web(id),
                 WebEvent::Shortcut(s) => self.handle_shortcut(s),
                 ev @ (WebEvent::StartPageReady
                 | WebEvent::StartSearch(_)
@@ -2256,6 +2256,8 @@ impl TerseApp {
             || self.downloads.entries.iter().any(|e| e.state.is_live())
         {
             ui.request_frame_after(Duration::from_millis(250));
+        } else if let Some(wait) = self.webview.next_pending_download_reap() {
+            ui.request_frame_after(wait.max(Duration::from_millis(50)));
         }
 
         // Advance per-tab loading bar easing (frame-rate-independent).

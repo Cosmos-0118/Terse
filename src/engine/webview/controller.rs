@@ -210,6 +210,9 @@ pub(super) struct TabNav {
     pub(super) committed_web: Cell<bool>,
     /// When the navigation chain in flight started.
     pub(super) chain_started: Cell<Option<Instant>>,
+    /// When a user-requested navigation was aborted into a download; consumed by
+    /// `DownloadStarting`, which can fire long after the chain's own clock ran out.
+    pub(super) download_handoff: Cell<Option<Instant>>,
     /// Last trusted pointer/key event reported by the page guard script.
     pub(super) last_gesture: Cell<Option<Instant>>,
     /// Last trusted click on a link: when, and the link's `http(s)` target.

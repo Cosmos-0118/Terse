@@ -637,7 +637,11 @@ impl WebViewHost {
         let (slot, keep_alive) = {
             let mut sh = self.shared.borrow_mut();
             let slot = sh.slots.remove(&tab);
-            let keep_alive = sh.downloads.has_live_for_tab(tab);
+            let now = Instant::now();
+            let keep_alive = sh.downloads.has_live_or_pending_for_tab(tab, now);
+            if !keep_alive {
+                sh.downloads.clear_pending_start(tab);
+            }
             (slot, keep_alive)
         };
         if let Some(slot) = &slot {
@@ -827,7 +831,7 @@ impl WebViewHost {
                 .collect();
             order.sort_by_key(|id| sh.slots[id].hidden_since);
             for tab in order {
-                let has_download = sh.downloads.has_live_for_tab(tab);
+                let has_download = sh.downloads.has_live_or_pending_for_tab(tab, now);
                 let slot = sh.slots.get_mut(&tab).expect("slot listed above");
                 let Some(since) = slot.hidden_since else { continue };
                 let hidden_for = now.duration_since(since);
@@ -891,7 +895,24 @@ impl WebViewHost {
             self.close_view(tab);
         }
         self.shared.borrow_mut().parked.extend(parked);
+        let (idle_detached, pending_next) = {
+            let mut sh = self.shared.borrow_mut();
+            let idle = sh.downloads.take_idle_detached(now);
+            (idle, sh.downloads.next_pending_expiry(now))
+        };
+        downloads::close_live_views(idle_detached);
+        if let Some(wait) = pending_next {
+            next = soonest(next, wait);
+        }
         (discard, next)
+    }
+
+    /// When the earliest pending-download lease expires, so the shell can wake to reap it.
+    pub fn next_pending_download_reap(&self) -> Option<Duration> {
+        self.shared
+            .borrow()
+            .downloads
+            .next_pending_expiry(Instant::now())
     }
     /// Close every controller and, for incognito windows, wait briefly for the WebView2 browser
     /// process to exit so locks inside the ephemeral user-data folder release. Call

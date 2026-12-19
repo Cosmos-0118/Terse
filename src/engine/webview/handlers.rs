@@ -805,6 +805,9 @@ impl ControllerCtx {
                                 if !redirected.as_bool() {
                                     guards::reset_page_state(&nav);
                                     nav.overlay_frame.set(false);
+                                    // A new navigation must not inherit a stale download handoff.
+                                    nav.download_handoff.set(None);
+                                    shared.borrow_mut().downloads.clear_pending_start(tab);
                                 }
                                 // `$csp=sandbox` on the document itself: no popups from it.
                                 if let Some(mut policy) = shield.sandbox_policy(&uri, &uri, false)
@@ -982,8 +985,22 @@ impl ControllerCtx {
                                 // the previous document on screen (or the initial blank one, on a
                                 // tab's first navigation) while the shell shows the download URL.
                                 let aborted = status == COREWEBVIEW2_WEB_ERROR_STATUS_CONNECTION_ABORTED;
+                                if aborted {
+                                    // `DownloadStarting` fires only after Chromium's async target
+                                    // determination, so lease the tab now (before the settle script
+                                    // can ask for it to be closed) and remember a user-requested chain.
+                                    let now = Instant::now();
+                                    shared.borrow_mut().downloads.arm_pending_start(tab, now);
+                                    if nav.chain_host.get()
+                                        || nav.chain_user.get()
+                                        || (nav.popup_child.get() && !nav.committed_web.get())
+                                    {
+                                        nav.download_handoff.set(Some(now));
+                                    }
+                                }
                                 let nav = Rc::clone(&nav);
                                 let tx = tx.clone();
+                                let shared_settle = Rc::clone(&shared);
                                 super::controller::run_script(
                                     wv,
                                     &super::neterror::settle_script(&src, page.as_ref()),
@@ -1000,6 +1017,16 @@ impl ControllerCtx {
                                             // An error document is on screen for `src`.
                                             if is_web(&src) {
                                                 nav.committed_web.set(true);
+                                            }
+                                            if aborted {
+                                                // A real network error, not a download: drop the
+                                                // lease so `sync_ops` reaps any parked controller
+                                                // safely outside this COM callback.
+                                                nav.download_handoff.set(None);
+                                                shared_settle
+                                                    .borrow_mut()
+                                                    .downloads
+                                                    .clear_pending_start(tab);
                                             }
                                             return;
                                         }
