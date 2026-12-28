@@ -19,7 +19,7 @@ tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 
 # Brave's adblock-rust network filter
-adblock = "0.13"
+adblock = "0.14"
 base64 = "0.23"
 
 # Favicon decoding
